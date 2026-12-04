@@ -23,6 +23,23 @@ class BangsPlugin : public IPlugin {
         return false;
     }
 
+    // Extracts the root homepage (e.g. "https://www.youtube.com/results?search_query=" -> "https://www.youtube.com/")
+    static std::wstring extractHomepage(const std::wstring& url) {
+        size_t schemePos = url.find(L"://");
+        if (schemePos != std::wstring::npos) {
+            size_t pathPos = url.find(L'/', schemePos + 3);
+            if (pathPos != std::wstring::npos) {
+                return url.substr(0, pathPos + 1);
+            }
+            return url + L"/";
+        }
+        size_t pathPos = url.find(L'/');
+        if (pathPos != std::wstring::npos) {
+            return L"https://" + url.substr(0, pathPos + 1);
+        }
+        return L"https://" + url + L"/";
+    }
+
 public:
     std::wstring name() const override { return L"Bangs & URLs"; }
 
@@ -47,22 +64,42 @@ public:
         if (active_chip.has_value()) {
             for (const auto& b : cfg_->bangs) {
                 if (b.trigger == active_chip->trigger) {
+                    std::wstring trimmedQ = AppConfig::trim(text);
+                    std::wstring homepage = extractHomepage(b.url_template);
+
                     SearchResult r;
                     r.id = L"bang:" + b.trigger;
-                    r.title = text.empty() ? (L"Type to search " + b.label + L"...") : (L"Search " + b.label + L" for \"" + text + L"\"");
-                    r.subtitle = b.url_template;
                     r.category = L"Web";
                     r.badge = L"WEB";
                     r.score = 1000;
                     r.accent = b.color;
-                    std::wstring tmpl = b.url_template;
-                    std::wstring q = text;
-                    r.on_execute = [tmpl, q]() {
-                        std::wstring url = tmpl;
-                        size_t pos = url.find(L"{q}");
-                        if (pos != std::wstring::npos) url.replace(pos, 3, ShellUtils::urlEncode(q));
-                        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    };
+
+                    if (trimmedQ.empty()) {
+                        r.title = L"Open " + b.label + L" Homepage";
+                        r.subtitle = homepage;
+                        r.on_execute = [homepage]() {
+                            ShellExecuteW(nullptr, L"open", homepage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        };
+                    } else {
+                        r.title = L"Search " + b.label + L" for \"" + trimmedQ + L"\"";
+                        r.subtitle = b.url_template;
+                        std::wstring tmpl = b.url_template;
+                        r.on_execute = [tmpl, trimmedQ]() {
+                            std::wstring url = tmpl;
+                            std::wstring encoded = ShellUtils::urlEncode(trimmedQ);
+                            size_t pos = url.find(L"{q}");
+                            if (pos != std::wstring::npos) {
+                                url.replace(pos, 3, encoded);
+                            } else {
+                                url += encoded;
+                            }
+                            if (url.find(L"://") == std::wstring::npos) {
+                                url = L"https://" + url;
+                            }
+                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        };
+                    }
+
                     out.push_back(std::move(r));
                     return;
                 }
