@@ -7,11 +7,12 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cstdio>
 
 struct BangDef {
     std::wstring trigger;
     std::wstring label;
-    std::wstring url_template; // Uses {q} placeholder
+    std::wstring url_template;
     COLORREF color = RGB(59, 130, 246);
 };
 
@@ -29,19 +30,31 @@ struct AppConfig {
     bool animations = true;
     int max_results = 8;
 
-    // [Folders] - scoped file search folders
+    // [Appearance]
+    int win_width = 680;          // 450 - 1000 px
+    int header_height = 58;       // 44 - 80 px
+    int row_height = 48;          // 36 - 64 px
+    int corner_radius = 12;       // 0 (sharp) - 24 px
+    int opacity = 240;            // 140 - 255
+    bool glass_blur = true;       // DWM blur behind window
+    int font_size = 16;           // 12 - 22 px (input font; others scale with it)
+    int y_offset_percent = 20;    // 5 - 45% from top of screen
+    COLORREF bg_color = RGB(22, 22, 28);       // #16161C
+    COLORREF accent_color = RGB(99, 179, 237); // #63B3ED
+
+    // [Folders]
     std::vector<std::wstring> search_folders;
 
-    // [Bangs] - trigger=Label|URL
+    // [Bangs]
     std::vector<BangDef> bangs;
 
-    // [Commands] - Name=Command
+    // [Commands]
     std::vector<CustomCmdDef> custom_commands;
 
-    // [Hidden] - Hidden result IDs
+    // [Hidden]
     std::set<std::wstring> hidden_ids;
 
-    // [Habits] - Learned domains/URLs -> usage count
+    // [Habits]
     std::map<std::wstring, int> url_habits;
 
     static std::wstring getExeDir() {
@@ -75,11 +88,37 @@ struct AppConfig {
         return s.substr(a, b - a + 1);
     }
 
+    static COLORREF parseHexColor(const std::wstring& hex, COLORREF fallback) {
+        std::wstring s = trim(hex);
+        if (!s.empty() && s[0] == L'#') s = s.substr(1);
+        if (s.size() != 6) return fallback;
+        unsigned int rgb = 0;
+        if (swscanf_s(s.c_str(), L"%x", &rgb) != 1) return fallback;
+        return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+    }
+
+    static std::wstring colorToHex(COLORREF c) {
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"#%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
+        return buf;
+    }
+
     void setDefaults() {
         hotkey = L"Ctrl+Space";
         run_at_startup = false;
         animations = true;
         max_results = 8;
+
+        win_width = 680;
+        header_height = 58;
+        row_height = 48;
+        corner_radius = 12;
+        opacity = 240;
+        glass_blur = true;
+        font_size = 16;
+        y_offset_percent = 20;
+        bg_color = RGB(22, 22, 28);
+        accent_color = RGB(99, 179, 237);
 
         search_folders.clear();
         wchar_t userProfile[MAX_PATH]{};
@@ -139,6 +178,17 @@ struct AppConfig {
                 else if (key == L"run_at_startup") run_at_startup = (val == L"1" || val == L"true");
                 else if (key == L"animations") animations = (val == L"1" || val == L"true");
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
+            } else if (section == L"Appearance") {
+                if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
+                else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 44, 80);
+                else if (key == L"row_height") row_height = std::clamp(_wtoi(val.c_str()), 36, 64);
+                else if (key == L"corner_radius") corner_radius = std::clamp(_wtoi(val.c_str()), 0, 24);
+                else if (key == L"opacity") opacity = std::clamp(_wtoi(val.c_str()), 140, 255);
+                else if (key == L"glass_blur") glass_blur = (val == L"1" || val == L"true");
+                else if (key == L"font_size") font_size = std::clamp(_wtoi(val.c_str()), 12, 22);
+                else if (key == L"y_offset_percent") y_offset_percent = std::clamp(_wtoi(val.c_str()), 5, 45);
+                else if (key == L"bg_color") bg_color = parseHexColor(val, bg_color);
+                else if (key == L"accent_color") accent_color = parseHexColor(val, accent_color);
             } else if (section == L"Folders") {
                 if (!val.empty()) search_folders.push_back(val);
             } else if (section == L"Bangs") {
@@ -173,6 +223,18 @@ struct AppConfig {
         f << "run_at_startup=" << (run_at_startup ? "true" : "false") << "\n";
         f << "animations=" << (animations ? "true" : "false") << "\n";
         f << "max_results=" << max_results << "\n\n";
+
+        f << "[Appearance]\n";
+        f << "width=" << win_width << "\n";
+        f << "header_height=" << header_height << "\n";
+        f << "row_height=" << row_height << "\n";
+        f << "corner_radius=" << corner_radius << "\n";
+        f << "opacity=" << opacity << "\n";
+        f << "glass_blur=" << (glass_blur ? "true" : "false") << "\n";
+        f << "font_size=" << font_size << "\n";
+        f << "y_offset_percent=" << y_offset_percent << "\n";
+        f << "bg_color=" << toUtf8(colorToHex(bg_color)) << "\n";
+        f << "accent_color=" << toUtf8(colorToHex(accent_color)) << "\n\n";
 
         f << "[Folders]\n";
         for (size_t i = 0; i < search_folders.size(); ++i)
