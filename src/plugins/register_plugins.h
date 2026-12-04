@@ -11,12 +11,15 @@
 #include "win_settings/settings_search_plugin.h"
 #include "commands/commands_plugin.h"
 #include "settings_gui/settings_gui_plugin.h"
+#include "power_plans/power_plans_plugin.h"
+
 
 inline void registerAllPlugins(std::vector<std::unique_ptr<IPlugin>>& registry) {
     registry.push_back(std::make_unique<CalcPlugin>());
     registry.push_back(std::make_unique<AppsPlugin>());
     registry.push_back(std::make_unique<FilesPlugin>());
     registry.push_back(std::make_unique<WinSettingsPlugin>());
+    registry.push_back(std::make_unique<PowerPlansPlugin>());
     registry.push_back(std::make_unique<CommandsPlugin>());
     registry.push_back(std::make_unique<SettingsGuiPlugin>());
     registry.push_back(std::make_unique<BangsPlugin>());
