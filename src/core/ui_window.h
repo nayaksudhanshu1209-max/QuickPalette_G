@@ -196,7 +196,12 @@ public:
                     results.push_back(std::move(r));
                 }
             }
+            // Apply Frecency (frequency + recency per query prefix)
+            for (auto& r : results) {
+                r.score += config->getFrecencyBoost(input_text, r.id);
+            }
 
+            std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
             std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
                 bool aWeb = (a.category == L"Web");
                 bool bWeb = (b.category == L"Web");
@@ -251,6 +256,10 @@ private:
     void executeSelected() {
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
             auto fn = results[selected_idx].on_execute;
+            if (!active_chip.has_value() && !results[selected_idx].id.empty()) {
+                config->recordUsage(input_text, results[selected_idx].id);
+                config->save();
+            }
             hide();
             if (fn) fn();
         }
