@@ -45,6 +45,8 @@ class SettingsGuiPlugin : public IPlugin {
     static constexpr int WIN_H = 590;
     static constexpr int SIDEBAR_W = 175;
     static constexpr int FOOTER_H = 58;
+    static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
+    bool is_dragging_slider_ = false;
 
     enum {
         // General
@@ -527,6 +529,7 @@ private:
         SetWindowTextW(GetDlgItem(h, IDC_BGCOLOR), bg);
         SetWindowTextW(GetDlgItem(h, IDC_ACCENT), acc);
         updatePreviewFromControls(h, true);
+        SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
         status_msg_ = L"Preset previewing. Click 'Save & Apply' to keep.";
         InvalidateRect(h, nullptr, TRUE);
     }
@@ -743,9 +746,35 @@ private:
             return 0;
         }
 
-        case WM_HSCROLL:
-            // Any slider moved -> update values & show live demo palette at top of screen
-            self->updatePreviewFromControls(h, true);
+        case WM_HSCROLL: {
+            UINT code = LOWORD(wp);
+            if (code == TB_THUMBTRACK) {
+                // Holding/dragging slider -> keep demo visible
+                self->is_dragging_slider_ = true;
+                KillTimer(h, TIMER_PREVIEW_HIDE);
+                self->updatePreviewFromControls(h, true);
+            } else if (code == TB_ENDTRACK) {
+                // Released slider -> hide immediately if dragged, or briefly after a single click
+                if (self->is_dragging_slider_) {
+                    self->is_dragging_slider_ = false;
+                    KillTimer(h, TIMER_PREVIEW_HIDE);
+                    self->hidePreviewWindow();
+                } else {
+                    SetTimer(h, TIMER_PREVIEW_HIDE, 600, nullptr);
+                }
+            } else {
+                // Single click on slider track or arrow keys -> show briefly then auto-hide
+                self->updatePreviewFromControls(h, true);
+                SetTimer(h, TIMER_PREVIEW_HIDE, 600, nullptr);
+            }
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wp == TIMER_PREVIEW_HIDE) {
+                KillTimer(h, TIMER_PREVIEW_HIDE);
+                self->hidePreviewWindow();
+            }
             return 0;
 
         case WM_CTLCOLORSTATIC: {
@@ -790,12 +819,16 @@ private:
 
             if ((id == IDC_BGCOLOR || id == IDC_ACCENT) && code == EN_CHANGE && self->active_tab_ == 1) {
                 self->updatePreviewFromControls(h, true);
+                SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
 
             switch (id) {
-            case IDC_BLUR:          self->updatePreviewFromControls(h, true); break;
+            case IDC_BLUR:
+                self->updatePreviewFromControls(h, true);
+                SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
+                break;
             case IDC_SAVE:          self->saveFromControls(h); break;
             case IDC_OPEN_INI:      ShellExecuteW(nullptr, L"open", L"notepad.exe", self->ctx_->config->ini_path.c_str(), nullptr, SW_SHOWNORMAL); break;
             case IDC_ADD_FOLDER:    self->browseAndAddFolder(h); break;
