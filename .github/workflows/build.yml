@@ -1,0 +1,57 @@
+name: Build QuickPalette Native EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate minimalist app.ico
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 64, 64
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+          $g.Clear([System.Drawing.Color]::Transparent)
+          $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 24, 24, 30))
+          $g.FillEllipse($bg, 2, 2, 60, 60)
+          $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 99, 179, 237), 5)
+          $g.DrawEllipse($pen, 15, 15, 24, 24)
+          $g.DrawLine($pen, 35, 35, 48, 48)
+          $g.Dispose()
+
+          $ms = New-Object System.IO.MemoryStream
+          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          $pngBytes = $ms.ToArray()
+          $ms.Dispose()
+          $bmp.Dispose()
+
+          New-Item -ItemType Directory -Force -Path resources | Out-Null
+          $fs = [System.IO.File]::Create("resources/app.ico")
+          $bw = New-Object System.IO.BinaryWriter($fs)
+          # ICO header with embedded PNG
+          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
+          $bw.Write([byte]64); $bw.Write([byte]64); $bw.Write([byte]0); $bw.Write([byte]0)
+          $bw.Write([uint16]1); $bw.Write([uint16]32)
+          $bw.Write([uint32]$pngBytes.Length); $bw.Write([uint32]22)
+          $bw.Write($pngBytes)
+          $bw.Close(); $fs.Close()
+
+      - name: Configure CMake
+        run: cmake -B build -A x64
+
+      - name: Build Release EXE
+        run: cmake --build build --config Release
+
+      - name: Upload QuickPalette.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickPalette-Windows-x64
+          path: build/Release/QuickPalette.exe
