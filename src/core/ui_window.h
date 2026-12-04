@@ -367,7 +367,7 @@ private:
 
             // Input text or placeholder
             if (input_text.empty() && !active_chip.has_value()) {
-                g.DrawString(L"Search apps, files, settings, or type 'g ' / 'yt ' ...", -1,
+                g.DrawString(L"Search", -1,
                     &inputFont, Gdiplus::PointF(cursorX, textY), &mutedBrush);
             } else {
                 Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
