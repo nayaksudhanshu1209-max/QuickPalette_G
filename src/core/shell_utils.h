@@ -37,9 +37,9 @@ namespace ShellUtils {
     inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius) {
         if (radius > 0) {
             HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-            SetWindowRgn(hwnd, rgn, TRUE);
+            SetWindowRgn(hwnd, rgn, FALSE);
         } else {
-            SetWindowRgn(hwnd, nullptr, TRUE);
+            SetWindowRgn(hwnd, nullptr, FALSE);
         }
     }
 
