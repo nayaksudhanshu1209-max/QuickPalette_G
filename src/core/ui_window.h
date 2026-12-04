@@ -451,15 +451,19 @@ private:
                     g.DrawString(item.badge.c_str(), -1, &badgeFont,
                         Gdiplus::PointF(rowBox.X + 16.0f, badgeY + 6.0f), &badgeFg);
 
-                    // Title & subtitle
-                    float titleY = rowBox.Y + (rowBox.Height * 0.12f);
-                    float subY = rowBox.Y + (rowBox.Height * 0.52f);
-                    g.DrawString(item.title.c_str(), -1, &titleFont,
-                        Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBrush);
-                    g.DrawString(item.subtitle.c_str(), -1, &subFont,
-                        Gdiplus::PointF(rowBox.X + 56.0f, subY), &mutedBrush);
-
-                    y += rowH;
+                    // Title & optional subtitle (center title vertically if subtitle is empty)
+                    if (item.subtitle.empty()) {
+                        float titleY = rowBox.Y + (rowBox.Height - fTitle * 1.35f) / 2.0f;
+                        g.DrawString(item.title.c_str(), -1, &titleFont,
+                            Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBrush);
+                    } else {
+                        float titleY = rowBox.Y + (rowBox.Height * 0.12f);
+                        float subY = rowBox.Y + (rowBox.Height * 0.52f);
+                        g.DrawString(item.title.c_str(), -1, &titleFont,
+                            Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBrush);
+                        g.DrawString(item.subtitle.c_str(), -1, &subFont,
+                            Gdiplus::PointF(rowBox.X + 56.0f, subY), &mutedBrush);
+                    }
                 }
             }
         }
