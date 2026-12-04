@@ -13,9 +13,6 @@
 
 class PaletteWindow {
 public:
-    static constexpr int WIN_WIDTH = 680;
-    static constexpr int HEADER_H = 58;
-    static constexpr int ROW_H = 48;
     static constexpr int CAT_H = 22;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
@@ -31,9 +28,8 @@ public:
     int selected_idx = 0;
     std::wstring current_ghost;
 
-    // Animation & interaction state
-    float current_height = (float)HEADER_H;
-    float target_height = (float)HEADER_H;
+    float current_height = 58.0f;
+    float target_height = 58.0f;
     float current_alpha = 0.0f;
     bool caret_visible = true;
     bool is_visible = false;
@@ -51,6 +47,8 @@ public:
     bool create(HINSTANCE hInst, AppConfig* cfg, std::vector<std::unique_ptr<IPlugin>>* plugList) {
         config = cfg;
         plugins = plugList;
+        current_height = (float)config->header_height;
+        target_height = (float)config->header_height;
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -62,20 +60,19 @@ public:
 
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - WIN_WIDTH) / 2;
-        int y = sy / 5;
+        int x = (sx - config->win_width) / 2;
+        int y = (sy * config->y_offset_percent) / 100;
 
         hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             wc.lpszClassName, L"QuickPalette",
             WS_POPUP,
-            x, y, WIN_WIDTH, HEADER_H,
+            x, y, config->win_width, config->header_height,
             nullptr, nullptr, hInst, this
         );
         if (!hwnd) return false;
 
-        ShellUtils::enableGlassEffect(hwnd);
-        SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA);
+        applyAppearance();
 
         ctx.config = config;
         ctx.main_hwnd = hwnd;
@@ -83,6 +80,7 @@ public:
         ctx.reload_config = [this]() {
             config->load();
             ShellUtils::setRunAtStartup(config->run_at_startup);
+            applyAppearance();
             for (auto& p : *plugins) p->onConfigReload(ctx);
             updateQuery();
         };
@@ -90,6 +88,18 @@ public:
 
         for (auto& p : *plugins) p->init(ctx);
         return true;
+    }
+
+    void applyAppearance() {
+        ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius);
+        SetLayeredWindowAttributes(hwnd, 0, (BYTE)config->opacity, LWA_ALPHA);
+        int sx = GetSystemMetrics(SM_CXSCREEN);
+        int sy = GetSystemMetrics(SM_CYSCREEN);
+        int x = (sx - config->win_width) / 2;
+        int y = (sy * config->y_offset_percent) / 100;
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, (int)current_height, SWP_NOACTIVATE);
+        ShellUtils::applyRoundedRegion(hwnd, config->win_width, (int)current_height, config->corner_radius);
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     void toggle() {
@@ -103,13 +113,17 @@ public:
         results.clear();
         selected_idx = 0;
         current_ghost.clear();
-        current_height = (float)HEADER_H;
-        target_height = (float)HEADER_H;
-        current_alpha = config->animations ? 0.0f : 245.0f;
+        current_height = (float)config->header_height;
+        target_height = (float)config->header_height;
+        current_alpha = config->animations ? 0.0f : (float)config->opacity;
 
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(hwnd, HWND_TOPMOST, (sx - WIN_WIDTH) / 2, sy / 5, WIN_WIDTH, HEADER_H, SWP_SHOWWINDOW);
+        int x = (sx - config->win_width) / 2;
+        int y = (sy * config->y_offset_percent) / 100;
+
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, config->header_height, SWP_SHOWWINDOW);
+        ShellUtils::applyRoundedRegion(hwnd, config->win_width, config->header_height, config->corner_radius);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
         is_visible = true;
@@ -137,12 +151,10 @@ public:
                 p->query(input_text, active_chip, results);
             }
 
-            // Filter hidden items
             results.erase(std::remove_if(results.begin(), results.end(), [&](const SearchResult& r) {
                 return !r.id.empty() && config->hidden_ids.count(r.id) > 0;
             }), results.end());
 
-            // Sort: local categories first (higher score), then online/web
             std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
                 bool aWeb = (a.category == L"Web");
                 bool bWeb = (b.category == L"Web");
@@ -153,7 +165,6 @@ public:
             if ((int)results.size() > config->max_results)
                 results.resize(config->max_results);
 
-            // Compute inline ghost-text completion from top result
             if (!input_text.empty() && !results.empty()) {
                 std::wstring candidate = !results[0].ghost_text.empty() ? results[0].ghost_text : results[0].title;
                 std::wstring lowIn = toLower(input_text);
@@ -166,8 +177,7 @@ public:
 
         selected_idx = results.empty() ? 0 : std::clamp(selected_idx, 0, (int)results.size() - 1);
 
-        // Calculate target window height (header + categorized rows)
-        int h = HEADER_H;
+        int h = config->header_height;
         if (!results.empty()) {
             h += 8;
             std::wstring lastCat;
@@ -176,7 +186,7 @@ public:
                     h += CAT_H;
                     lastCat = r.category;
                 }
-                h += ROW_H;
+                h += config->row_height;
             }
             h += 8;
         }
@@ -192,7 +202,8 @@ private:
     void resizeToCurrentHeight() {
         RECT rc;
         GetWindowRect(hwnd, &rc);
-        SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, WIN_WIDTH, (int)current_height, SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, config->win_width, (int)current_height, SWP_NOACTIVATE);
+        ShellUtils::applyRoundedRegion(hwnd, config->win_width, (int)current_height, config->corner_radius);
     }
 
     void executeSelected() {
@@ -217,6 +228,10 @@ private:
     }
 
     static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+        if (r <= 0.5f) {
+            path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+            return;
+        }
         float d = r * 2.0f;
         path.AddArc(x, y, d, d, 180, 90);
         path.AddArc(x + w - d, y, d, d, 270, 90);
@@ -232,7 +247,6 @@ private:
         int h = rc.bottom - rc.top;
         if (w <= 0 || h <= 0) return;
 
-        // Flicker-free double buffer
         HDC memDC = CreateCompatibleDC(hdc);
         HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
         HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
@@ -242,19 +256,32 @@ private:
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-            // Glassy dark base
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(235, 22, 22, 28));
+            BYTE bgR = GetRValue(config->bg_color);
+            BYTE bgG = GetGValue(config->bg_color);
+            BYTE bgB = GetBValue(config->bg_color);
+            BYTE acR = GetRValue(config->accent_color);
+            BYTE acG = GetGValue(config->accent_color);
+            BYTE acB = GetBValue(config->accent_color);
+
+            // Background fill
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
             g.FillRectangle(&bgBrush, 0, 0, w, h);
 
-            // Subtle outer border
-            Gdiplus::Pen borderPen(Gdiplus::Color(90, 255, 255, 255), 1.0f);
-            g.DrawRectangle(&borderPen, 0, 0, w - 1, h - 1);
+            // Outer rounded border
+            Gdiplus::GraphicsPath borderPath;
+            addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
+            Gdiplus::Pen borderPen(Gdiplus::Color(85, 255, 255, 255), 1.2f);
+            g.DrawPath(&borderPen, &borderPath);
+
+            float fInput = (float)config->font_size;
+            float fTitle = std::max(11.0f, fInput - 2.0f);
+            float fSub = std::max(10.0f, fInput - 4.5f);
 
             Gdiplus::FontFamily fontFam(L"Segoe UI");
-            Gdiplus::Font inputFont(&fontFam, 16, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font chipFont(&fontFam, 13, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font titleFont(&fontFam, 14, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font subFont(&fontFam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font titleFont(&fontFam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font subFont(&fontFam, fSub, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::Font catFont(&fontFam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
             Gdiplus::Font badgeFont(&fontFam, 10, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
@@ -262,12 +289,16 @@ private:
             Gdiplus::SolidBrush mutedBrush(Gdiplus::Color(255, 145, 148, 160));
             Gdiplus::SolidBrush ghostBrush(Gdiplus::Color(150, 145, 148, 160));
 
-            // Search icon (magnifying glass)
-            Gdiplus::Pen iconPen(Gdiplus::Color(220, 130, 180, 255), 2.0f);
-            g.DrawEllipse(&iconPen, 20.0f, 20.0f, 14.0f, 14.0f);
-            g.DrawLine(&iconPen, 32.0f, 32.0f, 38.0f, 38.0f);
+            int hdrH = config->header_height;
+            float midY = hdrH / 2.0f;
+
+            // Search icon
+            Gdiplus::Pen iconPen(Gdiplus::Color(220, acR, acG, acB), 2.0f);
+            g.DrawEllipse(&iconPen, 20.0f, midY - 9.0f, 14.0f, 14.0f);
+            g.DrawLine(&iconPen, 32.0f, midY + 3.0f, 38.0f, midY + 9.0f);
 
             float cursorX = 50.0f;
+            float textY = midY - (fInput * 0.68f);
 
             // Active search-trigger chip pill
             if (active_chip.has_value()) {
@@ -275,7 +306,7 @@ private:
                 g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
                 float chipW = box.Width + 20.0f;
                 float chipH = 28.0f;
-                float chipY = (HEADER_H - chipH) / 2.0f;
+                float chipY = (hdrH - chipH) / 2.0f;
 
                 Gdiplus::GraphicsPath chipPath;
                 addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
@@ -295,12 +326,12 @@ private:
             // Input text or placeholder
             if (input_text.empty() && !active_chip.has_value()) {
                 g.DrawString(L"Search apps, files, settings, or type 'g ' / 'yt ' ...", -1,
-                    &inputFont, Gdiplus::PointF(cursorX, 17.0f), &mutedBrush);
+                    &inputFont, Gdiplus::PointF(cursorX, textY), &mutedBrush);
             } else {
                 Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
                 fmt.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
-                g.DrawString(input_text.c_str(), -1, &inputFont, Gdiplus::PointF(cursorX, 17.0f), &fmt, &whiteBrush);
+                g.DrawString(input_text.c_str(), -1, &inputFont, Gdiplus::PointF(cursorX, textY), &fmt, &whiteBrush);
 
                 Gdiplus::RectF textBounds;
                 float textW = 0.0f;
@@ -309,31 +340,32 @@ private:
                     textW = textBounds.Width;
                 }
 
-                // Inline ghost text
                 if (!current_ghost.empty()) {
                     g.DrawString(current_ghost.c_str(), -1, &inputFont,
-                        Gdiplus::PointF(cursorX + textW, 17.0f), &fmt, &ghostBrush);
+                        Gdiplus::PointF(cursorX + textW, textY), &fmt, &ghostBrush);
                 }
 
-                // Blinking caret
                 if (caret_visible) {
-                    Gdiplus::Pen caretPen(Gdiplus::Color(255, 99, 179, 237), 1.8f);
-                    g.DrawLine(&caretPen, cursorX + textW + 1.0f, 16.0f, cursorX + textW + 1.0f, 40.0f);
+                    Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
+                    g.DrawLine(&caretPen, cursorX + textW + 1.0f, midY - 12.0f, cursorX + textW + 1.0f, midY + 12.0f);
                 }
             }
 
-            // Settings gear button (right side of search bar)
-            gear_rect = { w - 44, 14, w - 14, 44 };
-            g.DrawString(L"\u2699", -1, &inputFont, Gdiplus::PointF((float)gear_rect.left + 5, 16.0f), &mutedBrush);
+            // Settings gear button
+            gear_rect = { w - 44, (int)(midY - 15), w - 14, (int)(midY + 15) };
+            g.DrawString(L"\u2699", -1, &inputFont, Gdiplus::PointF((float)gear_rect.left + 5, textY), &mutedBrush);
 
-            // Divider & categorized results
+            // Categorized results
             row_rects.clear();
             if (!results.empty()) {
                 Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
-                g.DrawLine(&divPen, 12, HEADER_H, w - 12, HEADER_H);
+                g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
 
-                float y = (float)HEADER_H + 6.0f;
+                float y = (float)hdrH + 6.0f;
+                int rowH = config->row_height;
+                float itemRadius = std::min(8.0f, (float)config->corner_radius);
                 std::wstring lastCat;
+
                 for (int i = 0; i < (int)results.size(); ++i) {
                     const auto& item = results[i];
                     if (item.category != lastCat) {
@@ -344,39 +376,41 @@ private:
                         lastCat = item.category;
                     }
 
-                    Gdiplus::RectF rowBox(10.0f, y, (float)w - 20.0f, (float)ROW_H - 4.0f);
+                    Gdiplus::RectF rowBox(10.0f, y, (float)w - 20.0f, (float)rowH - 4.0f);
                     row_rects.push_back({ i, { (LONG)rowBox.X, (LONG)rowBox.Y, (LONG)(rowBox.X + rowBox.Width), (LONG)(rowBox.Y + rowBox.Height) } });
 
                     bool sel = (i == selected_idx);
                     if (sel) {
                         Gdiplus::GraphicsPath selPath;
-                        addRoundedRect(selPath, rowBox.X, rowBox.Y, rowBox.Width, rowBox.Height, 8.0f);
-                        Gdiplus::SolidBrush selBg(Gdiplus::Color(55, 99, 179, 237));
+                        addRoundedRect(selPath, rowBox.X, rowBox.Y, rowBox.Width, rowBox.Height, itemRadius);
+                        Gdiplus::SolidBrush selBg(Gdiplus::Color(55, acR, acG, acB));
                         g.FillPath(&selBg, &selPath);
 
-                        // Left accent pill
-                        Gdiplus::SolidBrush barBrush(Gdiplus::Color(255, 99, 179, 237));
-                        g.FillRectangle(&barBrush, rowBox.X + 2.0f, rowBox.Y + 10.0f, 3.0f, rowBox.Height - 20.0f);
+                        Gdiplus::SolidBrush barBrush(Gdiplus::Color(255, acR, acG, acB));
+                        g.FillRectangle(&barBrush, rowBox.X + 2.0f, rowBox.Y + 8.0f, 3.0f, rowBox.Height - 16.0f);
                     }
 
-                    // Badge icon
+                    // Badge
+                    float badgeY = rowBox.Y + (rowBox.Height - 26.0f) / 2.0f;
                     Gdiplus::GraphicsPath badgePath;
-                    addRoundedRect(badgePath, rowBox.X + 12.0f, rowBox.Y + 8.0f, 34.0f, 28.0f, 6.0f);
+                    addRoundedRect(badgePath, rowBox.X + 12.0f, badgeY, 34.0f, 26.0f, std::min(6.0f, itemRadius));
                     Gdiplus::SolidBrush badgeBg(Gdiplus::Color(
                         55, GetRValue(item.accent), GetGValue(item.accent), GetBValue(item.accent)));
                     g.FillPath(&badgeBg, &badgePath);
                     Gdiplus::SolidBrush badgeFg(Gdiplus::Color(
                         255, GetRValue(item.accent), GetGValue(item.accent), GetBValue(item.accent)));
                     g.DrawString(item.badge.c_str(), -1, &badgeFont,
-                        Gdiplus::PointF(rowBox.X + 16.0f, rowBox.Y + 15.0f), &badgeFg);
+                        Gdiplus::PointF(rowBox.X + 16.0f, badgeY + 6.0f), &badgeFg);
 
                     // Title & subtitle
+                    float titleY = rowBox.Y + (rowBox.Height * 0.12f);
+                    float subY = rowBox.Y + (rowBox.Height * 0.52f);
                     g.DrawString(item.title.c_str(), -1, &titleFont,
-                        Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + 5.0f), &whiteBrush);
+                        Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBrush);
                     g.DrawString(item.subtitle.c_str(), -1, &subFont,
-                        Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + 24.0f), &mutedBrush);
+                        Gdiplus::PointF(rowBox.X + 56.0f, subY), &mutedBrush);
 
-                    y += ROW_H;
+                    y += rowH;
                 }
             }
         }
@@ -428,8 +462,9 @@ private:
                     self->resizeToCurrentHeight();
                     changed = true;
                 }
-                if (self->current_alpha < 245.0f) {
-                    self->current_alpha = std::min(245.0f, self->current_alpha + 40.0f);
+                float targetAlpha = (float)self->config->opacity;
+                if (self->current_alpha < targetAlpha) {
+                    self->current_alpha = std::min(targetAlpha, self->current_alpha + 40.0f);
                     SetLayeredWindowAttributes(h, 0, (BYTE)self->current_alpha, LWA_ALPHA);
                     changed = true;
                 }
@@ -442,14 +477,8 @@ private:
 
         case WM_KEYDOWN:
             self->caret_visible = true;
-            if (wp == VK_ESCAPE) {
-                self->hide();
-                return 0;
-            }
-            if (wp == VK_RETURN) {
-                self->executeSelected();
-                return 0;
-            }
+            if (wp == VK_ESCAPE) { self->hide(); return 0; }
+            if (wp == VK_RETURN) { self->executeSelected(); return 0; }
             if (wp == VK_DOWN) {
                 if (!self->results.empty()) {
                     self->selected_idx = (self->selected_idx + 1) % (int)self->results.size();
@@ -486,10 +515,7 @@ private:
                     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
                     if (hData) {
                         wchar_t* psz = static_cast<wchar_t*>(GlobalLock(hData));
-                        if (psz) {
-                            self->input_text += psz;
-                            GlobalUnlock(hData);
-                        }
+                        if (psz) { self->input_text += psz; GlobalUnlock(hData); }
                     }
                     CloseClipboard();
                     self->updateQuery();
@@ -513,7 +539,6 @@ private:
             }
             if (wp == VK_SPACE && !self->active_chip.has_value() && !self->input_text.empty()
                 && self->input_text.find(L' ') == std::wstring::npos) {
-                // Only trigger search chips on the first word of an empty box
                 std::wstring trig = toLower(self->input_text);
                 for (auto& p : *self->plugins) {
                     if (auto chip = p->matchChip(trig)) {
@@ -532,10 +557,7 @@ private:
 
         case WM_LBUTTONDOWN: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
-            if (PtInRect(&self->gear_rect, pt)) {
-                self->openSettingsDirectly();
-                return 0;
-            }
+            if (PtInRect(&self->gear_rect, pt)) { self->openSettingsDirectly(); return 0; }
             int idx = self->hitTestRow(pt);
             if (idx >= 0) {
                 self->selected_idx = idx;
@@ -559,14 +581,14 @@ private:
             }
             return 0;
         }
-        case WM_LBUTTONUP: {
+        case WM_LBUTTONUP:
             if (self->dragging_candidate) {
                 self->dragging_candidate = false;
                 ReleaseCapture();
                 self->executeSelected();
             }
             return 0;
-        }
+
         case WM_RBUTTONUP: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
             int idx = self->hitTestRow(pt);
@@ -585,9 +607,7 @@ private:
             return 0;
         }
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE && self->is_visible) {
-                self->hide();
-            }
+            if (LOWORD(wp) == WA_INACTIVE && self->is_visible) self->hide();
             return 0;
         }
         return DefWindowProcW(h, msg, wp, lp);
