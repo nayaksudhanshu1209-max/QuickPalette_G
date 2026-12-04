@@ -8,11 +8,13 @@
 
 namespace ShellUtils {
 
-    // Enable Dark Glassy Blur (Win10 + Win11)
-    inline void enableGlassEffect(HWND hwnd) {
+    // Enable or disable Dark Glassy Blur + Win11 corner preference
+    inline void enableGlassEffect(HWND hwnd, bool enableBlur, int cornerRadius) {
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-        int corner = 2; // DWMWCP_ROUND (Win11)
+
+        // Win11 native corner preference (1 = DoNotRound, 2 = Round)
+        int corner = (cornerRadius > 0) ? 2 : 1;
         DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
         struct ACCENT_POLICY { int AccentState; int AccentFlags; int GradientColor; int AnimationId; };
@@ -23,11 +25,21 @@ namespace ShellUtils {
         if (user32) {
             auto fn = reinterpret_cast<pSetWCA>(GetProcAddress(user32, "SetWindowCompositionAttribute"));
             if (fn) {
-                // ACCENT_ENABLE_BLURBEHIND (3) stays silky smooth on 4GB RAM / low-end GPUs
-                ACCENT_POLICY policy{ 3, 2, (int)0xCC16161C, 0 };
+                int state = enableBlur ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
+                ACCENT_POLICY policy{ state, 2, (int)0xCC16161C, 0 };
                 WINDOWCOMPOSITIONATTRIBDATA data{ 19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy) };
                 fn(hwnd, &data);
             }
+        }
+    }
+
+    // Apply exact rounded corner clipping (works on Windows 10 & 11 for any radius)
+    inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius) {
+        if (radius > 0) {
+            HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+            SetWindowRgn(hwnd, rgn, TRUE);
+        } else {
+            SetWindowRgn(hwnd, nullptr, TRUE);
         }
     }
 
@@ -50,8 +62,7 @@ namespace ShellUtils {
         }
     }
 
-    // Native Windows 10/11 Shell Context Menu + "Hide from suggestions"
-    // Returns true if user clicked "Hide from suggestions"
+    // Native Windows 10/11 Shell Context Menu + "Hide from QuickPalette"
     inline bool showContextMenu(HWND hwnd, const std::wstring& shellPath, POINT pt) {
         const UINT HIDE_CMD_ID = 9999;
         HMENU hMenu = CreatePopupMenu();
@@ -98,7 +109,6 @@ namespace ShellUtils {
         return didHide;
     }
 
-    // Minimal IDropSource for OLE Drag-and-Drop (creates shortcuts when dragged to Desktop)
     class SimpleDropSource : public IDropSource {
         LONG ref_ = 1;
     public:
