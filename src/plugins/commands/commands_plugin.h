@@ -51,7 +51,7 @@ public:
                 SearchResult r;
                 r.id = c.id;
                 r.title = c.title;
-                r.subtitle = c.sub;
+                r.subtitle = L"";
                 r.category = L"Commands";
                 r.badge = L"CMD";
                 r.score = sc + 150;
