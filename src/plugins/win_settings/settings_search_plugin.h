@@ -43,7 +43,7 @@ public:
                 SearchResult r;
                 r.id = L"winset:" + s.uri;
                 r.title = s.title;
-                r.subtitle = L"Windows Settings (" + s.uri + L")";
+                r.subtitle = L"";
                 r.category = L"Settings";
                 r.badge = L"SET";
                 r.score = sc + 120;
