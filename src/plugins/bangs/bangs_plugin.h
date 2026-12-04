@@ -76,13 +76,13 @@ public:
 
                     if (trimmedQ.empty()) {
                         r.title = L"Open " + b.label + L" Homepage";
-                        r.subtitle = homepage;
+                        r.subtitle = L"";
                         r.on_execute = [homepage]() {
                             ShellExecuteW(nullptr, L"open", homepage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         };
                     } else {
                         r.title = L"Search " + b.label + L" for \"" + trimmedQ + L"\"";
-                        r.subtitle = b.url_template;
+                        r.subtitle = L"";
                         std::wstring tmpl = b.url_template;
                         r.on_execute = [tmpl, trimmedQ]() {
                             std::wstring url = tmpl;
@@ -117,7 +117,7 @@ public:
                 SearchResult r;
                 r.id = L"habit:" + domain;
                 r.title = domain;
-                r.subtitle = L"Open learned URL (visited " + std::to_wstring(count) + L"x)";
+                r.subtitle = L"";
                 r.category = L"Web";
                 r.badge = L"URL";
                 r.ghost_text = domain;
@@ -139,7 +139,7 @@ public:
             SearchResult r;
             r.id = L"url:" + low;
             r.title = L"Open " + text;
-            r.subtitle = L"Launch in default browser (learns your habit)";
+            r.subtitle = L"";
             r.category = L"Web";
             r.badge = L"URL";
             r.score = 750;
