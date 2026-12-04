@@ -1,0 +1,73 @@
+#pragma once
+#include <windows.h>
+#include <shellapi.h>
+#include <vector>
+#include "../../core/plugin_api.h"
+#include "../../core/config.h"
+
+class CommandsPlugin : public IPlugin {
+    AppConfig* cfg_ = nullptr;
+
+    struct BuiltinCmd {
+        std::wstring id;
+        std::wstring title;
+        std::wstring sub;
+        std::function<void()> fn;
+    };
+
+    std::vector<BuiltinCmd> builtins_ = {
+        {L"cmd:lock",    L"Lock PC",            L"Lock Windows session immediately", []() { LockWorkStation(); }},
+        {L"cmd:sleep",   L"Sleep PC",           L"Put computer to sleep",            []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
+        {L"cmd:restart", L"Restart PC",         L"Reboot Windows",                   []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
+        {L"cmd:shutdown",L"Shutdown PC",        L"Power off computer",               []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
+        {L"cmd:bin",     L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",    []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
+        {L"cmd:quit",    L"Quit QuickPalette",  L"Exit QuickPalette completely",     []() { PostQuitMessage(0); }}
+    };
+
+public:
+    std::wstring name() const override { return L"Commands"; }
+    void init(AppContext& ctx) override { cfg_ = ctx.config; }
+    void onConfigReload(AppContext& ctx) override { cfg_ = ctx.config; }
+
+    void query(const std::wstring& text, const std::optional<ChipInfo>& active_chip,
+               std::vector<SearchResult>& out) override {
+        if (active_chip.has_value() || text.empty()) return;
+        std::wstring q = toLower(text);
+
+        for (const auto& c : builtins_) {
+            int sc = fuzzyScore(q, c.title);
+            if (sc > 0) {
+                SearchResult r;
+                r.id = c.id;
+                r.title = c.title;
+                r.subtitle = c.sub;
+                r.category = L"Commands";
+                r.badge = L"CMD";
+                r.score = sc + 150;
+                r.accent = RGB(248, 113, 113);
+                r.on_execute = c.fn;
+                out.push_back(std::move(r));
+            }
+        }
+
+        if (!cfg_) return;
+        for (const auto& uc : cfg_->custom_commands) {
+            int sc = fuzzyScore(q, uc.name);
+            if (sc > 0) {
+                SearchResult r;
+                r.id = L"ucmd:" + uc.name;
+                r.title = uc.name;
+                r.subtitle = L"Custom command: " + uc.command;
+                r.category = L"Commands";
+                r.badge = L"CMD";
+                r.score = sc + 160;
+                r.accent = RGB(251, 146, 60);
+                std::wstring cmd = uc.command;
+                r.on_execute = [cmd]() {
+                    ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c start \"\" " + cmd).c_str(), nullptr, SW_HIDE);
+                };
+                out.push_back(std::move(r));
+            }
+        }
+    }
+};
