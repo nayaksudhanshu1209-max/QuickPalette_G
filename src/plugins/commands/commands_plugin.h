@@ -12,16 +12,27 @@ class CommandsPlugin : public IPlugin {
         std::wstring id;
         std::wstring title;
         std::wstring sub;
+        std::wstring synonyms;
         std::function<void()> fn;
     };
 
     std::vector<BuiltinCmd> builtins_ = {
-        {L"cmd:lock",    L"Lock PC",            L"Lock Windows session immediately", []() { LockWorkStation(); }},
-        {L"cmd:sleep",   L"Sleep PC",           L"Put computer to sleep",            []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
-        {L"cmd:restart", L"Restart PC",         L"Reboot Windows",                   []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
-        {L"cmd:shutdown",L"Shutdown PC",        L"Power off computer",               []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
-        {L"cmd:bin",     L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",    []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
-        {L"cmd:quit",    L"Quit QuickPalette",  L"Exit QuickPalette completely",     []() { PostQuitMessage(0); }}
+        {L"cmd:snip",     L"Take Screenshot",    L"Open Windows Snip & Sketch capture overlay",  L"snip capture screenshot screenclip grab",
+            []() { ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr, SW_SHOWNORMAL); }},
+        {L"cmd:taskmgr",  L"Task Manager",       L"View running apps, CPU & RAM usage",          L"taskmgr processes cpu ram memory kill freeze",
+            []() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); }},
+        {L"cmd:lock",     L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure",
+            []() { LockWorkStation(); }},
+        {L"cmd:sleep",    L"Sleep PC",           L"Put computer to sleep",                       L"sleep suspend standby hibernate",
+            []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
+        {L"cmd:restart",  L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset",
+            []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
+        {L"cmd:shutdown", L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off",
+            []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
+        {L"cmd:bin",      L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage",
+            []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
+        {L"cmd:quit",     L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop",
+            []() { PostQuitMessage(0); }}
     };
 
 public:
@@ -35,7 +46,7 @@ public:
         std::wstring q = toLower(text);
 
         for (const auto& c : builtins_) {
-            int sc = fuzzyScore(q, c.title);
+            int sc = matchWithSynonyms(q, c.title, c.synonyms);
             if (sc > 0) {
                 SearchResult r;
                 r.id = c.id;
