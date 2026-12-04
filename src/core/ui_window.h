@@ -202,13 +202,11 @@ public:
             }
 
             std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
-            std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
                 bool aWeb = (a.category == L"Web");
                 bool bWeb = (b.category == L"Web");
                 if (aWeb != bWeb) return !aWeb;
                 return a.score > b.score;
             });
-
             if ((int)results.size() > config->max_results)
                 results.resize(config->max_results);
 
