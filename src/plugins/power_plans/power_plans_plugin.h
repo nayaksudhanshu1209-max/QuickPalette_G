@@ -71,7 +71,7 @@ public:
                 SearchResult r;
                 r.id = p.id;
                 r.title = p.title;
-                r.subtitle = p.subtitle;
+                r.subtitle = L"";
                 r.category = L"Power Plans";
                 r.badge = L"PWR";
                 r.score = sc + 180;
