@@ -122,13 +122,11 @@ public:
         int x = (sx - config->win_width) / 2;
         int y = (sy * config->y_offset_percent) / 100;
 
-        // 1. Set alpha, position, size, and rounded corners WHILE STILL HIDDEN
         SetLayeredWindowAttributes(hwnd, 0, (BYTE)current_alpha, LWA_ALPHA);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, config->header_height,
             SWP_NOACTIVATE | SWP_HIDEWINDOW);
         ShellUtils::applyRoundedRegion(hwnd, config->win_width, config->header_height, config->corner_radius);
 
-        // 2. Show once and force an immediate clean paint before focus
         is_visible = true;
         caret_visible = true;
         ShowWindow(hwnd, SW_SHOW);
@@ -159,6 +157,45 @@ public:
             results.erase(std::remove_if(results.begin(), results.end(), [&](const SearchResult& r) {
                 return !r.id.empty() && config->hidden_ids.count(r.id) > 0;
             }), results.end());
+
+            // Automatic web search fallback when no results match
+            if (results.empty() && !active_chip.has_value()) {
+                std::wstring trimmed = AppConfig::trim(input_text);
+                if (!trimmed.empty()) {
+                    std::wstring label = L"Google";
+                    std::wstring tmpl = L"https://www.google.com/search?q={q}";
+                    COLORREF accent = RGB(66, 133, 244);
+
+                    if (!config->bangs.empty()) {
+                        const BangDef* def = &config->bangs[0];
+                        for (const auto& b : config->bangs) {
+                            if (toLower(b.trigger) == L"g") { def = &b; break; }
+                        }
+                        label = def->label;
+                        tmpl = def->url_template;
+                        accent = def->color;
+                    }
+
+                    SearchResult r;
+                    r.id = L"fallback:web";
+                    r.title = L"Search " + label + L" for \"" + trimmed + L"\"";
+                    r.subtitle = L"No local results — press Enter to search the web";
+                    r.category = L"Web";
+                    r.badge = L"WEB";
+                    r.score = 1;
+                    r.accent = accent;
+                    r.on_execute = [tmpl, trimmed]() {
+                        std::wstring url = tmpl;
+                        std::wstring encoded = ShellUtils::urlEncode(trimmed);
+                        size_t pos = url.find(L"{q}");
+                        if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                        else url += encoded;
+                        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+                        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    };
+                    results.push_back(std::move(r));
+                }
+            }
 
             std::stable_sort(results.begin(), results.end(), [](const SearchResult& a, const SearchResult& b) {
                 bool aWeb = (a.category == L"Web");
