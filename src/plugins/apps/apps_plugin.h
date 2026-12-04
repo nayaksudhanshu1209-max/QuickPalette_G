@@ -49,7 +49,7 @@ public:
                 SearchResult r;
                 r.id = L"app:" + app.aumid;
                 r.title = app.name;
-                r.subtitle = L"Application";
+                r.subtitle = L"";
                 r.category = L"Apps";
                 r.badge = L"APP";
                 r.shell_path = app.shell_path;
