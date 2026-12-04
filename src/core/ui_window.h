@@ -179,7 +179,7 @@ public:
                     SearchResult r;
                     r.id = L"fallback:web";
                     r.title = L"Search " + label + L" for \"" + trimmed + L"\"";
-                    r.subtitle = L"No local results — press Enter to search the web";
+                    r.subtitle = L"";
                     r.category = L"Web";
                     r.badge = L"WEB";
                     r.score = 1;
