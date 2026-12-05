@@ -11,9 +11,14 @@ namespace ShellUtils {
 
     inline bool isRealFilePath(const std::wstring& path) {
         if (path.empty()) return false;
-        if (path.rfind(L"shell:", 0) == 0) return false;
-        std::error_code ec;
-        return std::filesystem::exists(std::filesystem::path(path), ec);
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES;
+    }
+
+    inline bool isDirectoryPath(const std::wstring& path) {
+        if (path.empty()) return false;
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
     }
 
     // Enable or disable Dark Glassy Blur + Win11 corner preference
@@ -87,10 +92,10 @@ namespace ShellUtils {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     }
 
-    inline void showOpenWithDialog(HWND hwnd, const std::wstring& path) {
-        if (!isRealFilePath(path)) return;
+    inline void openWithDialog(const std::wstring& path) {
+        if (!isRealFilePath(path) || isDirectoryPath(path)) return;
         std::wstring args = L"shell32.dll,OpenAs_RunDLL " + path;
-        ShellExecuteW(hwnd, L"open", L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     }
 
     inline void showFileProperties(HWND hwnd, const std::wstring& path) {
@@ -131,7 +136,6 @@ namespace ShellUtils {
         ShellExecuteW(nullptr, L"runas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
-    // Native Windows Shell Context Menu (accessible from the themed menu if needed)
     inline bool showContextMenu(HWND hwnd, const std::wstring& shellPath, POINT pt) {
         const UINT HIDE_CMD_ID = 9999;
         HMENU hMenu = CreatePopupMenu();
