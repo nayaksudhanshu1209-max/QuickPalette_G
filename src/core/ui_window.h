@@ -92,7 +92,7 @@ public:
 
     void applyAppearance() {
         ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius);
-        SetLayeredWindowAttributes(hwnd, 0, (BYTE)config->opacity, LWA_ALPHA);
+        SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)config->opacity, LWA_COLORKEY | LWA_ALPHA);
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - config->win_width) / 2;
@@ -122,7 +122,7 @@ public:
         int x = (sx - config->win_width) / 2;
         int y = (sy * config->y_offset_percent) / 100;
 
-        SetLayeredWindowAttributes(hwnd, 0, (BYTE)current_alpha, LWA_ALPHA);
+        SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)current_alpha, LWA_COLORKEY | LWA_ALPHA);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, config->header_height,
             SWP_NOACTIVATE | SWP_HIDEWINDOW);
         ShellUtils::applyRoundedRegion(hwnd, config->win_width, config->header_height, config->corner_radius);
@@ -314,15 +314,18 @@ private:
             BYTE acG = GetGValue(config->accent_color);
             BYTE acB = GetBValue(config->accent_color);
 
-            // Background fill
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
-            g.FillRectangle(&bgBrush, 0, 0, w, h);
+            // Clear outside corners with transparent color key
+          Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
+          g.FillRectangle(&keyBrush, 0, 0, w, h);
 
-            // Outer rounded border
-            Gdiplus::GraphicsPath borderPath;
-            addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
-            Gdiplus::Pen borderPen(Gdiplus::Color(85, 255, 255, 255), 1.2f);
-            g.DrawPath(&borderPen, &borderPath);
+          // Rounded background fill + outer border
+          Gdiplus::GraphicsPath borderPath;
+          addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
+          Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
+          g.FillPath(&bgBrush, &borderPath);
+
+          Gdiplus::Pen borderPen(Gdiplus::Color(85, 255, 255, 255), 1.2f);
+          g.DrawPath(&borderPen, &borderPath);
 
             float fInput = (float)config->font_size;
             float fTitle = std::max(11.0f, fInput - 2.0f);
@@ -522,7 +525,7 @@ private:
                 float targetAlpha = (float)self->config->opacity;
                 if (self->current_alpha < targetAlpha) {
                     self->current_alpha = std::min(targetAlpha, self->current_alpha + 40.0f);
-                    SetLayeredWindowAttributes(h, 0, (BYTE)self->current_alpha, LWA_ALPHA);
+                    SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)current_alpha, LWA_COLORKEY | LWA_ALPHA);
                     changed = true;
                 }
                 if (changed) InvalidateRect(h, nullptr, FALSE);
