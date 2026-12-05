@@ -196,6 +196,7 @@ public:
                     results.push_back(std::move(r));
                 }
             }
+
             // Apply Frecency (frequency + recency per query prefix)
             for (auto& r : results) {
                 r.score += config->getFrecencyBoost(input_text, r.id);
@@ -207,6 +208,7 @@ public:
                 if (aWeb != bWeb) return !aWeb;
                 return a.score > b.score;
             });
+
             if ((int)results.size() > config->max_results)
                 results.resize(config->max_results);
 
@@ -451,7 +453,7 @@ private:
                     g.DrawString(item.badge.c_str(), -1, &badgeFont,
                         Gdiplus::PointF(rowBox.X + 16.0f, badgeY + 6.0f), &badgeFg);
 
-                    // Title & optional subtitle (center title vertically if subtitle is empty)
+                    // Title & optional subtitle (vertically centered when subtitle is empty)
                     if (item.subtitle.empty()) {
                         float titleY = rowBox.Y + (rowBox.Height - fTitle * 1.35f) / 2.0f;
                         g.DrawString(item.title.c_str(), -1, &titleFont,
@@ -464,6 +466,8 @@ private:
                         g.DrawString(item.subtitle.c_str(), -1, &subFont,
                             Gdiplus::PointF(rowBox.X + 56.0f, subY), &mutedBrush);
                     }
+
+                    y += rowH;
                 }
             }
         }
