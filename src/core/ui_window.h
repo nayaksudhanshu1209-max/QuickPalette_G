@@ -34,11 +34,9 @@ public:
     int selected_idx = 0;
     std::wstring current_ghost;
 
-    // Inline Rename mode state
     bool rename_mode = false;
     std::wstring rename_target_path;
 
-    // Themed integrated Context Menu state
     struct MenuAction {
         std::wstring label;
         std::function<void()> fn;
@@ -266,7 +264,6 @@ public:
     }
 
 private:
-    // ==================== TEXT SELECTION HELPERS ====================
     bool hasSelection() const { return sel_anchor != caret_pos; }
     size_t selStart() const { return std::min(sel_anchor, caret_pos); }
     size_t selEnd() const { return std::max(sel_anchor, caret_pos); }
@@ -297,6 +294,8 @@ private:
         bool isApp  = (item.category == L"Apps");
         bool isWeb  = (item.category == L"Web");
         bool isCalc = (item.category == L"Calculator");
+        bool realFile = ShellUtils::isRealFilePath(item.shell_path);
+        bool isDir    = ShellUtils::isDirectoryPath(item.shell_path);
 
         // 1. Primary action
         if (isCalc) {
@@ -307,18 +306,20 @@ private:
             menu_items.push_back({ L"Open", [this, item]() { hide(); if (item.on_execute) item.on_execute(); } });
         }
 
-        // 2. Category-specific actions
-        if (isFile && !item.shell_path.empty()) {
+        // 2. Category-specific actions (verified real paths only -> no "Windows cannot find" errors)
+        if (isFile && realFile) {
             std::wstring p = item.shell_path;
-            menu_items.push_back({ L"Open File Location", [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
-            menu_items.push_back({ L"Copy Path",          [this, p]() { ShellUtils::copyTextToClipboard(hwnd, p); menu_open = false; InvalidateRect(hwnd, nullptr, FALSE); } });
-            menu_items.push_back({ L"Rename",             [this, p]() { startInlineRename(p); } });
+            if (!isDir) {
+                menu_items.push_back({ L"Open With...", [this, p]() { hide(); ShellUtils::openWithDialog(p); } });
+            }
+            menu_items.push_back({ L"Open File Location",   [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
+            menu_items.push_back({ L"Rename",               [this, p]() { startInlineRename(p); } });
             menu_items.push_back({ L"Delete (Recycle Bin)", [this, p]() {
                 ShellUtils::deleteToRecycleBin(hwnd, p);
                 menu_open = false;
                 if (ctx.reload_config) ctx.reload_config();
             } });
-            menu_items.push_back({ L"Properties",         [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
+            menu_items.push_back({ L"Properties",           [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
             menu_items.push_back({ L"Windows Shell Menu...", [this, p]() {
                 menu_open = false;
                 POINT pt; GetCursorPos(&pt);
@@ -326,28 +327,20 @@ private:
             } });
         } else if (isApp) {
             std::wstring p = item.shell_path;
-            if (!p.empty() && p.rfind(L"shell:", 0) != 0) {
+            if (realFile) {
                 menu_items.push_back({ L"Run as Administrator", [this, p]() { hide(); ShellUtils::runAsAdmin(p); } });
                 menu_items.push_back({ L"Open File Location",   [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
                 menu_items.push_back({ L"Properties",           [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
-            }
-            if (!p.empty()) {
-                menu_items.push_back({ L"Copy Path / ID", [this, p]() { ShellUtils::copyTextToClipboard(hwnd, p); menu_open = false; InvalidateRect(hwnd, nullptr, FALSE); } });
-                menu_items.push_back({ L"Windows Shell Menu...", [this, p]() {
-                    menu_open = false;
-                    POINT pt; GetCursorPos(&pt);
-                    ShellUtils::showContextMenu(hwnd, p, pt);
+            } else {
+                // UWP / Store app (e.g. Media Player, Camera, Calculator) -> open App Settings safely
+                menu_items.push_back({ L"App Settings", [this]() {
+                    hide();
+                    ShellExecuteW(nullptr, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
                 } });
             }
-        } else if (isWeb) {
-            std::wstring t = item.title;
-            menu_items.push_back({ L"Copy Text", [this, t]() { ShellUtils::copyTextToClipboard(hwnd, t); menu_open = false; InvalidateRect(hwnd, nullptr, FALSE); } });
-        } else if (!isCalc) {
-            std::wstring t = item.title;
-            menu_items.push_back({ L"Copy Name", [this, t]() { ShellUtils::copyTextToClipboard(hwnd, t); menu_open = false; InvalidateRect(hwnd, nullptr, FALSE); } });
         }
 
-        // 3. Universal Hide action (except Calculator & fallback web)
+        // 3. Universal Hide action
         if (!item.id.empty() && item.id != L"calc:result" && item.id != L"fallback:web") {
             std::wstring id = item.id;
             menu_items.push_back({ L"Hide from QuickPalette", [this, id]() {
@@ -361,6 +354,13 @@ private:
         menu_open = !menu_items.empty();
         recalcTargetHeight();
         InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void executeMenuAction() {
+        if (!menu_open || menu_idx < 0 || menu_idx >= (int)menu_items.size()) return;
+        auto fn = menu_items[menu_idx].fn;
+        menu_open = false;
+        if (fn) fn();
     }
 
     void startInlineRename(const std::wstring& path) {
@@ -518,9 +518,8 @@ private:
             commitInlineRename();
             return;
         }
-        if (menu_open && menu_idx >= 0 && menu_idx < (int)menu_items.size()) {
-            auto fn = menu_items[menu_idx].fn;
-            if (fn) fn();
+        if (menu_open) {
+            executeMenuAction();
             return;
         }
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
@@ -586,11 +585,9 @@ private:
             BYTE acG = GetGValue(config->accent_color);
             BYTE acB = GetBValue(config->accent_color);
 
-            // Clear outside corners with transparent color key
             Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
             g.FillRectangle(&keyBrush, 0, 0, w, h);
 
-            // Rounded background fill + outer border
             Gdiplus::GraphicsPath borderPath;
             addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
             Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
@@ -620,7 +617,6 @@ private:
             int hdrH = current_header_h;
             float midY = baseHdrH / 2.0f;
 
-            // Search icon
             Gdiplus::Pen iconPen(Gdiplus::Color(220, acR, acG, acB), 2.0f);
             g.DrawEllipse(&iconPen, 20.0f, midY - 9.0f, 14.0f, 14.0f);
             g.DrawLine(&iconPen, 32.0f, midY + 3.0f, 38.0f, midY + 9.0f);
@@ -628,7 +624,6 @@ private:
             float cursorX = 50.0f;
             float textY = midY - (fInput * 0.68f);
 
-            // Active chip pill
             if (active_chip.has_value()) {
                 Gdiplus::RectF box;
                 g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
@@ -647,7 +642,6 @@ private:
                 cursorX += chipW + 10.0f;
             }
 
-            // Input text with selection highlight & multiline wrapping
             if (input_text.empty() && !active_chip.has_value()) {
                 g.DrawString(L"Search", -1, &inputFont, Gdiplus::PointF(cursorX, textY), &mutedBrush);
             } else {
@@ -668,7 +662,6 @@ private:
                     size_t lnStart = ln.start_idx;
                     size_t lnEnd = ln.start_idx + ln.text.size();
 
-                    // Draw selection highlight on this line
                     if (sA != sB && sB > lnStart && sA < lnEnd) {
                         size_t hs = std::max(sA, lnStart) - lnStart;
                         size_t he = std::min(sB, lnEnd) - lnStart;
@@ -683,7 +676,6 @@ private:
                             Gdiplus::PointF(cursorX, curY), &fmt, &whiteBrush);
                     }
 
-                    // Locate caret position
                     if (caret_pos >= lnStart && caret_pos <= lnEnd) {
                         caretDrawX = cursorX + measureTextW(g, inputFont, fmt, ln.text.substr(0, caret_pos - lnStart));
                         caretDrawY = curY;
@@ -692,7 +684,6 @@ private:
                     if (i + 1 < lines.size()) curY += lineH;
                 }
 
-                // Inline ghost text
                 if (!current_ghost.empty() && lines.size() == 1 && caret_pos == input_text.size() && !hasSelection()) {
                     float lastW = measureTextW(g, inputFont, fmt, lines[0].text);
                     float ghostW = measureTextW(g, inputFont, fmt, current_ghost);
@@ -702,18 +693,15 @@ private:
                     }
                 }
 
-                // Blinking caret
                 if (caret_visible && !menu_open) {
                     Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
                     g.DrawLine(&caretPen, caretDrawX + 1.0f, caretDrawY + 1.0f, caretDrawX + 1.0f, caretDrawY + fInput * 1.25f);
                 }
             }
 
-            // Settings gear button
             gear_rect = { w - 44, (int)(midY - 15), w - 14, (int)(midY + 15) };
             g.DrawString(L"\u2699", -1, &inputFont, Gdiplus::PointF((float)gear_rect.left + 5, textY), &mutedBrush);
 
-            // Categorized results
             row_rects.clear();
             if (!results.empty()) {
                 Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
@@ -776,7 +764,7 @@ private:
                 }
             }
 
-            // Integrated Themed Context Menu Overlay (follows palette theme)
+            // Integrated Themed Context Menu Overlay
             if (menu_open && !menu_items.empty()) {
                 int mH = (int)menu_items.size() * MENU_ITEM_H + 12;
                 int mX = w - MENU_W - 14;
@@ -784,7 +772,6 @@ private:
                 if (mY + mH > h - 8) mY = std::max(8, h - mH - 8);
                 menu_box = { mX, mY, mX + MENU_W, mY + mH };
 
-                // Subtle dim overlay behind menu
                 Gdiplus::SolidBrush dimBr(Gdiplus::Color(70, 0, 0, 0));
                 g.FillRectangle(&dimBr, 0, hdrH + 1, w, h - hdrH - 1);
 
@@ -887,7 +874,7 @@ private:
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-            // Context menu keyboard navigation
+            // Context menu keyboard navigation: Up/Down to select, Right Arrow or Enter to execute, Left/Esc to close
             if (self->menu_open) {
                 if (wp == VK_ESCAPE || wp == VK_LEFT) {
                     self->menu_open = false;
@@ -905,8 +892,8 @@ private:
                     InvalidateRect(h, nullptr, FALSE);
                     return 0;
                 }
-                if (wp == VK_RETURN) {
-                    self->executeSelected();
+                if (wp == VK_RETURN || wp == VK_RIGHT) {
+                    self->executeMenuAction();
                     return 0;
                 }
                 return 0;
@@ -925,12 +912,10 @@ private:
                 return 0;
             }
 
-            // Ctrl+Enter -> Open themed context menu for selected suggestion
-            if (wp == VK_RETURN && ctrl && !self->rename_mode && !self->results.empty()) {
-                self->openThemedContextMenu(self->selected_idx);
+            if (wp == VK_RETURN) {
+                self->executeSelected();
                 return 0;
             }
-            if (wp == VK_RETURN) { self->executeSelected(); return 0; }
 
             // Text selection & clipboard shortcuts
             if (ctrl && wp == 'A') {
@@ -968,7 +953,7 @@ private:
                 return 0;
             }
 
-            // Caret movement & Shift-selection
+            // Caret movement & Right Arrow -> Context Menu
             if (wp == VK_LEFT) {
                 if (!shift && self->hasSelection()) {
                     self->caret_pos = self->sel_anchor = self->selStart();
@@ -980,9 +965,10 @@ private:
                 return 0;
             }
             if (wp == VK_RIGHT) {
-                if (!shift && !self->hasSelection() && self->caret_pos == self->input_text.size() && !self->current_ghost.empty()) {
-                    self->insertTextAtCaret(self->current_ghost);
-                    self->updateQuery();
+                // When at the end of input with results showing, Right Arrow opens the themed Context Menu
+                if (!shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
+                    && !self->rename_mode && !self->results.empty()) {
+                    self->openThemedContextMenu(self->selected_idx);
                     return 0;
                 }
                 if (!shift && self->hasSelection()) {
@@ -1095,7 +1081,7 @@ private:
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0) {
                     self->menu_idx = mIdx;
-                    self->executeSelected();
+                    self->executeMenuAction();
                 } else {
                     self->menu_open = false;
                     self->recalcTargetHeight();
