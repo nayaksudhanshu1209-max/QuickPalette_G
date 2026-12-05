@@ -23,20 +23,15 @@ class BangsPlugin : public IPlugin {
         return false;
     }
 
-    // Extracts the root homepage (e.g. "https://www.youtube.com/results?search_query=" -> "https://www.youtube.com/")
     static std::wstring extractHomepage(const std::wstring& url) {
         size_t schemePos = url.find(L"://");
         if (schemePos != std::wstring::npos) {
             size_t pathPos = url.find(L'/', schemePos + 3);
-            if (pathPos != std::wstring::npos) {
-                return url.substr(0, pathPos + 1);
-            }
+            if (pathPos != std::wstring::npos) return url.substr(0, pathPos + 1);
             return url + L"/";
         }
         size_t pathPos = url.find(L'/');
-        if (pathPos != std::wstring::npos) {
-            return L"https://" + url.substr(0, pathPos + 1);
-        }
+        if (pathPos != std::wstring::npos) return L"https://" + url.substr(0, pathPos + 1);
         return L"https://" + url + L"/";
     }
 
@@ -69,6 +64,7 @@ public:
 
                     SearchResult r;
                     r.id = L"bang:" + b.trigger;
+                    r.subtitle = L"";
                     r.category = L"Web";
                     r.badge = L"WEB";
                     r.score = 1000;
@@ -76,26 +72,19 @@ public:
 
                     if (trimmedQ.empty()) {
                         r.title = L"Open " + b.label + L" Homepage";
-                        r.subtitle = L"";
                         r.on_execute = [homepage]() {
                             ShellExecuteW(nullptr, L"open", homepage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         };
                     } else {
                         r.title = L"Search " + b.label + L" for \"" + trimmedQ + L"\"";
-                        r.subtitle = L"";
                         std::wstring tmpl = b.url_template;
                         r.on_execute = [tmpl, trimmedQ]() {
                             std::wstring url = tmpl;
                             std::wstring encoded = ShellUtils::urlEncode(trimmedQ);
                             size_t pos = url.find(L"{q}");
-                            if (pos != std::wstring::npos) {
-                                url.replace(pos, 3, encoded);
-                            } else {
-                                url += encoded;
-                            }
-                            if (url.find(L"://") == std::wstring::npos) {
-                                url = L"https://" + url;
-                            }
+                            if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                            else url += encoded;
+                            if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
                             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         };
                     }
@@ -110,7 +99,7 @@ public:
         if (text.empty()) return;
         std::wstring low = toLower(text);
 
-        // 2. Habit-learned URLs (suggests & ghost-completes domains you open often)
+        // 2. Habit-learned URLs
         for (const auto& [domain, count] : cfg_->url_habits) {
             int sc = fuzzyScore(low, domain);
             if (sc > 0) {
@@ -134,7 +123,7 @@ public:
             }
         }
 
-        // 3. Direct well-known URL opener + learns habit on Enter
+        // 3. Direct well-known URL opener
         if (isWellKnownUrl(text)) {
             SearchResult r;
             r.id = L"url:" + low;
