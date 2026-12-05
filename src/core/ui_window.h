@@ -764,12 +764,25 @@ private:
                 }
             }
 
-            // Integrated Themed Context Menu Overlay
+            // Integrated Themed Context Menu Overlay (anchored next to the selected suggestion)
             if (menu_open && !menu_items.empty()) {
                 int mH = (int)menu_items.size() * MENU_ITEM_H + 12;
-                int mX = w - MENU_W - 14;
+                int mX = w - MENU_W - 18;
                 int mY = hdrH + 8;
-                if (mY + mH > h - 8) mY = std::max(8, h - mH - 8);
+
+                // Align vertically with the selected suggestion row
+                for (const auto& rr : row_rects) {
+                    if (rr.result_idx == selected_idx) {
+                        mY = rr.rc.top;
+                        break;
+                    }
+                }
+
+                // Clamp so the menu never clips past the bottom or header
+                if (mY + mH > h - 8) {
+                    mY = std::max(hdrH + 8, h - mH - 8);
+                }
+
                 menu_box = { mX, mY, mX + MENU_W, mY + mH };
 
                 Gdiplus::SolidBrush dimBr(Gdiplus::Color(70, 0, 0, 0));
