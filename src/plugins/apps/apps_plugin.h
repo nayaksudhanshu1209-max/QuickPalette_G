@@ -22,7 +22,6 @@ public:
     std::wstring name() const override { return L"Apps"; }
 
     void init(AppContext&) override {
-        // Delayed background indexing so low-end HDD boot never slows down
         std::thread([this]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             Sleep(2500);
@@ -53,7 +52,7 @@ public:
                 r.category = L"Apps";
                 r.badge = L"APP";
                 r.shell_path = app.shell_path;
-                r.score = sc + 200; // Local apps prioritized
+                r.score = sc + 200;
                 r.accent = RGB(56, 189, 248);
                 std::wstring launchTarget = L"shell:AppsFolder\\" + app.aumid;
                 r.on_execute = [launchTarget]() {
