@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <ole2.h>
 #include <string>
+#include <filesystem>
 
 namespace ShellUtils {
 
@@ -13,7 +14,6 @@ namespace ShellUtils {
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
 
-        // Win11 native DWM rounding only supports ~8px; disable it for larger custom radii
         int corner = (cornerRadius > 0 && cornerRadius <= 8) ? 2 : 1;
         DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
@@ -25,7 +25,6 @@ namespace ShellUtils {
         if (user32) {
             auto fn = reinterpret_cast<pSetWCA>(GetProcAddress(user32, "SetWindowCompositionAttribute"));
             if (fn) {
-                // DWM blur ignores custom radii > 8px and creates a square box, so only enable for <= 8px
                 int state = (enableBlur && cornerRadius <= 8) ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
                 ACCENT_POLICY policy{ state, 2, (int)0xCC16161C, 0 };
                 WINDOWCOMPOSITIONATTRIBDATA data{ 19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy) };
@@ -34,7 +33,6 @@ namespace ShellUtils {
         }
     }
 
-    // Apply exact rounded corner clipping (works on Windows 10 & 11 for any radius)
     inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius) {
         if (radius > 0) {
             HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
@@ -44,7 +42,6 @@ namespace ShellUtils {
         }
     }
 
-    // Configure Run at Windows Startup (uses --silent so boot is never hung)
     inline void setRunAtStartup(bool enable) {
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -63,7 +60,65 @@ namespace ShellUtils {
         }
     }
 
-    // Native Windows 10/11 Shell Context Menu + "Hide from QuickPalette"
+    inline void copyTextToClipboard(HWND hwnd, const std::wstring& text) {
+        if (text.empty()) return;
+        if (OpenClipboard(hwnd)) {
+            EmptyClipboard();
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+            if (hMem) {
+                memcpy(GlobalLock(hMem), text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+                GlobalUnlock(hMem);
+                SetClipboardData(CF_UNICODETEXT, hMem);
+            }
+            CloseClipboard();
+        }
+    }
+
+    inline void openFileLocation(const std::wstring& path) {
+        if (path.empty()) return;
+        std::wstring args = L"/select,\"" + path + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
+    inline void showFileProperties(HWND hwnd, const std::wstring& path) {
+        if (path.empty()) return;
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"properties";
+        sei.lpFile = path.c_str();
+        sei.nShow = SW_SHOW;
+        sei.fMask = SEE_MASK_INVOKEIDLIST;
+        ShellExecuteExW(&sei);
+    }
+
+    inline void deleteToRecycleBin(HWND hwnd, const std::wstring& path) {
+        if (path.empty()) return;
+        std::wstring dblNull = path;
+        dblNull.push_back(L'\0');
+        SHFILEOPSTRUCTW op{};
+        op.hwnd = hwnd;
+        op.wFunc = FO_DELETE;
+        op.pFrom = dblNull.c_str();
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+        SHFileOperationW(&op);
+    }
+
+    inline bool renamePath(const std::wstring& oldPath, const std::wstring& newName) {
+        if (oldPath.empty() || newName.empty()) return false;
+        std::error_code ec;
+        std::filesystem::path p(oldPath);
+        std::filesystem::path target = p.parent_path() / newName;
+        std::filesystem::rename(p, target, ec);
+        return !ec;
+    }
+
+    inline void runAsAdmin(const std::wstring& path) {
+        if (path.empty()) return;
+        ShellExecuteW(nullptr, L"runas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    // Native Windows Shell Context Menu (accessible from the themed menu if needed)
     inline bool showContextMenu(HWND hwnd, const std::wstring& shellPath, POINT pt) {
         const UINT HIDE_CMD_ID = 9999;
         HMENU hMenu = CreatePopupMenu();
