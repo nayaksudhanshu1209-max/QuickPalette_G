@@ -9,6 +9,13 @@
 
 namespace ShellUtils {
 
+    inline bool isRealFilePath(const std::wstring& path) {
+        if (path.empty()) return false;
+        if (path.rfind(L"shell:", 0) == 0) return false;
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(path), ec);
+    }
+
     // Enable or disable Dark Glassy Blur + Win11 corner preference
     inline void enableGlassEffect(HWND hwnd, bool enableBlur, int cornerRadius) {
         BOOL dark = TRUE;
@@ -75,13 +82,19 @@ namespace ShellUtils {
     }
 
     inline void openFileLocation(const std::wstring& path) {
-        if (path.empty()) return;
+        if (!isRealFilePath(path)) return;
         std::wstring args = L"/select,\"" + path + L"\"";
         ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     }
 
+    inline void showOpenWithDialog(HWND hwnd, const std::wstring& path) {
+        if (!isRealFilePath(path)) return;
+        std::wstring args = L"shell32.dll,OpenAs_RunDLL " + path;
+        ShellExecuteW(hwnd, L"open", L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
     inline void showFileProperties(HWND hwnd, const std::wstring& path) {
-        if (path.empty()) return;
+        if (!isRealFilePath(path)) return;
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.hwnd = hwnd;
@@ -93,7 +106,7 @@ namespace ShellUtils {
     }
 
     inline void deleteToRecycleBin(HWND hwnd, const std::wstring& path) {
-        if (path.empty()) return;
+        if (!isRealFilePath(path)) return;
         std::wstring dblNull = path;
         dblNull.push_back(L'\0');
         SHFILEOPSTRUCTW op{};
@@ -105,7 +118,7 @@ namespace ShellUtils {
     }
 
     inline bool renamePath(const std::wstring& oldPath, const std::wstring& newName) {
-        if (oldPath.empty() || newName.empty()) return false;
+        if (!isRealFilePath(oldPath) || newName.empty()) return false;
         std::error_code ec;
         std::filesystem::path p(oldPath);
         std::filesystem::path target = p.parent_path() / newName;
@@ -114,7 +127,7 @@ namespace ShellUtils {
     }
 
     inline void runAsAdmin(const std::wstring& path) {
-        if (path.empty()) return;
+        if (!isRealFilePath(path)) return;
         ShellExecuteW(nullptr, L"runas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
