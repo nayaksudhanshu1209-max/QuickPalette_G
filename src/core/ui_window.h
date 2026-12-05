@@ -315,17 +315,17 @@ private:
             BYTE acB = GetBValue(config->accent_color);
 
             // Clear outside corners with transparent color key
-          Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
-          g.FillRectangle(&keyBrush, 0, 0, w, h);
+            Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
+            g.FillRectangle(&keyBrush, 0, 0, w, h);
 
-          // Rounded background fill + outer border
-          Gdiplus::GraphicsPath borderPath;
-          addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
-          Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
-          g.FillPath(&bgBrush, &borderPath);
+            // Rounded background fill + outer border
+            Gdiplus::GraphicsPath borderPath;
+            addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, (float)config->corner_radius);
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
+            g.FillPath(&bgBrush, &borderPath);
 
-          Gdiplus::Pen borderPen(Gdiplus::Color(85, 255, 255, 255), 1.2f);
-          g.DrawPath(&borderPen, &borderPath);
+            Gdiplus::Pen borderPen(Gdiplus::Color(85, 255, 255, 255), 1.2f);
+            g.DrawPath(&borderPen, &borderPath);
 
             float fInput = (float)config->font_size;
             float fTitle = std::max(11.0f, fInput - 2.0f);
@@ -525,7 +525,7 @@ private:
                 float targetAlpha = (float)self->config->opacity;
                 if (self->current_alpha < targetAlpha) {
                     self->current_alpha = std::min(targetAlpha, self->current_alpha + 40.0f);
-                    SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)current_alpha, LWA_COLORKEY | LWA_ALPHA);
+                    SetLayeredWindowAttributes(h, RGB(1, 0, 1), (BYTE)self->current_alpha, LWA_COLORKEY | LWA_ALPHA);
                     changed = true;
                 }
                 if (changed) InvalidateRect(h, nullptr, FALSE);
