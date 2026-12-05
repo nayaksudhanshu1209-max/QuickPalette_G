@@ -13,8 +13,8 @@ namespace ShellUtils {
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
 
-        // Win11 native corner preference (1 = DoNotRound, 2 = Round)
-        int corner = (cornerRadius > 0) ? 2 : 1;
+        // Win11 native DWM rounding only supports ~8px; disable it for larger custom radii
+        int corner = (cornerRadius > 0 && cornerRadius <= 8) ? 2 : 1;
         DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
         struct ACCENT_POLICY { int AccentState; int AccentFlags; int GradientColor; int AnimationId; };
@@ -25,7 +25,8 @@ namespace ShellUtils {
         if (user32) {
             auto fn = reinterpret_cast<pSetWCA>(GetProcAddress(user32, "SetWindowCompositionAttribute"));
             if (fn) {
-                int state = enableBlur ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
+                // DWM blur ignores custom radii > 8px and creates a square box, so only enable for <= 8px
+                int state = (enableBlur && cornerRadius <= 8) ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
                 ACCENT_POLICY policy{ state, 2, (int)0xCC16161C, 0 };
                 WINDOWCOMPOSITIONATTRIBDATA data{ 19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy) };
                 fn(hwnd, &data);
