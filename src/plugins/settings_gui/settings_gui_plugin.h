@@ -111,7 +111,7 @@ public:
             SearchResult r;
             r.id = L"internal:settings_gui";
             r.title = L"QuickPalette Settings";
-            r.subtitle = L"Customize theme, size, folders, bangs & config.ini";
+            r.subtitle = L"";
             r.category = L"Commands";
             r.badge = L"CFG";
             r.score = sc + 250;
@@ -246,7 +246,7 @@ private:
         int y = (sy * preview_.y_offset_percent) / 100;
 
         ShellUtils::enableGlassEffect(preview_hwnd_, preview_.glass_blur, preview_.corner_radius);
-        SetLayeredWindowAttributes(preview_hwnd_, 0, (BYTE)preview_.opacity, LWA_ALPHA);
+        SetLayeredWindowAttributes(preview_hwnd_, RGB(1, 0, 1), (BYTE)preview_.opacity, LWA_COLORKEY | LWA_ALPHA);
         SetWindowPos(preview_hwnd_, HWND_TOPMOST, x, y, preview_.win_width, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ShellUtils::applyRoundedRegion(preview_hwnd_, preview_.win_width, totalH, preview_.corner_radius);
         InvalidateRect(preview_hwnd_, nullptr, FALSE);
@@ -276,11 +276,16 @@ private:
             BYTE acG = GetGValue(preview_.accent_color);
             BYTE acB = GetBValue(preview_.accent_color);
 
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
-            g.FillRectangle(&bgBrush, 0, 0, w, hh);
+            // Clear outside corners with transparent color key
+            Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
+            g.FillRectangle(&keyBrush, 0, 0, w, hh);
 
+            // Rounded background fill + outer border
             Gdiplus::GraphicsPath borderPath;
             addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)hh - 1.5f, (float)preview_.corner_radius);
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
+            g.FillPath(&bgBrush, &borderPath);
+
             Gdiplus::Pen borderPen(Gdiplus::Color(90, 255, 255, 255), 1.2f);
             g.DrawPath(&borderPen, &borderPath);
 
@@ -322,7 +327,7 @@ private:
             float itemRadius = std::min(8.0f, (float)preview_.corner_radius);
             int rowH = preview_.row_height;
             const wchar_t* titles[2] = { L"Calculator", L"Desktop Notes.txt" };
-            const wchar_t* subs[2]   = { L"Selected item preview (accent & row height)", L"Second item preview (font & spacing)" };
+            const wchar_t* subs[2]   = { L"", L"C:\\Users\\Desktop\\Notes.txt" };
             const wchar_t* badges[2] = { L"APP", L"FILE" };
 
             for (int i = 0; i < 2; ++i) {
@@ -345,8 +350,13 @@ private:
                 Gdiplus::SolidBrush badgeFg(Gdiplus::Color(255, acR, acG, acB));
                 g.DrawString(badges[i], -1, &badgeFont, Gdiplus::PointF(rowBox.X + 16.0f, badgeY + 6.0f), &badgeFg);
 
-                g.DrawString(titles[i], -1, &titleFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.12f), &whiteBr);
-                g.DrawString(subs[i], -1, &subFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.52f), &mutedBr);
+                if (subs[i][0] == L'\0') {
+                    float titleY = rowBox.Y + (rowBox.Height - fTitle * 1.35f) / 2.0f;
+                    g.DrawString(titles[i], -1, &titleFont, Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBr);
+                } else {
+                    g.DrawString(titles[i], -1, &titleFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.12f), &whiteBr);
+                    g.DrawString(subs[i], -1, &subFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.52f), &mutedBr);
+                }
                 y += rowH;
             }
         }
@@ -398,7 +408,7 @@ private:
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - WIN_W) / 2;
-        int y = std::max(120, (sy - WIN_H) / 2 + 60); // Positioned slightly lower so top preview is unobstructed
+        int y = std::max(120, (sy - WIN_H) / 2 + 60);
 
         dlg_ = CreateWindowExW(0, wc.lpszClassName, L"QuickPalette Settings",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -458,7 +468,7 @@ private:
         addCtrl(0, L"BUTTON", L"Unhide All Hidden Items", BS_OWNERDRAW, cx, 298, 200, 34, IDC_UNHIDE);
 
         // ==================== TAB 1: APPEARANCE (SLIDERS + LIVE DEMO) ====================
-        addCtrl(1, L"STATIC", L"Quick Theme Presets (move any slider to show live preview at top of screen):", 0, cx, 62, cw, 20, 0);
+        addCtrl(1, L"STATIC", L"Quick Theme Presets (hold any slider to preview at top of screen):", 0, cx, 62, cw, 20, 0);
         addCtrl(1, L"BUTTON", L"Midnight Glass", BS_OWNERDRAW, cx, 86, 125, 30, IDC_PRESET_GLASS);
         addCtrl(1, L"BUTTON", L"OLED Black",     BS_OWNERDRAW, cx + 135, 86, 115, 30, IDC_PRESET_OLED);
         addCtrl(1, L"BUTTON", L"Nord Dark",      BS_OWNERDRAW, cx + 260, 86, 115, 30, IDC_PRESET_NORD);
@@ -749,12 +759,10 @@ private:
         case WM_HSCROLL: {
             UINT code = LOWORD(wp);
             if (code == TB_THUMBTRACK) {
-                // Holding/dragging slider -> keep demo visible
                 self->is_dragging_slider_ = true;
                 KillTimer(h, TIMER_PREVIEW_HIDE);
                 self->updatePreviewFromControls(h, true);
             } else if (code == TB_ENDTRACK) {
-                // Released slider -> hide immediately if dragged, or briefly after a single click
                 if (self->is_dragging_slider_) {
                     self->is_dragging_slider_ = false;
                     KillTimer(h, TIMER_PREVIEW_HIDE);
@@ -763,7 +771,6 @@ private:
                     SetTimer(h, TIMER_PREVIEW_HIDE, 600, nullptr);
                 }
             } else {
-                // Single click on slider track or arrow keys -> show briefly then auto-hide
                 self->updatePreviewFromControls(h, true);
                 SetTimer(h, TIMER_PREVIEW_HIDE, 600, nullptr);
             }
@@ -854,6 +861,7 @@ private:
         }
 
         case WM_DESTROY:
+            KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->cleanupThemeResources();
             self->dlg_ = nullptr;
