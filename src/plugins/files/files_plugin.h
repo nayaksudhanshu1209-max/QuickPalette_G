@@ -20,12 +20,17 @@ class FilesPlugin : public IPlugin {
     std::mutex mtx_;
     AppConfig* cfg_ = nullptr;
 
+    static bool isHiddenOrSystem(const std::wstring& path) {
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+        return (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+    }
+
     static std::wstring cleanPathInput(const std::wstring& raw) {
         std::wstring s = AppConfig::trim(raw);
         if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
             s = AppConfig::trim(s.substr(1, s.size() - 2));
         }
-        // Expand environment variables like %USERPROFILE%\Desktop
         if (s.find(L'%') != std::wstring::npos) {
             wchar_t buf[MAX_PATH * 2]{};
             DWORD n = ExpandEnvironmentStringsW(s.c_str(), buf, MAX_PATH * 2);
@@ -66,7 +71,7 @@ public:
                std::vector<SearchResult>& out) override {
         if (active_chip.has_value() && active_chip->trigger != L"f") return;
 
-        // 1. Direct File or Folder Path Handler (works with or without 'f ' chip)
+        // 1. Direct File or Folder Path Handler
         std::wstring cleaned = cleanPathInput(text);
         if (looksLikePath(cleaned)) {
             std::error_code ec;
@@ -85,7 +90,7 @@ public:
                 r.category = L"Files";
                 r.badge = isDir ? L"DIR" : L"FILE";
                 r.shell_path = fullPath;
-                r.score = 2000; // Always top result for exact path
+                r.score = 2000;
                 r.accent = isDir ? RGB(251, 191, 36) : RGB(56, 189, 248);
                 r.on_execute = [fullPath]() {
                     ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -94,17 +99,19 @@ public:
                 return;
             }
 
-            // Partial path autocomplete: check parent directory for matching items
+            // Partial path autocomplete (skips hidden/system entries)
             fs::path parent = p.parent_path();
             std::wstring prefix = toLower(p.filename().wstring());
             if (!parent.empty() && fs::exists(parent, ec) && fs::is_directory(parent, ec)) {
                 int hits = 0;
                 for (auto it = fs::directory_iterator(parent, fs::directory_options::skip_permission_denied, ec);
                      it != fs::directory_iterator(); it.increment(ec)) {
+                    std::wstring fullPath = it->path().wstring();
+                    if (isHiddenOrSystem(fullPath)) continue;
+
                     std::wstring name = it->path().filename().wstring();
                     if (prefix.empty() || toLower(name).rfind(prefix, 0) == 0) {
                         bool isDir = it->is_directory(ec);
-                        std::wstring fullPath = it->path().wstring();
 
                         SearchResult r;
                         r.id = L"path:" + fullPath;
@@ -167,9 +174,14 @@ private:
                 if (!fs::exists(dir, ec)) continue;
                 for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
                      it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                    std::wstring fullPath = it->path().wstring();
+                    if (isHiddenOrSystem(fullPath)) {
+                        if (it->is_directory(ec)) it.disable_recursion_pending();
+                        continue;
+                    }
                     if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
                     if (scanned.size() >= 4000) break;
-                    scanned.push_back({ it->path().filename().wstring(), it->path().wstring() });
+                    scanned.push_back({ it->path().filename().wstring(), fullPath });
                 }
             }
             std::lock_guard<std::mutex> lock(mtx_);
