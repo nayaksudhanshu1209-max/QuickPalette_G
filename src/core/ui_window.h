@@ -14,6 +14,7 @@
 class PaletteWindow {
 public:
     static constexpr int CAT_H = 22;
+    static constexpr int MAX_INPUT_LINES = 4;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
 
@@ -28,6 +29,7 @@ public:
     int selected_idx = 0;
     std::wstring current_ghost;
 
+    int current_header_h = 58;
     float current_height = 58.0f;
     float target_height = 58.0f;
     float current_alpha = 0.0f;
@@ -47,6 +49,7 @@ public:
     bool create(HINSTANCE hInst, AppConfig* cfg, std::vector<std::unique_ptr<IPlugin>>* plugList) {
         config = cfg;
         plugins = plugList;
+        current_header_h = config->header_height;
         current_height = (float)config->header_height;
         target_height = (float)config->header_height;
 
@@ -113,6 +116,7 @@ public:
         results.clear();
         selected_idx = 0;
         current_ghost.clear();
+        current_header_h = config->header_height;
         current_height = (float)config->header_height;
         target_height = (float)config->header_height;
         current_alpha = config->animations ? 0.0f : (float)config->opacity;
@@ -224,7 +228,10 @@ public:
 
         selected_idx = results.empty() ? 0 : std::clamp(selected_idx, 0, (int)results.size() - 1);
 
-        int h = config->header_height;
+        // Dynamically calculate multiline header height
+        current_header_h = computeHeaderHeight();
+
+        int h = current_header_h;
         if (!results.empty()) {
             h += 8;
             std::wstring lastCat;
@@ -246,6 +253,91 @@ public:
     }
 
 private:
+    static float measureTextW(Gdiplus::Graphics& g, const Gdiplus::Font& font,
+                              const Gdiplus::StringFormat& fmt, const std::wstring& s) {
+        if (s.empty()) return 0.0f;
+        Gdiplus::RectF box;
+        g.MeasureString(s.c_str(), -1, &font, Gdiplus::PointF(0, 0), &fmt, &box);
+        return box.Width;
+    }
+
+    // Wraps input_text cleanly across words, slashes, or long unbroken tokens
+    static std::vector<std::wstring> wrapInputLines(
+        Gdiplus::Graphics& g, const Gdiplus::Font& font,
+        const Gdiplus::StringFormat& fmt, const std::wstring& text, float maxW) {
+
+        std::vector<std::wstring> lines;
+        if (text.empty()) {
+            lines.push_back(L"");
+            return lines;
+        }
+
+        std::wstring cur;
+        for (size_t i = 0; i < text.size(); ++i) {
+            wchar_t c = text[i];
+            if (c == L'\r') continue;
+            if (c == L'\n') {
+                lines.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+            if (cur.size() > 1 && measureTextW(g, font, fmt, cur) > maxW) {
+                size_t brk = cur.find_last_of(L" \\/", cur.size() - 2);
+                if (brk != std::wstring::npos && brk > 0) {
+                    lines.push_back(cur.substr(0, brk + 1));
+                    cur = cur.substr(brk + 1);
+                } else {
+                    cur.pop_back();
+                    lines.push_back(cur);
+                    cur.assign(1, c);
+                }
+            }
+        }
+        lines.push_back(cur);
+
+        // Keep the latest MAX_INPUT_LINES lines visible if text exceeds cap
+        if ((int)lines.size() > MAX_INPUT_LINES) {
+            lines.erase(lines.begin(), lines.end() - MAX_INPUT_LINES);
+        }
+        return lines;
+    }
+
+    int computeHeaderHeight() {
+        if (input_text.empty()) return config->header_height;
+
+        HDC hdc = GetDC(hwnd);
+        if (!hdc) return config->header_height;
+
+        int computedH = config->header_height;
+        {
+            Gdiplus::Graphics g(hdc);
+            float fInput = (float)config->font_size;
+            Gdiplus::FontFamily fontFam(L"Segoe UI");
+            Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+            float cursorX = 50.0f;
+            if (active_chip.has_value()) {
+                Gdiplus::RectF box;
+                g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
+                cursorX += (box.Width + 20.0f) + 10.0f;
+            }
+
+            float availW = std::max(120.0f, (float)config->win_width - cursorX - 54.0f);
+            Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+            fmt.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+
+            auto lines = wrapInputLines(g, inputFont, fmt, input_text, availW);
+            if (lines.size() > 1) {
+                float lineH = fInput * 1.4f;
+                computedH = config->header_height + (int)std::ceil((lines.size() - 1) * lineH);
+            }
+        }
+        ReleaseDC(hwnd, hdc);
+        return computedH;
+    }
+
     void resizeToCurrentHeight() {
         RECT rc;
         GetWindowRect(hwnd, &rc);
@@ -343,8 +435,10 @@ private:
             Gdiplus::SolidBrush mutedBrush(Gdiplus::Color(255, 145, 148, 160));
             Gdiplus::SolidBrush ghostBrush(Gdiplus::Color(150, 145, 148, 160));
 
-            int hdrH = config->header_height;
-            float midY = hdrH / 2.0f;
+            // Anchor icon, chip, and gear to the first line height
+            int baseHdrH = config->header_height;
+            int hdrH = current_header_h;
+            float midY = baseHdrH / 2.0f;
 
             // Search icon
             Gdiplus::Pen iconPen(Gdiplus::Color(220, acR, acG, acB), 2.0f);
@@ -360,7 +454,7 @@ private:
                 g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
                 float chipW = box.Width + 20.0f;
                 float chipH = 28.0f;
-                float chipY = (hdrH - chipH) / 2.0f;
+                float chipY = (baseHdrH - chipH) / 2.0f;
 
                 Gdiplus::GraphicsPath chipPath;
                 addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
@@ -377,7 +471,7 @@ private:
                 cursorX += chipW + 10.0f;
             }
 
-            // Input text or placeholder
+            // Input text (with automatic multiline wrapping) or placeholder
             if (input_text.empty() && !active_chip.has_value()) {
                 g.DrawString(L"Search", -1,
                     &inputFont, Gdiplus::PointF(cursorX, textY), &mutedBrush);
@@ -385,23 +479,36 @@ private:
                 Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
                 fmt.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
-                g.DrawString(input_text.c_str(), -1, &inputFont, Gdiplus::PointF(cursorX, textY), &fmt, &whiteBrush);
+                float availW = std::max(120.0f, (float)w - cursorX - 54.0f);
+                float lineH = fInput * 1.4f;
+                auto lines = wrapInputLines(g, inputFont, fmt, input_text, availW);
 
-                Gdiplus::RectF textBounds;
-                float textW = 0.0f;
-                if (!input_text.empty()) {
-                    g.MeasureString(input_text.c_str(), -1, &inputFont, Gdiplus::PointF(0, 0), &fmt, &textBounds);
-                    textW = textBounds.Width;
+                float curY = textY;
+                for (size_t i = 0; i < lines.size(); ++i) {
+                    if (!lines[i].empty()) {
+                        g.DrawString(lines[i].c_str(), -1, &inputFont,
+                            Gdiplus::PointF(cursorX, curY), &fmt, &whiteBrush);
+                    }
+                    if (i + 1 < lines.size()) curY += lineH;
                 }
 
-                if (!current_ghost.empty()) {
-                    g.DrawString(current_ghost.c_str(), -1, &inputFont,
-                        Gdiplus::PointF(cursorX + textW, textY), &fmt, &ghostBrush);
+                float lastLineW = measureTextW(g, inputFont, fmt, lines.back());
+
+                // Inline ghost text (shown when it fits on the current line)
+                if (!current_ghost.empty() && lines.size() == 1) {
+                    float ghostW = measureTextW(g, inputFont, fmt, current_ghost);
+                    if (lastLineW + ghostW <= availW) {
+                        g.DrawString(current_ghost.c_str(), -1, &inputFont,
+                            Gdiplus::PointF(cursorX + lastLineW, curY), &fmt, &ghostBrush);
+                    }
                 }
 
+                // Blinking caret at the end of the active line
                 if (caret_visible) {
                     Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
-                    g.DrawLine(&caretPen, cursorX + textW + 1.0f, midY - 12.0f, cursorX + textW + 1.0f, midY + 12.0f);
+                    float caretTop = curY + 1.0f;
+                    float caretBot = curY + fInput * 1.25f;
+                    g.DrawLine(&caretPen, cursorX + lastLineW + 1.0f, caretTop, cursorX + lastLineW + 1.0f, caretBot);
                 }
             }
 
