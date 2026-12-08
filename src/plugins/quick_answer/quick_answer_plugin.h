@@ -14,6 +14,9 @@
 #include "../../core/http_utils.h"
 
 class QuickAnswerPlugin : public IPlugin {
+    static constexpr wchar_t kTurnMark  = 0x1E;
+    static constexpr wchar_t kFieldMark = 0x1F;
+
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
@@ -154,15 +157,20 @@ class QuickAnswerPlugin : public IPlugin {
         return result;
     }
 
+    static void appendTaggedBlock(std::wstring& out, const wchar_t* tag, const std::wstring& body) {
+        out.push_back(kTurnMark);
+        out += tag;
+        out.push_back(kFieldMark);
+        out += body;
+    }
+
     static std::wstring formatTranscript(const std::vector<ChatTurn>& list, const std::wstring& infoNote = L"") {
         std::wstring out;
         for (const auto& turn : list) {
-            out += turn.is_user ? L"\x1EUSER\x1F" : L"\x1EAI\x1F";
-            out += turn.text;
+            appendTaggedBlock(out, turn.is_user ? L"USER" : L"AI", turn.text);
         }
         if (!infoNote.empty()) {
-            out += L"\x1EINFO\x1F";
-            out += infoNote;
+            appendTaggedBlock(out, L"INFO", infoNote);
         }
         return out;
     }
@@ -213,10 +221,10 @@ class QuickAnswerPlugin : public IPlugin {
             : ctx_->config->gemini_model;
 
         if (apiKey.empty()) {
-            ctx_->show_answer_card(
-                L"Gemini API Key Required",
-                L"\x1EINFO\x1FOpen QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply."
-            );
+            std::wstring msg;
+            appendTaggedBlock(msg, L"INFO",
+                L"Open QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply.");
+            ctx_->show_answer_card(L"Gemini API Key Required", msg);
             return;
         }
 
