@@ -3063,8 +3063,8 @@ private:
         if (isAns && chat_cache.bits && chatClipRc.left >= 0) {
             uint32_t* dstBase = static_cast<uint32_t*>(win_buf_bits);
             const uint32_t* srcBase = chat_cache.bits;
-            int copyW = std::min(chat_cache.w, w - chatClipRc.left);
-            int copyH = std::min(chat_cache.h, h - chatClipRc.top);
+            int copyW = std::min<int>(chat_cache.w, w - static_cast<int>(chatClipRc.left));
+            int copyH = std::min<int>(chat_cache.h, h - static_cast<int>(chatClipRc.top));
             for (int row = 0; row < copyH; ++row) {
                 int dy = chatClipRc.top + row;
                 if (dy < 0 || dy >= h) continue;
