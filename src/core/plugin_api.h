@@ -27,6 +27,7 @@ struct SearchResult {
     std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats", "Clipboard"
     std::wstring badge;         // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=", "CB")
     std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu, Drag-Drop & Auto Line-Art Icons
+    std::wstring dock_action;   // Launch target for "Add to Quick-Dock" (falls back to shell_path if empty)
     std::wstring ghost_text;    // Optional full completion string for Tab ghost-text
     int score = 0;              // Higher = shown first
     bool keep_open = false;     // If true, pressing Enter keeps the palette open
