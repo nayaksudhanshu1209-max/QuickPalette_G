@@ -25,7 +25,7 @@ struct CustomCmdDef {
 
 struct DockItemDef {
     std::wstring label;
-    std::wstring action; // e.g. "internal:ask", "internal:clipboard", "internal:settings", "internal:lock", "calc.exe", URL, folder
+    std::wstring action; // e.g. "internal:ask", "shell:AppsFolder\...", "https://...", "calc.exe"
 };
 
 struct FrecencyEntry {
@@ -87,7 +87,7 @@ struct AppConfig {
     int row_gap = 2;                // 0 .. 8 px
     std::wstring font_family = L"Segoe UI";
     int font_size = 16;
-    int y_offset_percent = 20;
+    int y_offset_percent = 20;      // 0 .. 45% (0% = flush at top edge or bottom edge)
     COLORREF bg_color = RGB(22, 22, 28);
     COLORREF accent_color = RGB(99, 179, 237);
     bool custom_text_color_enabled = false;
@@ -101,7 +101,7 @@ struct AppConfig {
     int chip_style = 0;             // 0: Solid Pill, 1: Soft Tinted, 2: Outline, 3: Accent Text
     bool show_placeholder = true;
     std::wstring placeholder_text = L"Search or type ? to ask...";
-    int caret_style = 0;            // 0: Thin Bar, 1: Medium Bar, 2: Underline, 3: Block
+    int caret_style = 0;            // 0: Thin Bar, 1: Medium Bar, 2: Underline, 3: Block, 4: Focus Char
     bool caret_blink = true;
     int header_divider = 1;         // 0: None, 1: Subtle Hairline, 2: Full-Width
 
@@ -207,6 +207,40 @@ struct AppConfig {
 
     static bool parseBool(const std::wstring& val) {
         return (val == L"1" || val == L"true" || val == L"True" || val == L"yes");
+    }
+
+    bool hasDockAction(const std::wstring& action) const {
+        std::wstring target = trim(action);
+        for (auto& c : target) c = (wchar_t)towlower(c);
+        if (target.empty()) return false;
+        for (const auto& d : dock_items) {
+            std::wstring cur = trim(d.action);
+            for (auto& c : cur) c = (wchar_t)towlower(c);
+            if (cur == target) return true;
+        }
+        return false;
+    }
+
+    // Returns true if added, false if removed
+    bool toggleDockItem(const std::wstring& label, const std::wstring& action) {
+        std::wstring target = trim(action);
+        std::wstring targetLow = target;
+        for (auto& c : targetLow) c = (wchar_t)towlower(c);
+        if (targetLow.empty()) return false;
+
+        for (auto it = dock_items.begin(); it != dock_items.end(); ++it) {
+            std::wstring cur = trim(it->action);
+            for (auto& c : cur) c = (wchar_t)towlower(c);
+            if (cur == targetLow) {
+                dock_items.erase(it);
+                return false;
+            }
+        }
+        std::wstring cleanLbl = trim(label);
+        if (cleanLbl.size() > 26) cleanLbl = cleanLbl.substr(0, 24) + L"..";
+        for (auto& c : cleanLbl) if (c == L'|') c = L'-';
+        dock_items.push_back({ cleanLbl.empty() ? target : cleanLbl, target });
+        return true;
     }
 
     static std::wstring encryptSecret(const std::wstring& plain) {
@@ -440,7 +474,6 @@ struct AppConfig {
             return;
         }
 
-        // Start from clean defaults for any newly introduced keys
         setDefaults();
         gemini_api_key.clear();
         search_folders.clear();
@@ -505,7 +538,7 @@ struct AppConfig {
                 else if (key == L"row_gap") row_gap = std::clamp(_wtoi(val.c_str()), 0, 8);
                 else if (key == L"font_family" && !val.empty()) font_family = val;
                 else if (key == L"font_size") font_size = std::clamp(_wtoi(val.c_str()), 12, 22);
-                else if (key == L"y_offset_percent") y_offset_percent = std::clamp(_wtoi(val.c_str()), 5, 45);
+                else if (key == L"y_offset_percent") y_offset_percent = std::clamp(_wtoi(val.c_str()), 0, 45);
                 else if (key == L"launcher_style") launcher_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"bg_color") bg_color = parseHexColor(val, bg_color);
@@ -519,7 +552,7 @@ struct AppConfig {
                 else if (key == L"chip_style") chip_style = std::clamp(_wtoi(val.c_str()), 0, 3);
                 else if (key == L"show_placeholder") show_placeholder = parseBool(val);
                 else if (key == L"placeholder_text") placeholder_text = val;
-                else if (key == L"caret_style") caret_style = std::clamp(_wtoi(val.c_str()), 0, 3);
+                else if (key == L"caret_style") caret_style = std::clamp(_wtoi(val.c_str()), 0, 4);
                 else if (key == L"caret_blink") caret_blink = parseBool(val);
                 else if (key == L"header_divider") header_divider = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"dock_style") dock_style = std::clamp(_wtoi(val.c_str()), 0, 2);
