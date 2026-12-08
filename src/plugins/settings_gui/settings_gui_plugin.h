@@ -281,16 +281,6 @@ private:
         return RGB(r, g, b);
     }
 
-    static COLORREF blendColor(COLORREF base, COLORREF ov, int alpha255) {
-        int a = std::clamp(alpha255, 0, 255);
-        int inv = 255 - a;
-        return RGB(
-            std::clamp((GetRValue(base) * inv + GetRValue(ov) * a) / 255, 0, 255),
-            std::clamp((GetGValue(base) * inv + GetGValue(ov) * a) / 255, 0, 255),
-            std::clamp((GetBValue(base) * inv + GetBValue(ov) * a) / 255, 0, 255)
-        );
-    }
-
     static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
         if (w <= 0.5f || h <= 0.5f) return;
         if (r <= 0.5f) {
@@ -615,8 +605,20 @@ private:
         draft_.custom_text_color_enabled = (SendMessageW(GetDlgItem(h, IDC_CUSTOM_TXT_CHK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.text_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_TXTCOLOR)), draft_.text_color);
 
-        std::wstring ff = AppConfig::trim(getEditText(GetDlgItem(h, IDC_FONT_FAMILY)));
-        if (!ff.empty()) draft_.font_family = ff;
+        HWND ffCombo = GetDlgItem(h, IDC_FONT_FAMILY);
+        if (ffCombo) {
+            int sel = (int)SendMessageW(ffCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) {
+                wchar_t buf[128]{};
+                if (SendMessageW(ffCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                    std::wstring picked = AppConfig::trim(buf);
+                    if (!picked.empty()) draft_.font_family = picked;
+                }
+            } else {
+                std::wstring ff = AppConfig::trim(getEditText(ffCombo));
+                if (!ff.empty()) draft_.font_family = ff;
+            }
+        }
 
         draft_.caret_blink = (SendMessageW(GetDlgItem(h, IDC_CARET_BLINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.show_placeholder = (SendMessageW(GetDlgItem(h, IDC_SHOW_PLACEHOLDER), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -710,14 +712,17 @@ private:
             }
 
             std::wstring face = draft_.font_family.empty() ? L"Segoe UI" : draft_.font_family;
+            Gdiplus::FontFamily reqFam(face.c_str());
+            Gdiplus::FontFamily fallbackFam(L"Segoe UI");
+            const Gdiplus::FontFamily* pFam = reqFam.IsAvailable() ? &reqFam : &fallbackFam;
+
             float fInput = (float)draft_.font_size;
             float fTitle = std::max(12.0f, fInput - 1.5f);
-            Gdiplus::FontFamily fam(face.c_str());
-            Gdiplus::Font inputFont(&fam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font titleFont(&fam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font metaFont(&fam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font catFont(&fam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font dockFont(&fam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font inputFont(pFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font titleFont(pFam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font metaFont(pFam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font catFont(pFam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font dockFont(pFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
             Gdiplus::SolidBrush fgBr(Gdiplus::Color(255, GetRValue(fgCol), GetGValue(fgCol), GetBValue(fgCol)));
             Gdiplus::SolidBrush mutBr(Gdiplus::Color(255, GetRValue(mutCol), GetGValue(mutCol), GetBValue(mutCol)));
@@ -975,6 +980,15 @@ private:
             SendMessageW(c, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
         };
 
+        auto addColSlider = [&](int tab, int colX, int y, const wchar_t* lbl,
+                                int minV, int maxV, int curV, int sldId, int valId) {
+            addCtrl(tab, L"STATIC", lbl, 0, colX, y + 3, 108, 20, 0);
+            HWND sld = addCtrl(tab, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, colX + 110, y, 150, 24, sldId);
+            SendMessageW(sld, TBM_SETRANGE, TRUE, MAKELONG(minV, maxV));
+            SendMessageW(sld, TBM_SETPOS, TRUE, curV);
+            addCtrl(tab, L"STATIC", std::to_wstring(curV).c_str(), SS_RIGHT, colX + 262, y + 3, 54, 20, valId, true);
+        };
+
         int cx = SIDEBAR_W + 24;
         int cw = cliW - SIDEBAR_W - 48;
 
@@ -1017,24 +1031,16 @@ private:
                 cx + col * 168, 76 + row * 46, 160, 38, IDC_THEME_BASE + i);
         }
 
-        auto addColSlider = [&](int colX, int y, const wchar_t* lbl, int minV, int maxV, int curV, int sldId, int valId) {
-            addCtrl(1, L"STATIC", lbl, 0, colX, y + 3, 108, 20, 0);
-            HWND sld = addCtrl(1, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, colX + 110, y, 150, 24, sldId);
-            SendMessageW(sld, TBM_SETRANGE, TRUE, MAKELONG(minV, maxV));
-            SendMessageW(sld, TBM_SETPOS, TRUE, curV);
-            addCtrl(1, L"STATIC", std::to_wstring(curV).c_str(), SS_RIGHT, colX + 262, y + 3, 54, 20, valId, true);
-        };
-
         int rCol = cx + 340;
-        addColSlider(cx,   176, L"Width:",        450, 1000, draft_.win_width,        IDC_SLD_WIDTH,   IDC_VAL_WIDTH);
-        addColSlider(cx,   206, L"Bar Height:",    42,   80, draft_.header_height,    IDC_SLD_HDR_H,   IDC_VAL_HDR_H);
-        addColSlider(cx,   236, L"Row Height:",    34,   64, draft_.row_height,       IDC_SLD_ROW_H,   IDC_VAL_ROW_H);
-        addColSlider(cx,   266, L"Row Gap:",        0,    8, draft_.row_gap,          IDC_SLD_ROWGAP,  IDC_VAL_ROWGAP);
+        addColSlider(1, cx,   176, L"Width:",        450, 1000, draft_.win_width,        IDC_SLD_WIDTH,   IDC_VAL_WIDTH);
+        addColSlider(1, cx,   206, L"Bar Height:",    42,   80, draft_.header_height,    IDC_SLD_HDR_H,   IDC_VAL_HDR_H);
+        addColSlider(1, cx,   236, L"Row Height:",    34,   64, draft_.row_height,       IDC_SLD_ROW_H,   IDC_VAL_ROW_H);
+        addColSlider(1, cx,   266, L"Row Gap:",        0,    8, draft_.row_gap,          IDC_SLD_ROWGAP,  IDC_VAL_ROWGAP);
 
-        addColSlider(rCol, 176, L"Corner Rad:",     0,   24, draft_.corner_radius,    IDC_SLD_RADIUS,  IDC_VAL_RADIUS);
-        addColSlider(rCol, 206, L"Pill Rad:",       0,   18, draft_.item_radius,      IDC_SLD_ITEMRAD, IDC_VAL_ITEMRAD);
-        addColSlider(rCol, 236, L"Opacity:",      140,  255, draft_.opacity,          IDC_SLD_OPACITY, IDC_VAL_OPACITY);
-        addColSlider(rCol, 266, L"Screen Y %:",     5,   45, draft_.y_offset_percent, IDC_SLD_YPOS,    IDC_VAL_YPOS);
+        addColSlider(1, rCol, 176, L"Corner Rad:",     0,   24, draft_.corner_radius,    IDC_SLD_RADIUS,  IDC_VAL_RADIUS);
+        addColSlider(1, rCol, 206, L"Pill Rad:",       0,   18, draft_.item_radius,      IDC_SLD_ITEMRAD, IDC_VAL_ITEMRAD);
+        addColSlider(1, rCol, 236, L"Opacity:",      140,  255, draft_.opacity,          IDC_SLD_OPACITY, IDC_VAL_OPACITY);
+        addColSlider(1, rCol, 266, L"Screen Y %:",     5,   45, draft_.y_offset_percent, IDC_SLD_YPOS,    IDC_VAL_YPOS);
 
         addCtrl(1, L"STATIC", L"Font Family:", 0, cx, 306, 86, 20, 0);
         HWND ffCombo = addCtrl(1, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL, cx + 90, 302, 185, 160, IDC_FONT_FAMILY);
@@ -1042,7 +1048,7 @@ private:
         for (const wchar_t* f : fonts) SendMessageW(ffCombo, CB_ADDSTRING, 0, (LPARAM)f);
         SetWindowTextW(ffCombo, draft_.font_family.c_str());
 
-        addColSlider(rCol, 304, L"Font Size:", 12, 22, draft_.font_size, IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE);
+        addColSlider(1, rCol, 304, L"Font Size:", 12, 22, draft_.font_size, IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE);
 
         setChk(addCtrl(1, L"BUTTON", L"Glass Blur Effect", BS_AUTOCHECKBOX, cx, 344, 155, 24, IDC_BLUR), draft_.glass_blur);
         addCtrl(1, L"STATIC", L"Border:", 0, cx + 185, 346, 54, 20, 0);
@@ -1157,7 +1163,7 @@ private:
         addCtrl(4, L"BUTTON", L"Monochrome", BS_OWNERDRAW, cx + 92,  96, 118, 28, IDC_ICON_TINT_MONO);
         addCtrl(4, L"BUTTON", L"Accent",     BS_OWNERDRAW, cx + 216, 96, 118, 28, IDC_ICON_TINT_ACC);
 
-        addColSlider(cx + 355, 96, L"Icon Size:", 12, 22, draft_.icon_size, IDC_SLD_ICONSZ, IDC_VAL_ICONSZ);
+        addColSlider(4, cx + 355, 96, L"Icon Size:", 12, 22, draft_.icon_size, IDC_SLD_ICONSZ, IDC_VAL_ICONSZ);
 
         addCtrl(4, L"STATIC", L"App Icon Studio — Retry Auto Line-Art (1 KB disk cache, drawn once & reused after restart):", 0, cx, 142, cw, 20, 0);
         addCtrl(4, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, cx, 168, 275, 26, IDC_ICON_SEARCH);
@@ -1244,7 +1250,7 @@ private:
         addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 300, 80, 28, IDC_SPACE_AIRY);
         setChk(addCtrl(6, L"BUTTON", L"Show Model Badge in Chat", BS_AUTOCHECKBOX, cx + 376, 302, 220, 24, IDC_CHAT_SHOW_MODEL), draft_.chat_show_model);
 
-        addColSlider(cx, 342, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH);
+        addColSlider(6, cx, 342, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH);
         addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 340, 124, 28, IDC_OPEN_HISTORY);
         addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 340, 124, 28, IDC_CLEAR_HISTORY);
 
@@ -1820,6 +1826,11 @@ private:
                 int sel = (int)SendMessageW(GetDlgItem(h, IDC_ICON_LIST), LB_GETCURSEL, 0, 0);
                 self->studio_selected_ = sel;
                 InvalidateRect(h, &self->icon_preview_box_, FALSE);
+                return 0;
+            }
+
+            if (id == IDC_FONT_FAMILY && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE) && self->active_tab_ == 1) {
+                self->showLivePreview(h, 1400);
                 return 0;
             }
 
