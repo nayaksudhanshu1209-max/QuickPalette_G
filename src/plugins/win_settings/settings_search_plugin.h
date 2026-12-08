@@ -46,6 +46,7 @@ public:
                 r.subtitle = L"";
                 r.category = L"Settings";
                 r.badge = L"SET";
+                r.dock_action = s.uri;
                 r.score = sc + 120;
                 r.accent = RGB(148, 163, 184);
                 std::wstring uri = s.uri;
