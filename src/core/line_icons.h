@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "config.h"
 
 namespace LineIcons {
@@ -157,7 +158,6 @@ namespace LineIcons {
         return IconKind::File;
     }
 
-    // Resolves brand line icon (when allowBrand=true) or generic vector line icon
     inline IconKind resolve(const std::wstring& category,
                             const std::wstring& badge,
                             const std::wstring& title,
@@ -173,7 +173,7 @@ namespace LineIcons {
         if (cat == L"quick answer" || bdg.find(L'?') != std::wstring::npos) return IconKind::Sparkles;
         if (cat == L"calculator" || bdg == L"=") return IconKind::Calculator;
         if (cat == L"power plans" || bdg == L"pwr") return IconKind::Battery;
-        if (cat == L"web" || bdg == L"web") return IconKind::Browser;
+        if (cat == L"web" || bdg == L"web" || bdg == L"url") return IconKind::Browser;
         if (cat == L"files" || bdg == L"file") {
             IconKind fk = resolveForFilePath(shell_path, title);
             if (!allowBrand && isBrandIcon(fk)) return IconKind::FileText;
@@ -203,7 +203,6 @@ namespace LineIcons {
             return IconKind::Command;
         }
 
-        // Brand Vector Pack matching (checks both title and executable/shell path)
         if (allowBrand) {
             std::wstring combined = t + L" " + sp;
             if (hasAny(combined, { L"microsoft edge", L"msedge", L"edge" }) && !hasAny(t, { L"knowledge", L"ledge" }))
@@ -248,7 +247,6 @@ namespace LineIcons {
                 return IconKind::BrandObsidian;
         }
 
-        // Generic category/app icons
         if (hasAny(t, { L"calculator", L"calc" })) return IconKind::Calculator;
         if (hasAny(t, { L"calendar" })) return IconKind::Calendar;
         if (hasAny(t, { L"clock", L"alarm", L"timer" })) return IconKind::Clock;
@@ -274,6 +272,7 @@ namespace LineIcons {
         if (act == L"internal:settings")  return IconKind::Gear;
         if (act == L"internal:lock")      return IconKind::Lock;
         if (act == L"internal:quit")      return IconKind::Power;
+        if (act.rfind(L"ms-settings:", 0) == 0) return resolve(L"Settings", L"SET", label, action, true);
         if (act.find(L"://") != std::wstring::npos) return IconKind::Browser;
         return resolve(L"Apps", L"APP", label, action, true);
     }
@@ -293,7 +292,6 @@ namespace LineIcons {
         return category.empty() ? badge : category;
     }
 
-    // Draws a crisp vector line icon inside [x, y, size, size] using a 16x16 coordinate grid
     inline void draw(Gdiplus::Graphics& g, IconKind kind, float x, float y, float size,
                      const Gdiplus::Color& color, float strokePx = 1.45f) {
         const float s = size / 16.0f;
@@ -561,7 +559,6 @@ namespace LineIcons {
 
         // ==================== BRAND LINE ICONS ====================
         case IconKind::BrandEdge: {
-            // Minimalist Edge wave swirl
             g.DrawArc(&pen, px(2.0f), py(2.0f), 12.0f * s, 12.0f * s, 125, 235);
             g.DrawArc(&pen, px(4.6f), py(5.4f), 9.4f * s, 7.4f * s, 320, 210);
             g.DrawArc(&pen, px(5.6f), py(5.6f), 4.8f * s, 4.8f * s, 150, 220);
@@ -749,13 +746,14 @@ namespace LineIcons {
     }
 
     // ==================== PERSISTENT LAZY AUTO LINE-ART ICON CACHE ====================
-    // Zero startup scan. Extracts & converts an app icon ONCE when first displayed,
+    // Zero startup scan. Extracts UWP/Win32 icons or user-imported images ONCE,
     // saves a tiny 1 KB 32x32 alpha mask in icon_cache/, and keeps <= 64 masks in RAM.
     struct CachedAppInfo {
         std::wstring key;
         std::wstring title;
         std::wstring shell_path;
         int preset = 0; // 0: Crisp Outline, 1: Bold Contour, 2: Fine Detail, 3: Silhouette, 4: Generic
+        bool has_custom_image = false;
     };
 
     class AppIconCache {
@@ -810,6 +808,8 @@ namespace LineIcons {
                 info.preset = std::clamp(_wtoi(line.substr(p1 + 1, p2 - p1 - 1).c_str()), 0, 4);
                 info.title = line.substr(p2 + 1, p3 - p2 - 1);
                 info.shell_path = line.substr(p3 + 1);
+                std::error_code ec;
+                info.has_custom_image = std::filesystem::exists(getCacheDir() / (info.key + L".src"), ec);
                 if (!info.key.empty()) index_[info.key] = std::move(info);
             }
         }
@@ -865,84 +865,249 @@ namespace LineIcons {
             f.write(reinterpret_cast<const char*>(entry.alpha.data()), entry.alpha.size());
         }
 
-        static bool extract32x32Bgra(const std::wstring& shellPath, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
-            if (shellPath.empty()) return false;
-            HBITMAP hBmp = nullptr;
+        static bool loadCustomSrcFromDisk(const std::wstring& key, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            std::ifstream f(getCacheDir() / (key + L".src"), std::ios::binary);
+            if (!f.is_open()) return false;
+            return static_cast<bool>(f.read(reinterpret_cast<char*>(bgra.data()), bgra.size()));
+        }
 
-            // Primary: IShellItemImageFactory (works for .exe, .lnk, and UWP shell:AppsFolder\...)
-            IShellItemImageFactory* pFactory = nullptr;
-            if (SUCCEEDED(SHCreateItemFromParsingName(shellPath.c_str(), nullptr, IID_PPV_ARGS(&pFactory))) && pFactory) {
-                SIZE sz{ kMaskSize, kMaskSize };
-                HRESULT hr = pFactory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp);
-                if (FAILED(hr) || !hBmp) {
-                    pFactory->GetImage(sz, SIIGBF_ICONONLY, &hBmp);
+        static void saveCustomSrcToDisk(const std::wstring& key, const std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            std::error_code ec;
+            std::filesystem::create_directories(getCacheDir(), ec);
+            std::ofstream f(getCacheDir() / (key + L".src"), std::ios::binary | std::ios::trunc);
+            if (!f.is_open()) return;
+            f.write(reinterpret_cast<const char*>(bgra.data()), bgra.size());
+        }
+
+        // High-quality bilinear resample from arbitrary BGRA bitmap into 32x32 BGRA
+        static void resampleTo32x32(const uint8_t* src, int sw, int sh,
+                                    std::array<uint8_t, kMaskSize * kMaskSize * 4>& dst) {
+            for (int y = 0; y < kMaskSize; ++y) {
+                float sy = ((y + 0.5f) * (float)sh / (float)kMaskSize) - 0.5f;
+                int y0 = std::clamp((int)std::floor(sy), 0, sh - 1);
+                int y1 = std::clamp(y0 + 1, 0, sh - 1);
+                float fy = std::clamp(sy - (float)y0, 0.0f, 1.0f);
+
+                for (int x = 0; x < kMaskSize; ++x) {
+                    float sx = ((x + 0.5f) * (float)sw / (float)kMaskSize) - 0.5f;
+                    int x0 = std::clamp((int)std::floor(sx), 0, sw - 1);
+                    int x1 = std::clamp(x0 + 1, 0, sw - 1);
+                    float fx = std::clamp(sx - (float)x0, 0.0f, 1.0f);
+
+                    const uint8_t* p00 = src + (y0 * sw + x0) * 4;
+                    const uint8_t* p10 = src + (y0 * sw + x1) * 4;
+                    const uint8_t* p01 = src + (y1 * sw + x0) * 4;
+                    const uint8_t* p11 = src + (y1 * sw + x1) * 4;
+
+                    float w00 = (1.0f - fx) * (1.0f - fy);
+                    float w10 = fx * (1.0f - fy);
+                    float w01 = (1.0f - fx) * fy;
+                    float w11 = fx * fy;
+
+                    int di = (y * kMaskSize + x) * 4;
+                    for (int c = 0; c < 4; ++c) {
+                        float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                        dst[di + c] = static_cast<uint8_t>(std::clamp(std::round(v), 0.0f, 255.0f));
+                    }
                 }
-                pFactory->Release();
             }
+        }
 
-            // Fallback: SHGetFileInfoW for plain executables/files
-            HICON hIcon = nullptr;
-            if (!hBmp) {
-                SHFILEINFOW sfi{};
-                if (SHGetFileInfoW(shellPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-                    hIcon = sfi.hIcon;
-                }
-            }
+        // Direct 32-bit GetDIBits extraction from HBITMAP (preserves true 8-bit alpha channel)
+        static bool extractFromHBitmap(HBITMAP hBmp, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            if (!hBmp) return false;
+            BITMAP bm{};
+            if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+                return false;
 
-            if (!hBmp && !hIcon) return false;
+            int sw = bm.bmWidth;
+            int sh = std::abs(bm.bmHeight);
 
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = kMaskSize;
-            bmi.bmiHeader.biHeight = -kMaskSize; // Top-down
+            bmi.bmiHeader.biWidth = sw;
+            bmi.bmiHeader.biHeight = -sh; // Top-down
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
 
-            void* pBits = nullptr;
+            std::vector<uint8_t> raw(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4, 0);
             HDC screenDC = GetDC(nullptr);
-            HDC memDC = CreateCompatibleDC(screenDC);
-            HBITMAP dib = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
-            bool ok = false;
+            int got = GetDIBits(screenDC, hBmp, 0, (UINT)sh, raw.data(), &bmi, DIB_RGB_COLORS);
+            ReleaseDC(nullptr, screenDC);
+            if (got == 0) return false;
 
-            if (dib && pBits) {
-                HGDIOBJ old = SelectObject(memDC, dib);
-                memset(pBits, 0, kMaskSize * kMaskSize * 4);
+            bool anyAlpha = false;
+            bool anyRgb = false;
+            for (size_t i = 0; i < raw.size(); i += 4) {
+                if (raw[i + 3] != 0) anyAlpha = true;
+                if (raw[i] != 0 || raw[i + 1] != 0 || raw[i + 2] != 0) anyRgb = true;
+            }
+            if (!anyRgb && !anyAlpha) return false;
 
-                if (hBmp) {
-                    // Draw scaled to 32x32 via GDI+ preserving alpha channel
-                    Gdiplus::Bitmap srcBmp(hBmp, nullptr);
-                    if (srcBmp.GetLastStatus() == Gdiplus::Ok) {
-                        Gdiplus::Graphics g(memDC);
-                        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                        g.DrawImage(&srcBmp, 0, 0, kMaskSize, kMaskSize);
-                        ok = true;
-                    }
-                } else if (hIcon) {
-                    DrawIconEx(memDC, 0, 0, hIcon, kMaskSize, kMaskSize, 0, nullptr, DI_NORMAL);
-                    ok = true;
-                }
-
-                if (ok) {
-                    memcpy(bgra.data(), pBits, bgra.size());
-                }
-                SelectObject(memDC, old);
+            // Legacy 24/32-bit opaque HBITMAP without alpha channel
+            if (!anyAlpha && anyRgb) {
+                for (size_t i = 0; i < raw.size(); i += 4) raw[i + 3] = 255;
             }
 
-            if (dib) DeleteObject(dib);
-            if (memDC) DeleteDC(memDC);
-            if (screenDC) ReleaseDC(nullptr, screenDC);
-            if (hBmp) DeleteObject(hBmp);
-            if (hIcon) DestroyIcon(hIcon);
+            resampleTo32x32(raw.data(), sw, sh, bgra);
+            return true;
+        }
+
+        // Exact alpha reconstruction from HICON via dual black/white background rendering
+        static bool extractFromHIcon(HICON hIcon, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            if (!hIcon) return false;
+            constexpr int N = kMaskSize;
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = N;
+            bmi.bmiHeader.biHeight = -N;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            HDC screenDC = GetDC(nullptr);
+            HDC dc = CreateCompatibleDC(screenDC);
+            void* bitsB = nullptr;
+            void* bitsW = nullptr;
+            HBITMAP bmpB = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bitsB, nullptr, 0);
+            HBITMAP bmpW = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bitsW, nullptr, 0);
+
+            bool ok = false;
+            if (bmpB && bmpW && bitsB && bitsW) {
+                HGDIOBJ old = SelectObject(dc, bmpB);
+                memset(bitsB, 0, N * N * 4);
+                DrawIconEx(dc, 0, 0, hIcon, N, N, 0, nullptr, DI_NORMAL);
+
+                SelectObject(dc, bmpW);
+                memset(bitsW, 0xFF, N * N * 4);
+                DrawIconEx(dc, 0, 0, hIcon, N, N, 0, nullptr, DI_NORMAL);
+
+                SelectObject(dc, old);
+
+                const uint8_t* pb = static_cast<const uint8_t*>(bitsB);
+                const uint8_t* pw = static_cast<const uint8_t*>(bitsW);
+                int visible = 0;
+                for (int i = 0; i < N * N; ++i) {
+                    int idx = i * 4;
+                    int aB = 255 - (pw[idx + 0] - pb[idx + 0]);
+                    int aG = 255 - (pw[idx + 1] - pb[idx + 1]);
+                    int aR = 255 - (pw[idx + 2] - pb[idx + 2]);
+                    int a = std::clamp((aR + aG + aB) / 3, 0, 255);
+                    if (a > 10) visible++;
+                    bgra[idx + 0] = (a > 0) ? static_cast<uint8_t>(std::clamp((pb[idx + 0] * 255) / a, 0, 255)) : 0;
+                    bgra[idx + 1] = (a > 0) ? static_cast<uint8_t>(std::clamp((pb[idx + 1] * 255) / a, 0, 255)) : 0;
+                    bgra[idx + 2] = (a > 0) ? static_cast<uint8_t>(std::clamp((pb[idx + 2] * 255) / a, 0, 255)) : 0;
+                    bgra[idx + 3] = static_cast<uint8_t>(a);
+                }
+                ok = (visible >= 8);
+            }
+
+            if (bmpB) DeleteObject(bmpB);
+            if (bmpW) DeleteObject(bmpW);
+            DeleteDC(dc);
+            ReleaseDC(nullptr, screenDC);
             return ok;
         }
 
-        // Converts 32x32 BGRA icon into a crisp 32x32 monochrome line-art / silhouette alpha mask
+        // Extracts 32x32 BGRA icon reliably for both Win32 apps AND Windows prebuilt UWP apps
+        static bool extract32x32Bgra(const std::wstring& shellPath, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            if (shellPath.empty()) return false;
+
+            auto tryFactory = [&](IShellItemImageFactory* pFactory) -> bool {
+                if (!pFactory) return false;
+                const struct { int sz; int flags; } attempts[] = {
+                    { 48, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK },
+                    { 48, SIIGBF_BIGGERSIZEOK },
+                    { 48, SIIGBF_RESIZETOFIT },
+                    { 32, 0 }
+                };
+                for (const auto& a : attempts) {
+                    HBITMAP hBmp = nullptr;
+                    SIZE sz{ a.sz, a.sz };
+                    if (SUCCEEDED(pFactory->GetImage(sz, a.flags, &hBmp)) && hBmp) {
+                        bool ok = extractFromHBitmap(hBmp, bgra);
+                        DeleteObject(hBmp);
+                        if (ok) return true;
+                    }
+                }
+                return false;
+            };
+
+            // 1. Primary: SHCreateItemFromParsingName (handles .exe, .lnk, and shell:AppsFolder\<AUMID>)
+            IShellItemImageFactory* pFactory = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(shellPath.c_str(), nullptr, IID_PPV_ARGS(&pFactory))) && pFactory) {
+                bool ok = tryFactory(pFactory);
+                pFactory->Release();
+                if (ok) return true;
+            }
+
+            // 2. If bare AUMID without prefix, retry with shell:AppsFolder\ prefix
+            if (shellPath.find(L'\\') == std::wstring::npos && shellPath.find(L'!') != std::wstring::npos) {
+                std::wstring prefixed = L"shell:AppsFolder\\" + shellPath;
+                if (SUCCEEDED(SHCreateItemFromParsingName(prefixed.c_str(), nullptr, IID_PPV_ARGS(&pFactory))) && pFactory) {
+                    bool ok = tryFactory(pFactory);
+                    pFactory->Release();
+                    if (ok) return true;
+                }
+            }
+
+            // 3. Fallback: SHGetFileInfoW for Win32 executables & shortcuts
+            SHFILEINFOW sfi{};
+            if (SHGetFileInfoW(shellPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+                bool ok = extractFromHIcon(sfi.hIcon, bgra);
+                DestroyIcon(sfi.hIcon);
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        // Loads any user-selected image file (.png/.jpg/.ico/.bmp/.webp) into 32x32 BGRA
+        static bool loadImageFileTo32x32Bgra(const std::wstring& filePath,
+                                             std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
+            if (filePath.empty()) return false;
+
+            // Try GDI+ Bitmap first (handles PNG, JPG, BMP, GIF, TIFF, ICO)
+            {
+                Gdiplus::Bitmap bmp(filePath.c_str());
+                if (bmp.GetLastStatus() == Gdiplus::Ok && bmp.GetWidth() > 0 && bmp.GetHeight() > 0) {
+                    int sw = (int)bmp.GetWidth();
+                    int sh = (int)bmp.GetHeight();
+                    Gdiplus::Rect lockRc(0, 0, sw, sh);
+                    Gdiplus::BitmapData data{};
+                    if (bmp.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                        std::vector<uint8_t> raw(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4);
+                        const uint8_t* srcBase = static_cast<const uint8_t*>(data.Scan0);
+                        for (int y = 0; y < sh; ++y) {
+                            const uint8_t* rowPtr = (data.Stride >= 0)
+                                ? (srcBase + y * data.Stride)
+                                : (srcBase + (sh - 1 - y) * (-data.Stride));
+                            memcpy(raw.data() + static_cast<size_t>(y) * sw * 4, rowPtr, static_cast<size_t>(sw) * 4);
+                        }
+                        bmp.UnlockBits(&data);
+                        resampleTo32x32(raw.data(), sw, sh, bgra);
+                        return true;
+                    }
+                }
+            }
+
+            // Fallback for multi-size .ico files
+            HICON hIcon = (HICON)LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
+            if (hIcon) {
+                bool ok = extractFromHIcon(hIcon, bgra);
+                DestroyIcon(hIcon);
+                return ok;
+            }
+            return false;
+        }
+
+        // Converts 32x32 BGRA into crisp line-art / silhouette alpha mask with automatic solid-tile keying
         static bool buildMaskFromBgra(const std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra,
                                       int preset, MaskEntry& out) {
             constexpr int N = kMaskSize;
-            float lum[N][N]{};
-            float alp[N][N]{};
+            float rCh[N][N]{}, gCh[N][N]{}, bCh[N][N]{};
+            float lum[N][N]{}, alp[N][N]{};
             int nonZeroAlpha = 0;
 
             for (int y = 0; y < N; ++y) {
@@ -953,11 +1118,64 @@ namespace LineIcons {
                     float r = bgra[idx + 2] / 255.0f;
                     float a = bgra[idx + 3] / 255.0f;
                     if (a > 0.05f) nonZeroAlpha++;
+                    rCh[y][x] = r; gCh[y][x] = g; bCh[y][x] = b;
                     alp[y][x] = a;
-                    lum[y][x] = (0.299f * r + 0.587f * g + 0.114f * b) * a;
+                    lum[y][x] = 0.299f * r + 0.587f * g + 0.114f * b;
                 }
             }
             if (nonZeroAlpha < 8) return false;
+
+            // Detect opaque solid-colored tile (common in Windows prebuilt UWP apps & solid-bg JPGs)
+            float bgR = 0.0f, bgG = 0.0f, bgB = 0.0f;
+            int borderOpaque = 0;
+            int borderTotal = 0;
+            for (int i = 0; i < N; ++i) {
+                const int pts[4][2] = { {i, 0}, {i, N - 1}, {0, i}, {N - 1, i} };
+                for (const auto& pt : pts) {
+                    borderTotal++;
+                    int bx = pt[0], by = pt[1];
+                    if (alp[by][bx] > 0.80f) {
+                        bgR += rCh[by][bx];
+                        bgG += gCh[by][bx];
+                        bgB += bCh[by][bx];
+                        borderOpaque++;
+                    }
+                }
+            }
+
+            bool isSolidTile = false;
+            if (borderOpaque > (borderTotal * 75) / 100) {
+                bgR /= borderOpaque;
+                bgG /= borderOpaque;
+                bgB /= borderOpaque;
+                int matchingBorder = 0;
+                for (int i = 0; i < N; ++i) {
+                    const int pts[4][2] = { {i, 0}, {i, N - 1}, {0, i}, {N - 1, i} };
+                    for (const auto& pt : pts) {
+                        int bx = pt[0], by = pt[1];
+                        float dist = std::fabs(rCh[by][bx] - bgR) + std::fabs(gCh[by][bx] - bgG) + std::fabs(bCh[by][bx] - bgB);
+                        if (alp[by][bx] > 0.80f && dist < 0.28f) matchingBorder++;
+                    }
+                }
+                if (matchingBorder > (borderTotal * 70) / 100) {
+                    isSolidTile = true;
+                }
+            }
+
+            if (isSolidTile) {
+                // Key out the solid background tile so only the inner app symbol remains
+                for (int y = 0; y < N; ++y) {
+                    for (int x = 0; x < N; ++x) {
+                        float dist = std::sqrt(
+                            (rCh[y][x] - bgR) * (rCh[y][x] - bgR) +
+                            (gCh[y][x] - bgG) * (gCh[y][x] - bgG) +
+                            (bCh[y][x] - bgB) * (bCh[y][x] - bgB)
+                        );
+                        float fgMask = std::clamp((dist - 0.10f) * 3.2f, 0.0f, 1.0f);
+                        alp[y][x] *= fgMask;
+                    }
+                }
+            }
 
             out.preset = preset;
             out.valid = true;
@@ -966,25 +1184,30 @@ namespace LineIcons {
                 // Preset 3: Clean Monochrome Silhouette
                 for (int y = 0; y < N; ++y) {
                     for (int x = 0; x < N; ++x) {
-                        float v = alp[y][x] * (0.65f + 0.35f * lum[y][x]);
+                        float v = alp[y][x] * (isSolidTile ? 1.0f : (0.68f + 0.32f * lum[y][x]));
                         out.alpha[y * N + x] = static_cast<uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
                     }
                 }
                 return true;
             }
 
-            // Presets 0 (Crisp), 1 (Bold), 2 (Fine Detail): Sobel edge detection on both alpha & luminance
+            // Premultiply luminance by effective alpha for edge detection
+            float pLum[N][N]{};
+            for (int y = 0; y < N; ++y)
+                for (int x = 0; x < N; ++x)
+                    pLum[y][x] = lum[y][x] * alp[y][x];
+
             float edge[N][N]{};
             float maxE = 0.001f;
-            float lumWeight = (preset == 2) ? 1.15f : ((preset == 1) ? 0.70f : 0.85f);
-            float alpWeight = (preset == 2) ? 0.85f : 1.15f;
+            float lumWeight = (preset == 2) ? 1.15f : ((preset == 1) ? 0.72f : 0.88f);
+            float alpWeight = (preset == 2) ? 0.88f : 1.15f;
 
             for (int y = 1; y < N - 1; ++y) {
                 for (int x = 1; x < N - 1; ++x) {
-                    float gxL = -lum[y-1][x-1] + lum[y-1][x+1] - 2.0f*lum[y][x-1] + 2.0f*lum[y][x+1] - lum[y+1][x-1] + lum[y+1][x+1];
-                    float gyL = -lum[y-1][x-1] - 2.0f*lum[y-1][x] - lum[y-1][x+1] + lum[y+1][x-1] + 2.0f*lum[y+1][x] + lum[y+1][x+1];
-                    float gxA = -alp[y-1][x-1] + alp[y-1][x+1] - 2.0f*alp[y][x-1] + 2.0f*alp[y][x+1] - alp[y+1][x-1] + alp[y+1][x+1];
-                    float gyA = -alp[y-1][x-1] - 2.0f*alp[y-1][x] - alp[y-1][x+1] + alp[y+1][x-1] + 2.0f*alp[y+1][x] + alp[y+1][x+1];
+                    float gxL = -pLum[y-1][x-1] + pLum[y-1][x+1] - 2.0f*pLum[y][x-1] + 2.0f*pLum[y][x+1] - pLum[y+1][x-1] + pLum[y+1][x+1];
+                    float gyL = -pLum[y-1][x-1] - 2.0f*pLum[y-1][x] - pLum[y-1][x+1] + pLum[y+1][x-1] + 2.0f*pLum[y+1][x] + pLum[y+1][x+1];
+                    float gxA = -alp[y-1][x-1]  + alp[y-1][x+1]  - 2.0f*alp[y][x-1]  + 2.0f*alp[y][x+1]  - alp[y+1][x-1]  + alp[y+1][x+1];
+                    float gyA = -alp[y-1][x-1]  - 2.0f*alp[y-1][x]  - alp[y-1][x+1]  + alp[y+1][x-1]  + 2.0f*alp[y+1][x]  + alp[y+1][x+1];
 
                     float eL = std::sqrt(gxL * gxL + gyL * gyL) * lumWeight;
                     float eA = std::sqrt(gxA * gxA + gyA * gyA) * alpWeight;
@@ -994,8 +1217,8 @@ namespace LineIcons {
                 }
             }
 
-            float thresh = (preset == 1) ? 0.14f : ((preset == 2) ? 0.16f : 0.22f);
-            float gain   = (preset == 1) ? 2.4f  : ((preset == 2) ? 2.0f  : 1.9f);
+            float thresh = (preset == 1) ? 0.13f : ((preset == 2) ? 0.15f : 0.21f);
+            float gain   = (preset == 1) ? 2.45f : ((preset == 2) ? 2.05f : 1.95f);
 
             float norm[N][N]{};
             for (int y = 0; y < N; ++y) {
@@ -1006,7 +1229,6 @@ namespace LineIcons {
                 }
             }
 
-            // Slight dilation for Bold Contour (Preset 1)
             if (preset == 1) {
                 float dil[N][N]{};
                 for (int y = 1; y < N - 1; ++y) {
@@ -1051,7 +1273,11 @@ namespace LineIcons {
             return hashKey(!shellPath.empty() ? shellPath : title);
         }
 
-        // Draws cached auto line-art mask tinted to `color`. Returns false if Generic (preset 4) or extraction failed.
+        bool hasCustomSource(const std::wstring& key) const {
+            std::error_code ec;
+            return std::filesystem::exists(getCacheDir() / (key + L".src"), ec);
+        }
+
         bool drawAutoIcon(Gdiplus::Graphics& g,
                           const std::wstring& title,
                           const std::wstring& shellPath,
@@ -1079,7 +1305,8 @@ namespace LineIcons {
             if (!found) {
                 if (!loadMaskFromDisk(key, preset, entry)) {
                     std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
-                    if (!extract32x32Bgra(shellPath, bgra) || !buildMaskFromBgra(bgra, preset, entry)) {
+                    bool gotPixels = loadCustomSrcFromDisk(key, bgra) || extract32x32Bgra(shellPath, bgra);
+                    if (!gotPixels || !buildMaskFromBgra(bgra, preset, entry)) {
                         entry.valid = false;
                         entry.preset = preset;
                     } else {
@@ -1090,16 +1317,17 @@ namespace LineIcons {
                 loadIndexLocked();
                 putRamLocked(key, entry);
                 if (entry.valid) {
+                    bool isCustom = hasCustomSource(key);
                     auto& rec = index_[key];
-                    bool changed = (rec.key != key || rec.preset != preset || rec.title != title || rec.shell_path != shellPath);
-                    rec = { key, title, shellPath, preset };
+                    bool changed = (rec.key != key || rec.preset != preset || rec.title != title ||
+                                    rec.shell_path != shellPath || rec.has_custom_image != isCustom);
+                    rec = { key, title, shellPath, preset, isCustom };
                     if (changed) saveIndexLocked();
                 }
             }
 
             if (!entry.valid) return false;
 
-            // Tint 32x32 mask into a stack buffer (4 KB, zero heap alloc) and draw smoothly
             alignas(4) uint8_t pixels[kMaskSize * kMaskSize * 4];
             const uint8_t cr = color.GetR();
             const uint8_t cg = color.GetG();
@@ -1122,7 +1350,37 @@ namespace LineIcons {
             return true;
         }
 
-        // Regenerates one specific app's cached icon with a new preset (called from Settings -> Icons -> Retry)
+        // Imports a custom user image (.png/.jpg/.ico/.bmp) and converts it into a cached line-art mask
+        bool importCustomImage(const std::wstring& title, const std::wstring& shellPath,
+                               const std::wstring& imageFilePath, int preset) {
+            std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
+            if (!loadImageFileTo32x32Bgra(imageFilePath, bgra)) return false;
+
+            std::wstring key = makeAppKey(shellPath, title);
+            saveCustomSrcToDisk(key, bgra);
+
+            int effPreset = (preset == 4) ? 0 : std::clamp(preset, 0, 3);
+            MaskEntry entry;
+            if (!buildMaskFromBgra(bgra, effPreset, entry)) return false;
+            saveMaskToDisk(key, entry);
+
+            std::lock_guard<std::mutex> lock(mtx_);
+            loadIndexLocked();
+            putRamLocked(key, entry);
+            index_[key] = { key, title, shellPath, effPreset, true };
+            saveIndexLocked();
+            return true;
+        }
+
+        // Removes custom imported image and reverts to extracting the Windows Shell icon
+        bool resetCustomImage(const std::wstring& title, const std::wstring& shellPath, int preset) {
+            std::wstring key = makeAppKey(shellPath, title);
+            std::error_code ec;
+            std::filesystem::remove(getCacheDir() / (key + L".src"), ec);
+            return retryAppIcon(title, shellPath, preset);
+        }
+
+        // Regenerates one specific app's cached icon (uses custom .src image if present)
         bool retryAppIcon(const std::wstring& title, const std::wstring& shellPath, int newPreset) {
             std::wstring key = makeAppKey(shellPath, title);
             std::error_code ec;
@@ -1130,9 +1388,12 @@ namespace LineIcons {
 
             MaskEntry entry;
             entry.preset = newPreset;
+            bool isCustom = hasCustomSource(key);
+
             if (newPreset != 4 && !shellPath.empty()) {
                 std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
-                if (extract32x32Bgra(shellPath, bgra) && buildMaskFromBgra(bgra, newPreset, entry)) {
+                bool got = (isCustom && loadCustomSrcFromDisk(key, bgra)) || extract32x32Bgra(shellPath, bgra);
+                if (got && buildMaskFromBgra(bgra, newPreset, entry)) {
                     saveMaskToDisk(key, entry);
                 }
             }
@@ -1140,7 +1401,7 @@ namespace LineIcons {
             std::lock_guard<std::mutex> lock(mtx_);
             loadIndexLocked();
             putRamLocked(key, entry);
-            index_[key] = { key, title, shellPath, newPreset };
+            index_[key] = { key, title, shellPath, newPreset, isCustom };
             saveIndexLocked();
             return entry.valid || newPreset == 4;
         }
@@ -1169,7 +1430,7 @@ namespace LineIcons {
         }
     };
 
-    // Unified icon renderer used across Palette rows and Settings previews
+    // Unified icon renderer used across Palette rows, Quick-Dock, and Settings previews
     inline void drawForItem(Gdiplus::Graphics& g,
                             const AppConfig& cfg,
                             const std::wstring& category,
@@ -1185,7 +1446,6 @@ namespace LineIcons {
         IconKind brandOrGen = resolve(category, badge, title, shellPath, cfg.icon_mode == 0);
 
         if (cfg.icon_mode == 1) {
-            // Generic Vector Line Icons only
             draw(g, resolve(category, badge, title, shellPath, false), x, y, size, color, strokePx);
             return;
         }
@@ -1194,20 +1454,20 @@ namespace LineIcons {
             std::wstring key = AppIconCache::instance().makeAppKey(shellPath, title);
             auto it = cfg.icon_presets.find(key);
             bool hasCustomPreset = (it != cfg.icon_presets.end());
+            bool hasCustomImg = AppIconCache::instance().hasCustomSource(key);
 
             if (cfg.icon_mode == 2) {
-                // Monochrome Silhouette mode for all apps
                 int preset = hasCustomPreset ? it->second : 3;
                 if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color))
                     return;
             } else {
-                // Mode 0: Brand Pack + Auto Line-Art Fallback
-                if (hasCustomPreset) {
-                    if (it->second == 4) {
+                if (hasCustomImg || hasCustomPreset) {
+                    int preset = hasCustomPreset ? it->second : 0;
+                    if (preset == 4 && !hasCustomImg) {
                         draw(g, resolve(category, badge, title, shellPath, false), x, y, size, color, strokePx);
                         return;
                     }
-                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, it->second, x, y, size, color))
+                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color))
                         return;
                 } else if (isBrandIcon(brandOrGen)) {
                     draw(g, brandOrGen, x, y, size, color, strokePx);
