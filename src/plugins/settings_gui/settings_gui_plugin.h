@@ -156,6 +156,97 @@ private:
         return s;
     }
 
+    static std::wstring sanitizeApiKey(const std::wstring& raw) {
+        std::wstring clean;
+        clean.reserve(raw.size());
+        for (wchar_t c : raw) {
+            if (c >= 33 && c <= 126 && c != L'"' && c != L'\'') {
+                clean.push_back(c);
+            }
+        }
+        return clean;
+    }
+
+    static std::wstring describeWinHttpError(DWORD err, const wchar_t* stage) {
+        if (err == 12007) return L"DNS failed (12007) - cannot resolve generativelanguage.googleapis.com.";
+        if (err == 12002) return L"Connection timed out (12002) at " + std::wstring(stage) + L".";
+        if (err == 12029) return L"Cannot connect (12029) - blocked by firewall, proxy, or offline.";
+        if (err == 12175) return L"TLS/SSL handshake failed (12175) - check system date/time or VPN.";
+        return L"Network error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
+    }
+
+    static bool runWinHttpGet(const std::wstring& host, const std::wstring& path,
+                              const std::wstring& headers, std::string& outBody,
+                              DWORD& outStatus, DWORD& outErr, const wchar_t*& outStage) {
+        static constexpr DWORD kTls12 = 0x00000800;
+        static constexpr DWORD kTls13 = 0x00002000;
+        const DWORD accessModes[2] = { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY };
+
+        outBody.clear();
+        outStatus = 0;
+        outErr = 0;
+        outStage = L"Open";
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", accessModes[attempt],
+                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!hSession) {
+                outErr = GetLastError();
+                outStage = L"Open";
+                continue;
+            }
+
+            DWORD prot = kTls12 | kTls13;
+            if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot))) {
+                prot = kTls12;
+                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+            }
+            WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 20000);
+
+            bool ok = false;
+            HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            if (!hConnect) {
+                outErr = GetLastError();
+                outStage = L"Connect";
+            } else {
+                HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(),
+                    nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                if (!hRequest) {
+                    outErr = GetLastError();
+                    outStage = L"OpenRequest";
+                } else {
+                    if (!WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+                        outErr = GetLastError();
+                        outStage = L"SendRequest";
+                    } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+                        outErr = GetLastError();
+                        outStage = L"ReceiveResponse";
+                    } else {
+                        DWORD sz = sizeof(outStatus);
+                        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
+
+                        DWORD avail = 0;
+                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                            std::string chunk(avail, '\0');
+                            DWORD read = 0;
+                            if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
+                                outBody.append(chunk.data(), read);
+                            }
+                        }
+                        ok = true;
+                    }
+                    WinHttpCloseHandle(hRequest);
+                }
+                WinHttpCloseHandle(hConnect);
+            }
+            WinHttpCloseHandle(hSession);
+            if (ok) return true;
+        }
+        return false;
+    }
+
     static std::wstring getHistoryPath() {
         return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt").wstring();
     }
@@ -240,9 +331,8 @@ private:
     void refreshAvailableModels(HWND h) {
         if (!h || models_loading_) return;
 
-        // Use newly typed key in box if present, otherwise use saved key
-        std::wstring apiKey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        if (apiKey.empty()) apiKey = ctx_->config->gemini_api_key;
+        std::wstring apiKey = sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (apiKey.empty()) apiKey = sanitizeApiKey(ctx_->config->gemini_api_key);
 
         if (apiKey.empty()) {
             SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter & save your Gemini API key first to load live models.");
@@ -257,49 +347,23 @@ private:
             std::wstring headers = L"x-goog-api-key: " + apiKey + L"\r\n";
             std::string response;
             DWORD statusCode = 0;
+            DWORD lastErr = 0;
+            const wchar_t* errStage = L"Open";
 
-            HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (hSession) {
-                WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
-                HINTERNET hConnect = WinHttpConnect(hSession, L"generativelanguage.googleapis.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-                if (hConnect) {
-                    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/v1beta/models?pageSize=1000",
-                        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-                    if (hRequest) {
-                        if (WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)headers.size(),
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                            WinHttpReceiveResponse(hRequest, nullptr)) {
-
-                            DWORD sz = sizeof(statusCode);
-                            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
-
-                            DWORD avail = 0;
-                            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                                std::string chunk(avail, '\0');
-                                DWORD read = 0;
-                                if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
-                                    response.append(chunk.data(), read);
-                                }
-                            }
-                        }
-                        WinHttpCloseHandle(hRequest);
-                    }
-                    WinHttpCloseHandle(hConnect);
-                }
-                WinHttpCloseHandle(hSession);
-            }
+            bool ok = runWinHttpGet(L"generativelanguage.googleapis.com", L"/v1beta/models?pageSize=200",
+                headers, response, statusCode, lastErr, errStage);
 
             std::vector<std::wstring> parsed;
             std::wstring msg;
-            if (response.empty()) {
-                msg = L"Could not reach Gemini API. Check your internet connection.";
+            if (!ok) {
+                msg = describeWinHttpError(lastErr, errStage);
             } else if (statusCode != 200) {
                 std::string err = extractJsonError(response);
                 msg = err.empty()
                     ? (L"Failed to list models (HTTP " + std::to_wstring(statusCode) + L")")
                     : (L"API Error: " + AppConfig::fromUtf8(err));
+            } else if (response.empty()) {
+                msg = L"Empty response from Gemini API (HTTP 200).";
             } else {
                 parsed = parseAvailableModels(response);
                 if (parsed.empty()) {
@@ -744,16 +808,16 @@ private:
         const wchar_t* modStat = cfg->gemini_api_key.empty()
             ? L"Enter your API key and click 'Refresh Models' to load available models."
             : L"Click 'Refresh Models' to reload currently available models.";
-        addCtrl(5, L"STATIC", modStat, 0, cx, 228, cw, 20, IDC_MODEL_STATUS);
+        addCtrl(5, L"STATIC", modStat, 0, cx, 228, cw, 36, IDC_MODEL_STATUS);
 
-        addCtrl(5, L"STATIC", L"Chat History (auto-saved to ai_history.txt beside QuickPalette.exe):", 0, cx, 276, cw, 20, 0);
-        addCtrl(5, L"BUTTON", L"Open Chat History", BS_OWNERDRAW, cx,       302, 175, 34, IDC_OPEN_HISTORY);
-        addCtrl(5, L"BUTTON", L"Clear History",     BS_OWNERDRAW, cx + 185, 302, 145, 34, IDC_CLEAR_HISTORY);
+        addCtrl(5, L"STATIC", L"Chat History (auto-saved to ai_history.txt beside QuickPalette.exe):", 0, cx, 282, cw, 20, 0);
+        addCtrl(5, L"BUTTON", L"Open Chat History", BS_OWNERDRAW, cx,       308, 175, 34, IDC_OPEN_HISTORY);
+        addCtrl(5, L"BUTTON", L"Clear History",     BS_OWNERDRAW, cx + 185, 308, 145, 34, IDC_CLEAR_HISTORY);
 
         addCtrl(5, L"STATIC",
             L"How to use: Open QuickPalette, type ? then Space for the Ask chip,\r\n"
-            L"type your question, and press Enter. Press Enter or Ctrl+C to copy.",
-            0, cx, 360, cw, 44, 0);
+            L"type your question, and press Enter. Press Ctrl+C to copy, Esc to close.",
+            0, cx, 366, cw, 44, 0);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = WIN_H - FOOTER_H - 26;
@@ -808,7 +872,7 @@ private:
         cfg->max_results = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_MAXRES)).c_str()), 3, 15);
 
         bool keyUpdated = false;
-        std::wstring newKey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        std::wstring newKey = sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         if (!newKey.empty()) {
             cfg->gemini_api_key = newKey;
             keyUpdated = true;
