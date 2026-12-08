@@ -48,11 +48,15 @@ public:
     std::vector<MenuAction> menu_items;
     RECT menu_box{};
 
-    // Inline Quick Answer Card state
+    // Inline Quick Answer / Chat Card state
     bool answer_open = false;
     std::wstring answer_title;
     std::wstring answer_body;
     std::mutex answer_mtx;
+    float answer_scroll = 0.0f;
+    float answer_max_scroll = 0.0f;
+    float answer_content_h = 0.0f;
+    bool answer_auto_scroll = true;
 
     int current_header_h = 58;
     float current_height = 58.0f;
@@ -119,6 +123,7 @@ public:
                 answer_title = title;
                 answer_body = body;
                 answer_open = true;
+                answer_auto_scroll = true;
             }
             PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
         };
@@ -158,6 +163,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            answer_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            answer_auto_scroll = true;
         }
 
         current_header_h = config->header_height;
@@ -193,6 +201,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            answer_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+        }
+        if (plugins) {
+            for (auto& p : *plugins) p->onPaletteHide();
         }
         KillTimer(hwnd, TIMER_ANIM);
         KillTimer(hwnd, TIMER_CARET);
@@ -200,9 +213,12 @@ public:
     }
 
     void updateQuery() {
-        {
+        bool keepChatActive = (active_chip.has_value() && active_chip->trigger == L"?");
+        if (!keepChatActive) {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            answer_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
         }
 
         if (rename_mode) {
@@ -312,6 +328,22 @@ private:
         sel_anchor = caret_pos;
     }
 
+    static void configureInputFormat(Gdiplus::StringFormat& fmt) {
+        // Preserve GenericTypographic flags (NoFitBlackBox / LineLimit) so GDI+ never adds 1/6-em padding
+        fmt.SetFormatFlags(
+            fmt.GetFormatFlags()
+            | Gdiplus::StringFormatFlagsMeasureTrailingSpaces
+            | Gdiplus::StringFormatFlagsNoWrap
+        );
+    }
+
+    static std::wstring extractLatestReply(const std::wstring& transcript) {
+        const std::wstring marker = L"Gemini: ";
+        size_t pos = transcript.rfind(marker);
+        if (pos == std::wstring::npos) return transcript;
+        return transcript.substr(pos + marker.size());
+    }
+
     // ==================== THEMED CONTEXT MENU ====================
     void openThemedContextMenu(int idx) {
         if (idx < 0 || idx >= (int)results.size()) return;
@@ -365,7 +397,6 @@ private:
                 menu_items.push_back({ L"Open File Location",   [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
                 menu_items.push_back({ L"Properties",           [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
             } else {
-                // UWP / Store app (e.g. Media Player, Camera, Calculator) -> open App Settings safely
                 menu_items.push_back({ L"App Settings", [this]() {
                     hide();
                     ShellExecuteW(nullptr, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
@@ -426,25 +457,44 @@ private:
 
         bool isAns = false;
         std::wstring bodyCopy;
+        bool autoScroll = false;
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             isAns = answer_open;
-            if (isAns) bodyCopy = answer_body;
+            if (isAns) {
+                bodyCopy = answer_body;
+                autoScroll = answer_auto_scroll;
+            }
         }
         if (isAns) {
             HDC hdc = GetDC(hwnd);
             int cardH = 90;
+            float contentH = 40.0f;
             if (hdc) {
                 Gdiplus::Graphics g(hdc);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
                 float fTitle = std::max(11.0f, (float)config->font_size - 2.0f);
                 Gdiplus::FontFamily fam(L"Segoe UI");
                 Gdiplus::Font bodyF(&fam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                Gdiplus::RectF layout(0, 0, (float)config->win_width - 52.0f, 360.0f);
+                Gdiplus::RectF layout(0, 0, (float)config->win_width - 60.0f, 10000.0f);
                 Gdiplus::RectF measured;
                 g.MeasureString(bodyCopy.c_str(), -1, &bodyF, layout, &measured);
-                cardH = std::clamp((int)std::ceil(measured.Height) + 52, 84, 380);
+                contentH = std::ceil(measured.Height) + 8.0f;
+                cardH = std::clamp((int)contentH + 52, 92, 380);
                 ReleaseDC(hwnd, hdc);
             }
+
+            float visibleTextH = std::max(20.0f, (float)cardH - 42.0f);
+            answer_content_h = contentH;
+            answer_max_scroll = std::max(0.0f, contentH - visibleTextH);
+            if (autoScroll) {
+                answer_scroll = answer_max_scroll;
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                answer_auto_scroll = false;
+            } else {
+                answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
+            }
+
             target_height = (float)(current_header_h + cardH + 14);
             if (!config->animations) {
                 current_height = target_height;
@@ -478,9 +528,25 @@ private:
         }
     }
 
+    // Exact pixel advance width via MeasureCharacterRanges sentinel (fixes caret drifting right)
     static float measureTextW(Gdiplus::Graphics& g, const Gdiplus::Font& font,
                               const Gdiplus::StringFormat& fmt, const std::wstring& s) {
         if (s.empty()) return 0.0f;
+
+        std::wstring probe = s + L"|";
+        Gdiplus::StringFormat localFmt(&fmt);
+        Gdiplus::CharacterRange range(static_cast<INT>(s.size()), 1);
+        localFmt.SetMeasurableCharacterRanges(1, &range);
+
+        Gdiplus::Region reg;
+        Gdiplus::RectF layout(0.0f, 0.0f, 100000.0f, 1000.0f);
+        if (g.MeasureCharacterRanges(probe.c_str(), static_cast<INT>(probe.size()), &font, layout, &localFmt, 1, ®) == Gdiplus::Ok) {
+            Gdiplus::RectF bounds;
+            if (reg.GetBounds(&bounds, &g) == Gdiplus::Ok && bounds.Width > 0.0f) {
+                return bounds.X;
+            }
+        }
+
         Gdiplus::RectF box;
         g.MeasureString(s.c_str(), -1, &font, Gdiplus::PointF(0, 0), &fmt, &box);
         return box.Width;
@@ -543,6 +609,8 @@ private:
         int computedH = config->header_height;
         {
             Gdiplus::Graphics g(hdc);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
             float fInput = (float)config->font_size;
             Gdiplus::FontFamily fontFam(L"Segoe UI");
             Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
@@ -557,7 +625,7 @@ private:
 
             float availW = std::max(120.0f, (float)config->win_width - cursorX - 54.0f);
             Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-            fmt.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            configureInputFormat(fmt);
 
             auto lines = wrapInputLines(g, inputFont, fmt, input_text, availW);
             if (lines.size() > 1) {
@@ -581,24 +649,25 @@ private:
             commitInlineRename();
             return;
         }
-        {
-            std::wstring bodyCopy;
-            bool isAns = false;
-            {
-                std::lock_guard<std::mutex> lock(answer_mtx);
-                isAns = answer_open;
-                if (isAns) bodyCopy = answer_body;
-            }
-            if (isAns) {
-                ShellUtils::copyTextToClipboard(hwnd, bodyCopy);
-                hide();
-                return;
-            }
-        }
         if (menu_open) {
             executeMenuAction();
             return;
         }
+
+        // Continuous Chat Mode (? chip): Enter sends the current prompt and clears input for the next message
+        if (active_chip.has_value() && active_chip->trigger == L"?") {
+            std::wstring trimmed = AppConfig::trim(input_text);
+            if (!trimmed.empty() && !results.empty() && results[0].on_execute) {
+                auto fn = results[0].on_execute;
+                input_text.clear();
+                caret_pos = 0;
+                sel_anchor = 0;
+                fn();
+                updateQuery();
+            }
+            return;
+        }
+
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
             auto fn = results[selected_idx].on_execute;
             bool keepOpen = results[selected_idx].keep_open;
@@ -724,12 +793,23 @@ private:
                 cursorX += chipW + 10.0f;
             }
 
-            if (input_text.empty() && !active_chip.has_value()) {
-                g.DrawString(L"Search", -1, &inputFont, Gdiplus::PointF(cursorX, textY), &mutedBrush);
-            } else {
-                Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-                fmt.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            bool isAns = false;
+            std::wstring tCopy, bCopy;
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                isAns = answer_open;
+                if (isAns) {
+                    tCopy = answer_title;
+                    bCopy = answer_body;
+                }
+            }
 
+            Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+            configureInputFormat(fmt);
+
+            if (input_text.empty() && !active_chip.has_value()) {
+                g.DrawString(L"Search", -1, &inputFont, Gdiplus::RectF(cursorX, textY, 300.0f, fInput * 1.5f), &fmt, &mutedBrush);
+            } else {
                 float availW = std::max(120.0f, (float)w - cursorX - 54.0f);
                 float lineH = fInput * 1.4f;
                 auto lines = wrapInputLines(g, inputFont, fmt, input_text, availW);
@@ -755,7 +835,7 @@ private:
 
                     if (!ln.text.empty()) {
                         g.DrawString(ln.text.c_str(), -1, &inputFont,
-                            Gdiplus::PointF(cursorX, curY), &fmt, &whiteBrush);
+                            Gdiplus::RectF(cursorX, curY, 10000.0f, lineH + 8.0f), &fmt, &whiteBrush);
                     }
 
                     if (caret_pos >= lnStart && caret_pos <= lnEnd) {
@@ -766,18 +846,22 @@ private:
                     if (i + 1 < lines.size()) curY += lineH;
                 }
 
-                if (!current_ghost.empty() && lines.size() == 1 && caret_pos == input_text.size() && !hasSelection()) {
+                // Follow-up placeholder when chat is open and search box is empty
+                if (input_text.empty() && isAns && active_chip.has_value() && active_chip->trigger == L"?") {
+                    g.DrawString(L"Ask a follow-up...", -1, &inputFont,
+                        Gdiplus::RectF(cursorX + 4.0f, textY, availW, lineH + 8.0f), &fmt, &mutedBrush);
+                } else if (!current_ghost.empty() && !isAns && lines.size() == 1 && caret_pos == input_text.size() && !hasSelection()) {
                     float lastW = measureTextW(g, inputFont, fmt, lines[0].text);
                     float ghostW = measureTextW(g, inputFont, fmt, current_ghost);
                     if (lastW + ghostW <= availW) {
                         g.DrawString(current_ghost.c_str(), -1, &inputFont,
-                            Gdiplus::PointF(cursorX + lastW, textY), &fmt, &ghostBrush);
+                            Gdiplus::RectF(cursorX + lastW, textY, availW - lastW + 10.0f, lineH + 8.0f), &fmt, &ghostBrush);
                     }
                 }
 
                 if (caret_visible && !menu_open) {
                     Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
-                    g.DrawLine(&caretPen, caretDrawX + 1.0f, caretDrawY + 1.0f, caretDrawX + 1.0f, caretDrawY + fInput * 1.25f);
+                    g.DrawLine(&caretPen, caretDrawX, caretDrawY + 1.0f, caretDrawX, caretDrawY + fInput * 1.25f);
                 }
             }
 
@@ -785,17 +869,6 @@ private:
             g.DrawString(L"\u2699", -1, &inputFont, Gdiplus::PointF((float)gear_rect.left + 5, textY), &mutedBrush);
 
             row_rects.clear();
-
-            bool isAns = false;
-            std::wstring tCopy, bCopy;
-            {
-                std::lock_guard<std::mutex> lock(answer_mtx);
-                isAns = answer_open;
-                if (isAns) {
-                    tCopy = answer_title;
-                    bCopy = answer_body;
-                }
-            }
 
             if (isAns) {
                 Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
@@ -812,8 +885,28 @@ private:
                 Gdiplus::SolidBrush accBrush(Gdiplus::Color(255, acR, acG, acB));
                 g.DrawString(tCopy.c_str(), -1, &catFont, Gdiplus::PointF(card.X + 12.0f, card.Y + 10.0f), &accBrush);
 
-                Gdiplus::RectF textRect(card.X + 12.0f, card.Y + 30.0f, card.Width - 24.0f, std::max(10.0f, card.Height - 38.0f));
+                Gdiplus::RectF clipRect(card.X + 12.0f, card.Y + 30.0f, card.Width - 30.0f, std::max(10.0f, card.Height - 40.0f));
+                Gdiplus::GraphicsState st = g.Save();
+                g.SetClip(clipRect);
+
+                Gdiplus::RectF textRect(clipRect.X, clipRect.Y - answer_scroll, clipRect.Width, std::max(clipRect.Height, answer_content_h + 40.0f));
                 g.DrawString(bCopy.c_str(), -1, &titleFont, textRect, nullptr, &whiteBrush);
+                g.Restore(st);
+
+                // Subtle scrollbar thumb when conversation overflows
+                if (answer_max_scroll > 1.0f && answer_content_h > 1.0f) {
+                    float trackX = card.X + card.Width - 9.0f;
+                    float trackY = clipRect.Y;
+                    float trackH = clipRect.Height;
+                    float thumbH = std::max(24.0f, trackH * (trackH / answer_content_h));
+                    float ratio = std::clamp(answer_scroll / answer_max_scroll, 0.0f, 1.0f);
+                    float thumbY = trackY + ratio * (trackH - thumbH);
+
+                    Gdiplus::SolidBrush thumbBr(Gdiplus::Color(120, acR, acG, acB));
+                    Gdiplus::GraphicsPath thumbPath;
+                    addRoundedRect(thumbPath, trackX, thumbY, 4.0f, thumbH, 2.0f);
+                    g.FillPath(&thumbBr, &thumbPath);
+                }
             } else if (!results.empty()) {
                 Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
                 g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
@@ -881,15 +974,12 @@ private:
                 int mX = w - MENU_W - 18;
                 int mY = hdrH + 8;
 
-                // Align vertically with the selected suggestion row
                 for (const auto& rr : row_rects) {
                     if (rr.result_idx == selected_idx) {
                         mY = rr.rc.top;
                         break;
                     }
                 }
-
-                // Clamp so the menu never clips past the bottom or header
                 if (mY + mH > h - 8) {
                     mY = std::max(hdrH + 8, h - mH - 8);
                 }
@@ -968,6 +1058,23 @@ private:
             }
             return 0;
 
+        case WM_MOUSEWHEEL: {
+            bool ansOpen = false;
+            {
+                std::lock_guard<std::mutex> lock(self->answer_mtx);
+                ansOpen = self->answer_open;
+            }
+            if (ansOpen && self->answer_max_scroll > 0.0f) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                self->answer_scroll = std::clamp(
+                    self->answer_scroll - (delta > 0 ? 36.0f : -36.0f),
+                    0.0f, self->answer_max_scroll
+                );
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(h, &ps);
@@ -1014,7 +1121,6 @@ private:
                 ansOpen = self->answer_open;
             }
 
-            // Context menu keyboard navigation: Up/Down to select, Right Arrow or Enter to execute, Left/Esc to close
             if (self->menu_open) {
                 if (wp == VK_ESCAPE || wp == VK_LEFT) {
                     self->menu_open = false;
@@ -1057,7 +1163,6 @@ private:
                 return 0;
             }
 
-            // Text selection & clipboard shortcuts
             if (ctrl && wp == 'A') {
                 self->sel_anchor = 0;
                 self->caret_pos = self->input_text.size();
@@ -1073,8 +1178,10 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(self->answer_mtx);
                         bodyCopy = self->answer_body;
+                        self->answer_title = L"Copied latest reply!  (Enter: send next, Esc: close)";
                     }
-                    ShellUtils::copyTextToClipboard(h, bodyCopy);
+                    ShellUtils::copyTextToClipboard(h, extractLatestReply(bodyCopy));
+                    InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -1100,7 +1207,6 @@ private:
                 return 0;
             }
 
-            // Caret movement & Right Arrow -> Context Menu
             if (wp == VK_LEFT) {
                 if (!shift && self->hasSelection()) {
                     self->caret_pos = self->sel_anchor = self->selStart();
@@ -1112,7 +1218,6 @@ private:
                 return 0;
             }
             if (wp == VK_RIGHT) {
-                // When at the end of input with results showing, Right Arrow opens the themed Context Menu
                 if (!shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
                     && !self->rename_mode && !ansOpen && !self->results.empty()) {
                     self->openThemedContextMenu(self->selected_idx);
@@ -1150,22 +1255,31 @@ private:
                 return 0;
             }
 
-            if (wp == VK_DOWN) {
-                if (!self->results.empty() && !ansOpen) {
+            // Scroll chat when Answer Card is open, otherwise navigate results
+            if (wp == VK_DOWN || wp == VK_NEXT) {
+                if (ansOpen) {
+                    float step = (wp == VK_NEXT) ? 140.0f : 32.0f;
+                    self->answer_scroll = std::clamp(self->answer_scroll + step, 0.0f, self->answer_max_scroll);
+                    InvalidateRect(h, nullptr, FALSE);
+                } else if (!self->results.empty()) {
                     self->selected_idx = (self->selected_idx + 1) % (int)self->results.size();
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
             }
-            if (wp == VK_UP) {
-                if (!self->results.empty() && !ansOpen) {
+            if (wp == VK_UP || wp == VK_PRIOR) {
+                if (ansOpen) {
+                    float step = (wp == VK_PRIOR) ? 140.0f : 32.0f;
+                    self->answer_scroll = std::clamp(self->answer_scroll - step, 0.0f, self->answer_max_scroll);
+                    InvalidateRect(h, nullptr, FALSE);
+                } else if (!self->results.empty()) {
                     self->selected_idx = (self->selected_idx - 1 + (int)self->results.size()) % (int)self->results.size();
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
             }
             if (wp == VK_TAB) {
-                if (!self->current_ghost.empty()) {
+                if (!self->current_ghost.empty() && !ansOpen) {
                     self->caret_pos = self->sel_anchor = self->input_text.size();
                     self->insertTextAtCaret(self->current_ghost);
                     self->updateQuery();
@@ -1198,6 +1312,15 @@ private:
                     self->updateQuery();
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
                     self->active_chip.reset();
+                    {
+                        std::lock_guard<std::mutex> lock(self->answer_mtx);
+                        self->answer_open = false;
+                        self->answer_scroll = 0.0f;
+                        self->answer_max_scroll = 0.0f;
+                    }
+                    if (self->plugins) {
+                        for (auto& p : *self->plugins) p->onPaletteHide();
+                    }
                     self->updateQuery();
                 }
                 return 0;
