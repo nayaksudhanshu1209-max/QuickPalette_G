@@ -24,7 +24,7 @@ class SettingsGuiPlugin : public IPlugin {
     HBRUSH br_surface_ = nullptr;
     HBRUSH br_input_ = nullptr;
 
-    int active_tab_ = 0; // 0: General, 1: Appearance, 2: Folders, 3: Bangs, 4: Commands
+    int active_tab_ = 0; // 0: General, 1: Appearance, 2: Folders, 3: Bangs, 4: Commands, 5: AI
     std::wstring status_msg_;
 
     // Live preview state (synced with sliders)
@@ -86,6 +86,15 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_BANGS,
         // Commands
         IDC_CMDS,
+        // AI
+        IDC_API_KEY,
+        IDC_API_STATUS,
+        IDC_CLEAR_KEY,
+        IDC_AI_MODEL,
+        IDC_MODEL_P1,
+        IDC_MODEL_P2,
+        IDC_MODEL_P3,
+        IDC_MODEL_P4,
         // Footer
         IDC_SAVE,
         IDC_OPEN_INI,
@@ -97,7 +106,7 @@ class SettingsGuiPlugin : public IPlugin {
         HWND hwnd;
     };
     std::vector<TabControl> tab_controls_;
-    RECT nav_rects_[5]{};
+    RECT nav_rects_[6]{};
 
 public:
     std::wstring name() const override { return L"Settings GUI"; }
@@ -425,7 +434,7 @@ private:
     }
 
     void switchTab(int tab) {
-        active_tab_ = std::clamp(tab, 0, 4);
+        active_tab_ = std::clamp(tab, 0, 5);
         for (const auto& tc : tab_controls_) {
             ShowWindow(tc.hwnd, (tc.tab == active_tab_) ? SW_SHOW : SW_HIDE);
         }
@@ -519,6 +528,30 @@ private:
         for (const auto& c : cfg->custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
         addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 340, IDC_CMDS, true);
 
+        // ==================== TAB 5: AI (GEMINI QUICK ANSWER) ====================
+        addCtrl(5, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 68, cw, 20, 0);
+        addCtrl(5, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 92, 385, 28, IDC_API_KEY);
+        addCtrl(5, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 395, 91, 115, 30, IDC_CLEAR_KEY);
+
+        const wchar_t* keyStat = cfg->gemini_api_key.empty()
+            ? L"Status: No API key saved yet"
+            : L"Status: API key saved (leave box blank to keep current key)";
+        addCtrl(5, L"STATIC", keyStat, 0, cx, 128, cw, 20, IDC_API_STATUS);
+
+        addCtrl(5, L"STATIC", L"Gemini Model ID (enter any model name from Google AI Studio):", 0, cx, 174, cw, 20, 0);
+        addCtrl(5, L"EDIT", cfg->gemini_model.c_str(), WS_BORDER | ES_AUTOHSCROLL, cx, 198, 385, 28, IDC_AI_MODEL, true);
+
+        addCtrl(5, L"STATIC", L"Quick Model Presets:", 0, cx, 246, cw, 20, 0);
+        addCtrl(5, L"BUTTON", L"2.5 Flash-Lite", BS_OWNERDRAW, cx,       272, 125, 30, IDC_MODEL_P1);
+        addCtrl(5, L"BUTTON", L"2.5 Flash",      BS_OWNERDRAW, cx + 135, 272, 115, 30, IDC_MODEL_P2);
+        addCtrl(5, L"BUTTON", L"2.5 Pro",        BS_OWNERDRAW, cx + 260, 272, 115, 30, IDC_MODEL_P3);
+        addCtrl(5, L"BUTTON", L"3.5 Flash-Lite", BS_OWNERDRAW, cx + 385, 272, 125, 30, IDC_MODEL_P4);
+
+        addCtrl(5, L"STATIC",
+            L"How to use: Open QuickPalette, type ? then Space for the Ask chip,\r\n"
+            L"type your question, and press Enter. Press Enter or Ctrl+C to copy.",
+            0, cx, 328, cw, 44, 0);
+
         // ==================== PERSISTENT FOOTER ====================
         int fy = WIN_H - FOOTER_H - 26;
         addCtrl(-1, L"BUTTON", L"Save & Apply",    BS_OWNERDRAW, WIN_W - 175, fy, 140, 34, IDC_SAVE);
@@ -541,6 +574,12 @@ private:
         updatePreviewFromControls(h, true);
         SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
         status_msg_ = L"Preset previewing. Click 'Save & Apply' to keep.";
+        InvalidateRect(h, nullptr, TRUE);
+    }
+
+    void selectModelPreset(HWND h, const wchar_t* modelId) {
+        SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL), modelId);
+        status_msg_ = L"Model selected. Click 'Save & Apply' to keep.";
         InvalidateRect(h, nullptr, TRUE);
     }
 
@@ -570,6 +609,17 @@ private:
         cfg->run_at_startup = (SendMessageW(GetDlgItem(h, IDC_STARTUP), BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg->animations = (SendMessageW(GetDlgItem(h, IDC_ANIM), BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg->max_results = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_MAXRES)).c_str()), 3, 15);
+
+        std::wstring newKey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (!newKey.empty()) {
+            cfg->gemini_api_key = newKey;
+            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+            SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: API key saved (leave box blank to keep current key)");
+        }
+        std::wstring newModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
+        if (!newModel.empty()) {
+            cfg->gemini_model = newModel;
+        }
 
         cfg->win_width = std::clamp(preview_.win_width, 450, 1000);
         cfg->header_height = std::clamp(preview_.header_height, 44, 80);
@@ -659,8 +709,8 @@ private:
 
         g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 20.0f), &whiteBr);
 
-        static const wchar_t* tabs[5] = { L"General", L"Appearance", L"Folders", L"Bangs & Web", L"Commands" };
-        for (int i = 0; i < 5; ++i) {
+        static const wchar_t* tabs[6] = { L"General", L"Appearance", L"Folders", L"Bangs & Web", L"Commands", L"AI" };
+        for (int i = 0; i < 6; ++i) {
             float y = 72.0f + i * 44.0f;
             nav_rects_[i] = { 12, (LONG)y, SIDEBAR_W - 12, (LONG)(y + 36) };
             if (i == active_tab_) {
@@ -811,7 +861,7 @@ private:
 
         case WM_LBUTTONDOWN: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 if (PtInRect(&self->nav_rects_[i], pt)) {
                     self->switchTab(i);
                     return 0;
@@ -845,6 +895,18 @@ private:
                 self->status_msg_ = L"All hidden items restored.";
                 InvalidateRect(h, nullptr, TRUE);
                 break;
+            case IDC_CLEAR_KEY:
+                self->ctx_->config->gemini_api_key.clear();
+                self->ctx_->config->save();
+                SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+                SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: No API key saved yet");
+                self->status_msg_ = L"Saved API key cleared.";
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+            case IDC_MODEL_P1:      self->selectModelPreset(h, L"gemini-2.5-flash-lite"); break;
+            case IDC_MODEL_P2:      self->selectModelPreset(h, L"gemini-2.5-flash"); break;
+            case IDC_MODEL_P3:      self->selectModelPreset(h, L"gemini-2.5-pro"); break;
+            case IDC_MODEL_P4:      self->selectModelPreset(h, L"gemini-3.5-flash-lite"); break;
             case IDC_RESET:
                 self->ctx_->config->setDefaults();
                 self->ctx_->config->save();
