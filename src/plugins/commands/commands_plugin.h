@@ -6,6 +6,7 @@
 #include "../../core/config.h"
 
 class CommandsPlugin : public IPlugin {
+    AppContext* ctx_ = nullptr;
     AppConfig* cfg_ = nullptr;
 
     struct BuiltinCmd {
@@ -16,29 +17,40 @@ class CommandsPlugin : public IPlugin {
         std::function<void()> fn;
     };
 
-    std::vector<BuiltinCmd> builtins_ = {
-        {L"cmd:snip",     L"Take Screenshot",    L"Open Windows Snip & Sketch capture overlay",  L"snip capture screenshot screenclip grab",
-            []() { ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr, SW_SHOWNORMAL); }},
-        {L"cmd:taskmgr",  L"Task Manager",       L"View running apps, CPU & RAM usage",          L"taskmgr processes cpu ram memory kill freeze",
-            []() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); }},
-        {L"cmd:lock",     L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure",
-            []() { LockWorkStation(); }},
-        {L"cmd:sleep",    L"Sleep PC",           L"Put computer to sleep",                       L"sleep suspend standby hibernate",
-            []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
-        {L"cmd:restart",  L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset",
-            []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
-        {L"cmd:shutdown", L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off",
-            []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
-        {L"cmd:bin",      L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage",
-            []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
-        {L"cmd:quit",     L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop",
-            []() { PostQuitMessage(0); }}
-    };
+    std::vector<BuiltinCmd> builtins_;
 
 public:
     std::wstring name() const override { return L"Commands"; }
-    void init(AppContext& ctx) override { cfg_ = ctx.config; }
-    void onConfigReload(AppContext& ctx) override { cfg_ = ctx.config; }
+
+    void init(AppContext& ctx) override {
+        ctx_ = &ctx;
+        cfg_ = ctx.config;
+        builtins_ = {
+            {L"cmd:refresh",  L"Refresh Index (Apps & Files)", L"Rescan installed apps and custom folders", L"refresh reload reindex rescan update index",
+                [this]() { if (ctx_ && ctx_->reload_config) ctx_->reload_config(); }},
+            {L"cmd:snip",     L"Take Screenshot",    L"Open Windows Snip & Sketch capture overlay",  L"snip capture screenshot screenclip grab",
+                []() { ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr, SW_SHOWNORMAL); }},
+            {L"cmd:taskmgr",  L"Task Manager",       L"View running apps, CPU & RAM usage",          L"taskmgr processes cpu ram memory kill freeze",
+                []() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); }},
+            {L"cmd:lock",     L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure",
+                []() { LockWorkStation(); }},
+            {L"cmd:sleep",    L"Sleep PC",           L"Put computer to sleep",                       L"sleep suspend standby hibernate",
+                []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
+            {L"cmd:restart",  L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset",
+                []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
+            {L"cmd:shutdown", L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off",
+                []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
+            {L"cmd:bin",      L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage",
+                []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
+            {L"cmd:quit",     L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop",
+                []() { PostQuitMessage(0); }}
+        };
+    }
+
+    void onConfigReload(AppContext& ctx) override {
+        ctx_ = &ctx;
+        cfg_ = ctx.config;
+    }
 
     void query(const std::wstring& text, const std::optional<ChipInfo>& active_chip,
                std::vector<SearchResult>& out) override {
