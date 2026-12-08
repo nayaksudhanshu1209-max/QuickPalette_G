@@ -72,19 +72,21 @@ public:
 
                     if (trimmedQ.empty()) {
                         r.title = L"Open " + b.label + L" Homepage";
+                        r.dock_action = homepage;
                         r.on_execute = [homepage]() {
                             ShellExecuteW(nullptr, L"open", homepage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         };
                     } else {
+                        std::wstring url = b.url_template;
+                        std::wstring encoded = ShellUtils::urlEncode(trimmedQ);
+                        size_t pos = url.find(L"{q}");
+                        if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                        else url += encoded;
+                        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+
                         r.title = L"Search " + b.label + L" for \"" + trimmedQ + L"\"";
-                        std::wstring tmpl = b.url_template;
-                        r.on_execute = [tmpl, trimmedQ]() {
-                            std::wstring url = tmpl;
-                            std::wstring encoded = ShellUtils::urlEncode(trimmedQ);
-                            size_t pos = url.find(L"{q}");
-                            if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
-                            else url += encoded;
-                            if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+                        r.dock_action = url;
+                        r.on_execute = [url]() {
                             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         };
                     }
@@ -103,20 +105,21 @@ public:
         for (const auto& [domain, count] : cfg_->url_habits) {
             int sc = fuzzyScore(low, domain);
             if (sc > 0) {
+                std::wstring url = (domain.rfind(L"http", 0) == 0) ? domain : (L"https://" + domain);
                 SearchResult r;
                 r.id = L"habit:" + domain;
                 r.title = domain;
                 r.subtitle = L"";
                 r.category = L"Web";
                 r.badge = L"URL";
+                r.dock_action = url;
                 r.ghost_text = domain;
                 r.score = sc + std::min(count * 25, 300);
                 r.accent = RGB(52, 211, 153);
                 std::wstring d = domain;
-                r.on_execute = [this, d]() {
+                r.on_execute = [this, d, url]() {
                     cfg_->url_habits[d]++;
                     cfg_->save();
-                    std::wstring url = (d.rfind(L"http", 0) == 0) ? d : (L"https://" + d);
                     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 };
                 out.push_back(std::move(r));
@@ -125,22 +128,22 @@ public:
 
         // 3. Direct well-known URL opener
         if (isWellKnownUrl(text)) {
+            std::wstring url = (low.rfind(L"http", 0) == 0) ? text : (L"https://" + text);
             SearchResult r;
             r.id = L"url:" + low;
             r.title = L"Open " + text;
             r.subtitle = L"";
             r.category = L"Web";
             r.badge = L"URL";
+            r.dock_action = url;
             r.score = 750;
             r.accent = RGB(52, 211, 153);
-            std::wstring raw = text;
-            r.on_execute = [this, raw, low]() {
+            r.on_execute = [this, url, low]() {
                 std::wstring key = low;
                 if (key.rfind(L"https://", 0) == 0) key = key.substr(8);
                 else if (key.rfind(L"http://", 0) == 0) key = key.substr(7);
                 cfg_->url_habits[key]++;
                 cfg_->save();
-                std::wstring url = (low.rfind(L"http", 0) == 0) ? raw : (L"https://" + raw);
                 ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             };
             out.push_back(std::move(r));
