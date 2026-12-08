@@ -14,6 +14,7 @@ class FilesPlugin : public IPlugin {
     struct FileEntry {
         std::wstring name;
         std::wstring path;
+        bool is_dir = false;
     };
 
     std::vector<FileEntry> files_;
@@ -57,7 +58,7 @@ public:
 
     void onConfigReload(AppContext& ctx) override {
         cfg_ = ctx.config;
-        triggerIndex(100);
+        triggerIndex(50);
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -71,7 +72,7 @@ public:
                std::vector<SearchResult>& out) override {
         if (active_chip.has_value() && active_chip->trigger != L"f") return;
 
-        // 1. Direct File or Folder Path Handler
+        // 1. Direct File or Folder Path Handler (works anytime you type/paste a full path)
         std::wstring cleaned = cleanPathInput(text);
         if (looksLikePath(cleaned)) {
             std::error_code ec;
@@ -99,7 +100,7 @@ public:
                 return;
             }
 
-            // Partial path autocomplete (skips hidden/system entries)
+            // Partial path autocomplete
             fs::path parent = p.parent_path();
             std::wstring prefix = toLower(p.filename().wstring());
             if (!parent.empty() && fs::exists(parent, ec) && fs::is_directory(parent, ec)) {
@@ -134,8 +135,8 @@ public:
             }
         }
 
-        // 2. Indexed Scoped Folder Search
-        if (text.size() < 2 && !active_chip.has_value()) return;
+        // 2. Indexed Local File Search -> ONLY when the 'f ' chip is active
+        if (!active_chip.has_value() || active_chip->trigger != L"f") return;
 
         std::wstring q = toLower(text);
         std::lock_guard<std::mutex> lock(mtx_);
@@ -148,26 +149,27 @@ public:
                 r.title = f.name;
                 r.subtitle = f.path;
                 r.category = L"Files";
-                r.badge = L"FILE";
+                r.badge = f.is_dir ? L"DIR" : L"FILE";
                 r.shell_path = f.path;
                 r.score = sc + 100;
-                r.accent = RGB(251, 191, 36);
+                r.accent = f.is_dir ? RGB(251, 191, 36) : RGB(56, 189, 248);
                 std::wstring p = f.path;
                 r.on_execute = [p]() {
                     ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 };
                 out.push_back(std::move(r));
-                if (++hits >= 12) break;
+                if (++hits >= 15) break;
             }
         }
     }
 
 private:
     void triggerIndex(DWORD delayMs) {
+        if (!cfg_) return;
         auto folders = cfg_->search_folders;
         std::thread([this, folders, delayMs]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            Sleep(delayMs);
+            if (delayMs > 0) Sleep(delayMs);
             std::vector<FileEntry> scanned;
             for (const auto& dir : folders) {
                 std::error_code ec;
@@ -175,13 +177,17 @@ private:
                 for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
                      it != fs::recursive_directory_iterator(); it.increment(ec)) {
                     std::wstring fullPath = it->path().wstring();
+                    bool isDir = it->is_directory(ec);
                     if (isHiddenOrSystem(fullPath)) {
-                        if (it->is_directory(ec)) it.disable_recursion_pending();
+                        if (isDir) it.disable_recursion_pending();
                         continue;
                     }
-                    if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
-                    if (scanned.size() >= 4000) break;
-                    scanned.push_back({ it->path().filename().wstring(), fullPath });
+                    if (it.depth() > 6) {
+                        if (isDir) it.disable_recursion_pending();
+                        continue;
+                    }
+                    if (scanned.size() >= 15000) break;
+                    scanned.push_back({ it->path().filename().wstring(), fullPath, isDir });
                 }
             }
             std::lock_guard<std::mutex> lock(mtx_);
