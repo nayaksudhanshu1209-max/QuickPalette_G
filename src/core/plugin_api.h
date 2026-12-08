@@ -48,6 +48,7 @@ public:
     virtual std::wstring name() const = 0;
     virtual void init(AppContext& ctx) {}
     virtual void onConfigReload(AppContext& ctx) {}
+    virtual void onPaletteHide() {}
 
     virtual std::optional<ChipInfo> matchChip(const std::wstring& trigger) const {
         return std::nullopt;
@@ -145,7 +146,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
                     if (tw.rfind(qw, 0) == 0) {
                         bestWordScore = std::max(bestWordScore, 420);
                     } else if (qw.size() >= 3) {
-                        // Compare against full word or same-length prefix of target word
                         std::wstring cmp = (tw.size() > qw.size() + 1) ? tw.substr(0, qw.size()) : tw;
                         int d = editDistance(qw, cmp);
                         if (d <= maxDist) {
