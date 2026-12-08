@@ -22,11 +22,11 @@ public:
     std::wstring name() const override { return L"Apps"; }
 
     void init(AppContext&) override {
-        std::thread([this]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            Sleep(2500);
-            indexApps();
-        }).detach();
+        triggerIndex(2500);
+    }
+
+    void onConfigReload(AppContext&) override {
+        triggerIndex(50);
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -64,6 +64,14 @@ public:
     }
 
 private:
+    void triggerIndex(DWORD delayMs) {
+        std::thread([this, delayMs]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if (delayMs > 0) Sleep(delayMs);
+            indexApps();
+        }).detach();
+    }
+
     void indexApps() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::vector<AppEntry> loaded;
