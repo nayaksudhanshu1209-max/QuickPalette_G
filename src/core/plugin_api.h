@@ -6,6 +6,8 @@
 #include <optional>
 #include <algorithm>
 #include <sstream>
+#include <cmath>
+#include <cwctype>
 #include <gdiplus.h>
 
 struct AppConfig; // Forward declaration
@@ -25,7 +27,7 @@ struct SearchResult {
     std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu & Drag-Drop
     std::wstring ghost_text;    // Optional full completion string for Tab ghost-text
     int score = 0;              // Higher = shown first
-    bool keep_open = false; // If true, pressing Enter keeps the palette open (e.g. for inline Answer Card)
+    bool keep_open = false;     // If true, pressing Enter keeps the palette open (e.g. for inline Answer Card)
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
 };
