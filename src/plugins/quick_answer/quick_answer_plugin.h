@@ -2,14 +2,19 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <thread>
+#include <mutex>
+#include <fstream>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <ctime>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
 
 class QuickAnswerPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
+    std::mutex history_mtx_;
 
     static std::string jsonEscape(const std::string& s) {
         std::string out;
@@ -65,6 +70,25 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
         return out;
+    }
+
+    void appendChatHistory(const std::wstring& model, const std::wstring& prompt, const std::string& answerUtf8) {
+        std::lock_guard<std::mutex> lock(history_mtx_);
+
+        std::time_t now = std::time(nullptr);
+        std::tm localTm{};
+        localtime_s(&localTm, &now);
+        char timeBuf[32]{};
+        std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &localTm);
+
+        std::filesystem::path histPath = std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
+        std::ofstream f(histPath, std::ios::app | std::ios::binary);
+        if (!f.is_open()) return;
+
+        f << "============================================================\r\n";
+        f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
+        f << "Q: " << AppConfig::toUtf8(prompt) << "\r\n";
+        f << "A: " << answerUtf8 << "\r\n\r\n";
     }
 
     void fetchGeminiAnswer(const std::wstring& prompt) {
@@ -146,6 +170,7 @@ class QuickAnswerPlugin : public IPlugin {
             if (ans.empty()) {
                 ctx_->show_answer_card(L"No Answer", L"Gemini returned an empty response.");
             } else {
+                appendChatHistory(model, prompt, ans);
                 ctx_->show_answer_card(L"Answer • " + model + L"  (Enter / Ctrl+C to copy, Esc to close)", AppConfig::fromUtf8(ans));
             }
         }).detach();
