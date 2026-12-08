@@ -987,8 +987,7 @@ namespace QpMarkdown {
 
                 COLORREF pillFillCol = light ? blendColor(cfg.bg_color, accCol, 38)
                                              : blendColor(cfg.bg_color, accCol, 68);
-                Gdiplus::SolidBrush codePillBr(Gdiplus::Color(light ? 18 : 85,
-                    light ? 0 : 0, light ? 0 : 0, light ? 0 : 0));
+                Gdiplus::SolidBrush codePillBr(Gdiplus::Color(light ? 18 : 85, 0, 0, 0));
                 Gdiplus::Pen codePillBorder(Gdiplus::Color(strokeAlpha,
                     light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
 
@@ -1381,7 +1380,7 @@ public:
     std::wstring answer_title;
     std::wstring answer_body;
     std::wstring copied_code_snippet;
-    std::mutex answer_mtx;
+    mutable std::mutex answer_mtx;
     QpMarkdown::DocumentLayout md_layout;
     QpMarkdown::ViewportCache chat_cache;
     float answer_scroll = 0.0f;
@@ -1493,7 +1492,6 @@ public:
     void applyAppearance() {
         ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius, config->bg_color);
         SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)config->opacity, LWA_COLORKEY | LWA_ALPHA);
-        // Never set a fixed-height HRGN that clips animated expansion; DWM rounds corners natively
         ShellUtils::clearRoundedRegion(hwnd);
 
         int hCur = std::max(config->header_height, (int)std::round(current_height));
@@ -1745,16 +1743,15 @@ private:
         outX = (sx - config->win_width) / 2;
         int baseY = (sy * config->y_offset_percent) / 100;
         if (isInputAtBottom()) {
-            // Anchor bottom near baseY + header_height so expanding upward keeps the bottom input steady
-            int bottomAnchor = std::min(sy - 16, baseY + config->header_height + 12);
+            int bottomAnchor = std::min(sy - 18, std::max(baseY + config->header_height + 12, (sy * 68) / 100));
             outY = std::max(12, bottomAnchor - winH);
         } else {
             outY = baseY;
         }
     }
 
-    void executeDockActionItem(const DockAction& act) {
-        std::wstring low = toLower(AppConfig::trim(act.action));
+    void executeDockAction(const std::wstring& actionStr) {
+        std::wstring low = toLower(AppConfig::trim(actionStr));
         if (low == L"internal:ask") {
             if (ctx.activate_chip) ctx.activate_chip(L"?");
             return;
@@ -1777,7 +1774,7 @@ private:
             return;
         }
         hide();
-        ShellUtils::launchActionString(act.action);
+        ShellUtils::launchActionString(actionStr);
     }
 
     void rebuildDockActions() {
@@ -1788,7 +1785,8 @@ private:
             da.label = item.label;
             da.action = item.action;
             da.icon = LineIcons::resolveForDockAction(item.label, item.action);
-            da.fn = [this, da]() { executeDockActionItem(da); };
+            std::wstring actCopy = item.action;
+            da.fn = [this, actCopy]() { executeDockAction(actCopy); };
             dock_actions.push_back(std::move(da));
         }
         if (dock_selected_idx >= (int)dock_actions.size()) dock_selected_idx = 0;
@@ -1981,7 +1979,6 @@ private:
         if (ctx.reload_config) ctx.reload_config();
     }
 
-    // Computes body origin Y and each row's Y respecting Top/Bottom search box & Dock position
     void computeLayoutMetrics(int winH, int& outHdrTopY, float& outBodyTopY,
                               std::vector<float>& outRowYs, float& outDockY) const {
         outRowYs.clear();
@@ -1989,49 +1986,39 @@ private:
         bool dockVis = isQuickDockVisible();
         bool dockAbove = (config->dock_position == 1);
         bool grouped = config->categorize_results || isRecentChatsMode();
+        int step = effectiveRowStep();
 
         if (bottomBox) {
             outHdrTopY = std::max(0, winH - current_header_h);
-            float bodyBottomY = (float)outHdrTopY - 8.0f;
-            if (dockVis && !dockAbove) {
-                outDockY = bodyBottomY - (float)DOCK_H;
-                bodyBottomY = outDockY - 6.0f;
-            } else {
-                outDockY = 8.0f;
-            }
-
-            // Build rows bottom-up so index 0 sits closest to the bottom input box
-            int n = (int)results.size();
-            outRowYs.resize(n, 0.0f);
-            float curY = bodyBottomY - 4.0f;
-            int step = effectiveRowStep();
-
-            for (int i = 0; i < n; ++i) {
-                curY -= (float)step;
-                outRowYs[i] = curY;
-                if (grouped && i + 1 < n && results[i].category != results[i + 1].category) {
-                    curY -= (float)RECENT_HDR_H;
-                }
-            }
-            if (grouped && n > 0) {
-                curY -= (float)RECENT_HDR_H;
-            }
-            outBodyTopY = std::max(8.0f, curY);
+            float y = 10.0f;
             if (dockVis && dockAbove) {
-                outDockY = outBodyTopY;
-                outBodyTopY += (float)(DOCK_H + 6);
+                outDockY = y;
+                y += (float)(DOCK_H + 4);
+            } else {
+                outDockY = std::max(10.0f, (float)outHdrTopY - (float)DOCK_H - 4.0f);
+            }
+            outBodyTopY = y;
+
+            std::wstring lastCat;
+            for (int i = 0; i < (int)results.size(); ++i) {
+                if (grouped && results[i].category != lastCat) {
+                    y += (float)RECENT_HDR_H;
+                    lastCat = results[i].category;
+                }
+                outRowYs.push_back(y);
+                y += (float)step;
             }
         } else {
             outHdrTopY = 0;
             float y = (float)current_header_h + 8.0f;
             if (dockVis && dockAbove) {
                 outDockY = y;
-                y += (float)(DOCK_H + 6);
+                y += (float)(DOCK_H + 4);
             } else {
                 outDockY = y;
             }
+            outBodyTopY = y;
 
-            int step = effectiveRowStep();
             std::wstring lastCat;
             for (int i = 0; i < (int)results.size(); ++i) {
                 if (grouped && results[i].category != lastCat) {
@@ -2043,9 +2030,8 @@ private:
             }
 
             if (dockVis && !dockAbove) {
-                outDockY = y + 2.0f;
+                outDockY = results.empty() ? ((float)current_header_h + 8.0f) : (y + 2.0f);
             }
-            outBodyTopY = (float)current_header_h + 8.0f;
         }
     }
 
@@ -2110,7 +2096,7 @@ private:
         if (dockVis) h += DOCK_H + 8;
 
         if (!results.empty()) {
-            h += (dockVis ? 4 : 12);
+            h += (dockVis ? 6 : 12);
             bool grouped = config->categorize_results || isRecentChatsMode();
             int step = effectiveRowStep();
             std::wstring lastCat;
@@ -2208,10 +2194,13 @@ private:
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
             std::wstring face = config->font_family.empty() ? L"Segoe UI" : config->font_family;
+            Gdiplus::FontFamily reqFam(face.c_str());
+            Gdiplus::FontFamily fallbackFam(L"Segoe UI");
+            const Gdiplus::FontFamily* pFam = reqFam.IsAvailable() ? &reqFam : &fallbackFam;
+
             float fInput = (float)config->font_size;
-            Gdiplus::FontFamily fontFam(face.c_str());
-            Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font inputFont(pFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font chipFont(pFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
             bool hasChip = active_chip.has_value();
             bool showSearch = config->show_search_icon && !(hasChip && config->chip_replaces_search_icon);
@@ -2239,8 +2228,6 @@ private:
     }
 
     void resizeToCurrentHeight() {
-        RECT rc;
-        GetWindowRect(hwnd, &rc);
         int newH = std::max(config->header_height, (int)std::round(current_height));
         int x = 0, y = 0;
         computeAnchoredTopLeft(newH, x, y);
@@ -2351,8 +2338,8 @@ private:
 
     // Draws a result title with optional substring highlight in accent color
     void drawTitleWithMatch(Gdiplus::Graphics& g, const Gdiplus::Font& font,
-                              const std::wstring& title, float x, float y, float maxW, float boxH,
-                              bool singleLine, bool isLight, COLORREF fgCol, COLORREF accCol) const {
+                            const std::wstring& title, float x, float y, float maxW, float boxH,
+                            bool singleLine, bool isLight, COLORREF fgCol, COLORREF accCol) const {
         Gdiplus::StringFormat sf;
         sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
@@ -2375,17 +2362,12 @@ private:
 
         Gdiplus::StringFormat typFmt(Gdiplus::StringFormat::GenericTypographic());
         QpMarkdown::configureTypographicFormat(typFmt);
+        if (singleLine) typFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        typFmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
         std::wstring pre = title.substr(0, pos);
         std::wstring hit = title.substr(pos, qLow.size());
         std::wstring suf = title.substr(pos + qLow.size());
-
-        float drawY = y;
-        if (singleLine) {
-            Gdiplus::RectF box;
-            g.MeasureString(title.c_str(), -1, &font, Gdiplus::PointF(0, 0), &typFmt, &box);
-            drawY = y + std::max(0.0f, (boxH - box.Height) * 0.5f);
-        }
 
         COLORREF hiCol = isLight ? QpMarkdown::blendColor(accCol, RGB(0, 0, 0), 45)
                                  : QpMarkdown::blendColor(accCol, RGB(255, 255, 255), 85);
@@ -2394,16 +2376,16 @@ private:
         float cx = x;
         if (!pre.empty()) {
             float w1 = measureTextW(g, font, typFmt, pre);
-            g.DrawString(pre.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, maxW, boxH), &sf, &normBr);
+            g.DrawString(pre.c_str(), -1, &font, Gdiplus::RectF(cx, y, maxW, boxH), &typFmt, &normBr);
             cx += w1;
         }
-        if (!hit.empty()) {
+        if (!hit.empty() && cx < x + maxW - 4.0f) {
             float w2 = measureTextW(g, font, typFmt, hit);
-            g.DrawString(hit.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, std::max(10.0f, x + maxW - cx), boxH), &sf, &hiBr);
+            g.DrawString(hit.c_str(), -1, &font, Gdiplus::RectF(cx, y, std::max(10.0f, x + maxW - cx), boxH), &typFmt, &hiBr);
             cx += w2;
         }
         if (!suf.empty() && cx < x + maxW - 4.0f) {
-            g.DrawString(suf.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, std::max(10.0f, x + maxW - cx), boxH), &sf, &sf.GetTrimming() ? &normBr : &normBr);
+            g.DrawString(suf.c_str(), -1, &font, Gdiplus::RectF(cx, y, std::max(10.0f, x + maxW - cx), boxH), &typFmt, &normBr);
         }
     }
 
@@ -2465,6 +2447,8 @@ private:
             COLORREF mutCol = config->effectiveMutedColor();
             COLORREF softMutCol = isLight ? QpMarkdown::blendColor(mutCol, fgCol, 55)
                                           : QpMarkdown::blendColor(mutCol, fgCol, 70);
+            COLORREF softAccCol = isLight ? QpMarkdown::blendColor(config->accent_color, RGB(0, 0, 0), 55)
+                                          : QpMarkdown::blendColor(config->accent_color, RGB(255, 255, 255), 95);
 
             BYTE bgR = GetRValue(config->bg_color), bgG = GetGValue(config->bg_color), bgB = GetBValue(config->bg_color);
             BYTE acR = GetRValue(config->accent_color), acG = GetGValue(config->accent_color), acB = GetBValue(config->accent_color);
@@ -2487,26 +2471,28 @@ private:
             }
 
             std::wstring face = config->font_family.empty() ? L"Segoe UI" : config->font_family;
+            Gdiplus::FontFamily reqFam(face.c_str());
+            Gdiplus::FontFamily fallbackFam(L"Segoe UI");
+            const Gdiplus::FontFamily* pFam = reqFam.IsAvailable() ? &reqFam : &fallbackFam;
+
             float fInput = (float)config->font_size;
             float fTitle = std::max(12.0f, fInput - 1.5f);
             float fSub   = std::max(10.5f, fInput - 4.0f);
 
-            Gdiplus::FontFamily fontFam(face.c_str());
-            Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font titleFont(&fontFam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font subFont(&fontFam, fSub, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font metaFont(&fontFam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font catFont(&fontFam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font dockFont(&fontFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font menuFont(&fontFam, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font inputFont(pFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font chipFont(pFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font titleFont(pFam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font subFont(pFam, fSub, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font metaFont(pFam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font catFont(pFam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font dockFont(pFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font menuFont(pFam, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
             Gdiplus::SolidBrush fgBrush(QpMarkdown::toGdipColor(fgCol, 255));
             Gdiplus::SolidBrush mutedBrush(QpMarkdown::toGdipColor(mutCol, 255));
             Gdiplus::SolidBrush softBrush(QpMarkdown::toGdipColor(softMutCol, 255));
             Gdiplus::SolidBrush ghostBrush(QpMarkdown::toGdipColor(mutCol, 155));
             Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 248, 250, 255));
-            Gdiplus::SolidBrush accBrush(Gdiplus::Color(255, acR, acG, acB));
 
             int baseHdrH = config->header_height;
             float hdrCenterY = (float)hdrTopY + baseHdrH * 0.5f;
@@ -2565,14 +2551,15 @@ private:
                 float chipY = (float)hdrTopY + (baseHdrH - chipH) * 0.5f;
 
                 BYTE cr = GetRValue(active_chip->color), cg = GetGValue(active_chip->color), cb = GetBValue(active_chip->color);
+                Gdiplus::StringFormat cSf;
+                cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
                 if (config->chip_style == 0) {
                     Gdiplus::GraphicsPath chipPath;
                     addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
                     Gdiplus::SolidBrush chipBg(Gdiplus::Color(230, cr, cg, cb));
                     g.FillPath(&chipBg, &chipPath);
-                    Gdiplus::StringFormat cSf;
-                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     g.DrawString(active_chip->label.c_str(), -1, &chipFont,
                         Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &whiteBrush);
                 } else if (config->chip_style == 1) {
@@ -2583,9 +2570,6 @@ private:
                     g.FillPath(&chipBg, &chipPath);
                     g.DrawPath(&chipPen, &chipPath);
                     Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
-                    Gdiplus::StringFormat cSf;
-                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     g.DrawString(active_chip->label.c_str(), -1, &chipFont,
                         Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
                 } else if (config->chip_style == 2) {
@@ -2594,16 +2578,10 @@ private:
                     Gdiplus::Pen chipPen(Gdiplus::Color(175, cr, cg, cb), 1.2f);
                     g.DrawPath(&chipPen, &chipPath);
                     Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
-                    Gdiplus::StringFormat cSf;
-                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     g.DrawString(active_chip->label.c_str(), -1, &chipFont,
                         Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
                 } else {
                     Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
-                    Gdiplus::StringFormat cSf;
-                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     g.DrawString(active_chip->label.c_str(), -1, &chipFont,
                         Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
                 }
@@ -2805,7 +2783,6 @@ private:
                 Gdiplus::RectF pillBox(rowLeft, sel_pill_y, rowW, (float)rowH);
 
                 if (config->selection_style == 0) {
-                    // 0: Floating Pill
                     Gdiplus::GraphicsPath selPath;
                     addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
                     Gdiplus::SolidBrush selBg(Gdiplus::Color(48, pr, pg, pb));
@@ -2813,19 +2790,16 @@ private:
                     g.FillPath(&selBg, &selPath);
                     g.DrawPath(&selBorder, &selPath);
                 } else if (config->selection_style == 1) {
-                    // 1: Soft Tinted Row
                     Gdiplus::GraphicsPath selPath;
                     addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
                     Gdiplus::SolidBrush selBg(Gdiplus::Color(36, pr, pg, pb));
                     g.FillPath(&selBg, &selPath);
                 } else if (config->selection_style == 2) {
-                    // 2: Thin Outline
                     Gdiplus::GraphicsPath selPath;
                     addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
                     Gdiplus::Pen selPen(Gdiplus::Color(145, pr, pg, pb), 1.2f);
                     g.DrawPath(&selPen, &selPath);
                 } else if (config->selection_style == 3) {
-                    // 3: Left Accent Stripe
                     Gdiplus::GraphicsPath barPath;
                     addRoundedRect(barPath, pillBox.X + 2.0f, pillBox.Y + 6.0f, 3.5f, pillBox.Height - 12.0f, 1.7f);
                     Gdiplus::SolidBrush barBr(Gdiplus::Color(240, pr, pg, pb));
@@ -2892,14 +2866,14 @@ private:
 
                     float textMaxW = std::max(70.0f, rowBox.X + rowBox.Width - leftCursor - rightMargin - rightLabelW - 10.0f);
                     bool showTwoLines = (!recentMode && config->show_subtitles && !item.subtitle.empty());
+                    COLORREF rowFg = (sel && config->selection_style == 4) ? softAccCol : fgCol;
 
                     if (!showTwoLines) {
                         drawTitleWithMatch(g, titleFont, item.title, leftCursor, rowBox.Y, textMaxW, rowBox.Height,
-                            true, isLight, sel && config->selection_style == 4 ? softAccCol : fgCol, config->accent_color);
+                            true, isLight, rowFg, config->accent_color);
                     } else {
                         drawTitleWithMatch(g, titleFont, item.title, leftCursor, rowBox.Y + rowBox.Height * 0.08f,
-                            textMaxW, fTitle * 1.38f, false, isLight,
-                            sel && config->selection_style == 4 ? softAccCol : fgCol, config->accent_color);
+                            textMaxW, fTitle * 1.38f, false, isLight, rowFg, config->accent_color);
 
                         Gdiplus::StringFormat subSf;
                         subSf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
