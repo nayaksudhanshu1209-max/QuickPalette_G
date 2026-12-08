@@ -39,16 +39,25 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::string extractJsonStringField(const std::string& json, const std::string& field, size_t startPos = 0) {
-        std::string key = "\"" + field + "\"";
-        size_t pos = json.find(key, startPos);
-        if (pos == std::string::npos) return "";
-        pos = json.find(':', pos + key.size());
-        if (pos == std::string::npos) return "";
-        pos = json.find('"', pos + 1);
-        if (pos == std::string::npos) return "";
-        pos++; // Skip opening quote
+    static void appendUtf8Codepoint(std::string& out, unsigned int cp) {
+        if (cp < 0x80) {
+            out.push_back((char)cp);
+        } else if (cp < 0x800) {
+            out.push_back((char)(0xC0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back((char)(0xE0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
 
+    static std::string readJsonStringAt(const std::string& json, size_t& pos) {
         std::string out;
         while (pos < json.size()) {
             char c = json[pos++];
@@ -63,16 +72,16 @@ class QuickAnswerPlugin : public IPlugin {
                     unsigned int cp = 0;
                     sscanf_s(json.substr(pos, 4).c_str(), "%x", &cp);
                     pos += 4;
-                    if (cp < 0x80) {
-                        out.push_back((char)cp);
-                    } else if (cp < 0x800) {
-                        out.push_back((char)(0xC0 | (cp >> 6)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
-                    } else {
-                        out.push_back((char)(0xE0 | (cp >> 12)));
-                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= json.size() &&
+                        json[pos] == '\\' && json[pos + 1] == 'u') {
+                        unsigned int low = 0;
+                        sscanf_s(json.substr(pos + 2, 4).c_str(), "%x", &low);
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            pos += 6;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        }
                     }
+                    appendUtf8Codepoint(out, cp);
                 }
             } else {
                 out.push_back(c);
@@ -81,27 +90,97 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::wstring formatTranscript(const std::vector<ChatTurn>& list, const std::wstring& pendingNote = L"") {
-        std::wstring out;
-        for (size_t i = 0; i < list.size(); ++i) {
-            if (i > 0) out += L"\n\n";
-            out += (list[i].is_user ? L"You: " : L"Gemini: ") + list[i].text;
+    static std::string extractJsonStringField(const std::string& json, const std::string& field, size_t startPos = 0) {
+        std::string key = "\"" + field + "\"";
+        size_t pos = json.find(key, startPos);
+        if (pos == std::string::npos) return "";
+        pos = json.find(':', pos + key.size());
+        if (pos == std::string::npos) return "";
+        pos = json.find('"', pos + 1);
+        if (pos == std::string::npos) return "";
+        pos++;
+        return readJsonStringAt(json, pos);
+    }
+
+    // Concatenates all non-thought text parts from the first candidate
+    static std::string extractGeminiReplyText(const std::string& json) {
+        size_t candPos = json.find("\"candidates\"");
+        size_t partsPos = json.find("\"parts\"", candPos == std::string::npos ? 0 : candPos);
+        if (partsPos == std::string::npos) {
+            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
-        if (!pendingNote.empty()) {
-            if (!out.empty()) out += L"\n\n";
-            out += pendingNote;
+        size_t arrStart = json.find('[', partsPos);
+        if (arrStart == std::string::npos) {
+            return extractJsonStringField(json, "text", partsPos);
+        }
+
+        std::string result;
+        size_t pos = arrStart + 1;
+        while (pos < json.size()) {
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+                pos++;
+            if (pos >= json.size() || json[pos] == ']') break;
+            if (json[pos] != '{') { pos++; continue; }
+
+            // Find matching closing brace for this part object
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char c = json[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < json.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+            }
+
+            std::string partObj = json.substr(objStart, pos - objStart);
+            bool isThought = (partObj.find("\"thought\":true") != std::string::npos ||
+                              partObj.find("\"thought\": true") != std::string::npos);
+            if (!isThought) {
+                std::string txt = extractJsonStringField(partObj, "text", 0);
+                if (!txt.empty()) result += txt;
+            }
+        }
+
+        if (result.empty()) {
+            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+        }
+        return result;
+    }
+
+    static std::wstring formatTranscript(const std::vector<ChatTurn>& list, const std::wstring& infoNote = L"") {
+        std::wstring out;
+        for (const auto& turn : list) {
+            out += turn.is_user ? L"\x1EUSER\x1F" : L"\x1EAI\x1F";
+            out += turn.text;
+        }
+        if (!infoNote.empty()) {
+            out += L"\x1EINFO\x1F";
+            out += infoNote;
         }
         return out;
     }
 
-    static std::string buildContentsJson(const std::vector<ChatTurn>& list) {
-        const std::string hint = "Answer concisely in plain text (1-4 short sentences, no markdown formatting): ";
-        std::string body = "{\"contents\":[";
+    static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
+        const std::string sysPrompt =
+            "You are a helpful AI assistant inside QuickPalette on Windows. "
+            "Give complete, natural, well-structured answers with no artificial length limit. "
+            "Use standard Markdown formatting whenever helpful (headings, bold, italics, bullet or numbered lists, tables, blockquotes, and fenced code blocks). "
+            "Respond using text only: do not generate, embed, or attach media files, images, audio, video, or downloadable files.";
+
+        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},\"contents\":[";
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) body += ",";
             std::string role = list[i].is_user ? "user" : "model";
             std::string txt = AppConfig::toUtf8(list[i].text);
-            if (i == 0 && list[i].is_user) txt = hint + txt;
             body += "{\"role\":\"" + role + "\",\"parts\":[{\"text\":\"" + jsonEscape(txt) + "\"}]}";
         }
         body += "]}";
@@ -138,7 +217,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (apiKey.empty()) {
             ctx_->show_answer_card(
                 L"Gemini API Key Required",
-                L"Open QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply."
+                L"\x1EINFO\x1FOpen QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply."
             );
             return;
         }
@@ -153,13 +232,13 @@ class QuickAnswerPlugin : public IPlugin {
 
         ctx_->show_answer_card(
             L"Chat • " + model + L"  (Thinking...)",
-            formatTranscript(snapshot, L"Gemini: Thinking...")
+            formatTranscript(snapshot, L"Thinking...")
         );
 
         std::thread([this, prompt, apiKey, model, mySession, snapshot]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::wstring headers = L"Content-Type: application/json\r\nx-goog-api-key: " + apiKey + L"\r\n";
-            std::string body = buildContentsJson(snapshot);
+            std::string body = buildRequestJson(snapshot);
 
             std::string response;
             DWORD statusCode = 0;
@@ -167,7 +246,7 @@ class QuickAnswerPlugin : public IPlugin {
             HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (hSession) {
-                WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+                WinHttpSetTimeouts(hSession, 8000, 8000, 15000, 60000);
                 HINTERNET hConnect = WinHttpConnect(hSession, L"generativelanguage.googleapis.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
                 if (hConnect) {
                     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
@@ -224,8 +303,7 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            size_t candPos = response.find("\"candidates\"");
-            std::string ans = extractJsonStringField(response, "text", candPos == std::string::npos ? 0 : candPos);
+            std::string ans = extractGeminiReplyText(response);
             if (ans.empty()) {
                 showError(L"No Answer", L"Gemini returned an empty response.");
                 return;
