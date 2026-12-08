@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
 #include "plugin_api.h"
 #include "config.h"
 #include "shell_utils.h"
@@ -20,6 +21,7 @@ public:
     static constexpr int MENU_W = 220;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
+    static constexpr UINT WM_ANSWER_READY = WM_APP + 10;
 
     HWND hwnd = nullptr;
     AppConfig* config = nullptr;
@@ -45,6 +47,12 @@ public:
     int menu_idx = 0;
     std::vector<MenuAction> menu_items;
     RECT menu_box{};
+
+    // Inline Quick Answer Card state
+    bool answer_open = false;
+    std::wstring answer_title;
+    std::wstring answer_body;
+    std::mutex answer_mtx;
 
     int current_header_h = 58;
     float current_height = 58.0f;
@@ -105,6 +113,15 @@ public:
             updateQuery();
         };
         ctx.refresh_results = [this]() { updateQuery(); };
+        ctx.show_answer_card = [this](const std::wstring& title, const std::wstring& body) {
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                answer_title = title;
+                answer_body = body;
+                answer_open = true;
+            }
+            PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+        };
 
         for (auto& p : *plugins) p->init(ctx);
         return true;
@@ -138,6 +155,10 @@ public:
         menu_open = false;
         rename_mode = false;
         rename_target_path.clear();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+        }
 
         current_header_h = config->header_height;
         current_height = (float)config->header_height;
@@ -169,12 +190,21 @@ public:
         is_visible = false;
         menu_open = false;
         rename_mode = false;
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+        }
         KillTimer(hwnd, TIMER_ANIM);
         KillTimer(hwnd, TIMER_CARET);
         ShowWindow(hwnd, SW_HIDE);
     }
 
     void updateQuery() {
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+        }
+
         if (rename_mode) {
             current_header_h = computeHeaderHeight();
             target_height = (float)current_header_h;
@@ -303,7 +333,10 @@ private:
         } else if (isWeb) {
             menu_items.push_back({ L"Open in Browser", [this, item]() { hide(); if (item.on_execute) item.on_execute(); } });
         } else {
-            menu_items.push_back({ L"Open", [this, item]() { hide(); if (item.on_execute) item.on_execute(); } });
+            menu_items.push_back({ L"Open", [this, item]() {
+                if (!item.keep_open) hide();
+                if (item.on_execute) item.on_execute();
+            } });
         }
 
         // 2. Category-specific actions (verified real paths only -> no "Windows cannot find" errors)
@@ -341,7 +374,7 @@ private:
         }
 
         // 3. Universal Hide action
-        if (!item.id.empty() && item.id != L"calc:result" && item.id != L"fallback:web") {
+        if (!item.id.empty() && item.id != L"calc:result" && item.id != L"fallback:web" && item.id != L"qa:ask") {
             std::wstring id = item.id;
             menu_items.push_back({ L"Hide from QuickPalette", [this, id]() {
                 config->hidden_ids.insert(id);
@@ -390,6 +423,36 @@ private:
 
     void recalcTargetHeight() {
         current_header_h = computeHeaderHeight();
+
+        bool isAns = false;
+        std::wstring bodyCopy;
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            isAns = answer_open;
+            if (isAns) bodyCopy = answer_body;
+        }
+        if (isAns) {
+            HDC hdc = GetDC(hwnd);
+            int cardH = 90;
+            if (hdc) {
+                Gdiplus::Graphics g(hdc);
+                float fTitle = std::max(11.0f, (float)config->font_size - 2.0f);
+                Gdiplus::FontFamily fam(L"Segoe UI");
+                Gdiplus::Font bodyF(&fam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                Gdiplus::RectF layout(0, 0, (float)config->win_width - 52.0f, 360.0f);
+                Gdiplus::RectF measured;
+                g.MeasureString(bodyCopy.c_str(), -1, &bodyF, layout, &measured);
+                cardH = std::clamp((int)std::ceil(measured.Height) + 52, 84, 380);
+                ReleaseDC(hwnd, hdc);
+            }
+            target_height = (float)(current_header_h + cardH + 14);
+            if (!config->animations) {
+                current_height = target_height;
+                resizeToCurrentHeight();
+            }
+            return;
+        }
+
         int h = current_header_h;
         if (!results.empty()) {
             h += 8;
@@ -518,17 +581,32 @@ private:
             commitInlineRename();
             return;
         }
+        {
+            std::wstring bodyCopy;
+            bool isAns = false;
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                isAns = answer_open;
+                if (isAns) bodyCopy = answer_body;
+            }
+            if (isAns) {
+                ShellUtils::copyTextToClipboard(hwnd, bodyCopy);
+                hide();
+                return;
+            }
+        }
         if (menu_open) {
             executeMenuAction();
             return;
         }
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
             auto fn = results[selected_idx].on_execute;
+            bool keepOpen = results[selected_idx].keep_open;
             if (!active_chip.has_value() && !results[selected_idx].id.empty()) {
                 config->recordUsage(input_text, results[selected_idx].id);
                 config->save();
             }
-            hide();
+            if (!keepOpen) hide();
             if (fn) fn();
         }
     }
@@ -536,6 +614,10 @@ private:
     void openSettingsDirectly() {
         rename_mode = false;
         menu_open = false;
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+        }
         input_text = L"settings";
         caret_pos = sel_anchor = input_text.size();
         active_chip.reset();
@@ -703,7 +785,36 @@ private:
             g.DrawString(L"\u2699", -1, &inputFont, Gdiplus::PointF((float)gear_rect.left + 5, textY), &mutedBrush);
 
             row_rects.clear();
-            if (!results.empty()) {
+
+            bool isAns = false;
+            std::wstring tCopy, bCopy;
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                isAns = answer_open;
+                if (isAns) {
+                    tCopy = answer_title;
+                    bCopy = answer_body;
+                }
+            }
+
+            if (isAns) {
+                Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
+                g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
+
+                Gdiplus::RectF card(14.0f, (float)hdrH + 10.0f, (float)w - 28.0f, (float)std::max(40, h - hdrH - 20));
+                Gdiplus::GraphicsPath cPath;
+                addRoundedRect(cPath, card.X, card.Y, card.Width, card.Height, std::min(10.0f, (float)std::max(6, config->corner_radius)));
+                Gdiplus::SolidBrush cBg(Gdiplus::Color(35, acR, acG, acB));
+                g.FillPath(&cBg, &cPath);
+                Gdiplus::Pen cBorder(Gdiplus::Color(90, acR, acG, acB), 1.0f);
+                g.DrawPath(&cBorder, &cPath);
+
+                Gdiplus::SolidBrush accBrush(Gdiplus::Color(255, acR, acG, acB));
+                g.DrawString(tCopy.c_str(), -1, &catFont, Gdiplus::PointF(card.X + 12.0f, card.Y + 10.0f), &accBrush);
+
+                Gdiplus::RectF textRect(card.X + 12.0f, card.Y + 30.0f, card.Width - 24.0f, std::max(10.0f, card.Height - 38.0f));
+                g.DrawString(bCopy.c_str(), -1, &titleFont, textRect, nullptr, &whiteBrush);
+            } else if (!results.empty()) {
                 Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
                 g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
 
@@ -847,6 +958,16 @@ private:
         if (!self) return DefWindowProcW(h, msg, wp, lp);
 
         switch (msg) {
+        case WM_ANSWER_READY:
+            if (self->is_visible) {
+                self->recalcTargetHeight();
+                InvalidateRect(h, nullptr, FALSE);
+            } else {
+                std::lock_guard<std::mutex> lock(self->answer_mtx);
+                self->answer_open = false;
+            }
+            return 0;
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(h, &ps);
@@ -886,6 +1007,12 @@ private:
             self->caret_visible = true;
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            bool ansOpen = false;
+            {
+                std::lock_guard<std::mutex> lock(self->answer_mtx);
+                ansOpen = self->answer_open;
+            }
 
             // Context menu keyboard navigation: Up/Down to select, Right Arrow or Enter to execute, Left/Esc to close
             if (self->menu_open) {
@@ -941,6 +1068,13 @@ private:
                 if (self->hasSelection()) {
                     size_t a = self->selStart(), b = self->selEnd();
                     ShellUtils::copyTextToClipboard(h, self->input_text.substr(a, b - a));
+                } else if (ansOpen) {
+                    std::wstring bodyCopy;
+                    {
+                        std::lock_guard<std::mutex> lock(self->answer_mtx);
+                        bodyCopy = self->answer_body;
+                    }
+                    ShellUtils::copyTextToClipboard(h, bodyCopy);
                 }
                 return 0;
             }
@@ -980,7 +1114,7 @@ private:
             if (wp == VK_RIGHT) {
                 // When at the end of input with results showing, Right Arrow opens the themed Context Menu
                 if (!shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
-                    && !self->rename_mode && !self->results.empty()) {
+                    && !self->rename_mode && !ansOpen && !self->results.empty()) {
                     self->openThemedContextMenu(self->selected_idx);
                     return 0;
                 }
@@ -1017,14 +1151,14 @@ private:
             }
 
             if (wp == VK_DOWN) {
-                if (!self->results.empty()) {
+                if (!self->results.empty() && !ansOpen) {
                     self->selected_idx = (self->selected_idx + 1) % (int)self->results.size();
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
             }
             if (wp == VK_UP) {
-                if (!self->results.empty()) {
+                if (!self->results.empty() && !ansOpen) {
                     self->selected_idx = (self->selected_idx - 1 + (int)self->results.size()) % (int)self->results.size();
                     InvalidateRect(h, nullptr, FALSE);
                 }
@@ -1035,7 +1169,7 @@ private:
                     self->caret_pos = self->sel_anchor = self->input_text.size();
                     self->insertTextAtCaret(self->current_ghost);
                     self->updateQuery();
-                } else if (!self->results.empty()) {
+                } else if (!self->results.empty() && !ansOpen) {
                     int n = (int)self->results.size();
                     self->selected_idx = shift ? (self->selected_idx - 1 + n) % n : (self->selected_idx + 1) % n;
                     InvalidateRect(h, nullptr, FALSE);
