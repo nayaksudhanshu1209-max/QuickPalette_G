@@ -9,6 +9,8 @@
 #include <vector>
 #include <cstdio>
 #include <ctime>
+#include <cstdint>
+#include <algorithm>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
 #include "../../core/http_utils.h"
@@ -16,17 +18,35 @@
 class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kTurnMark  = 0x1E;
     static constexpr wchar_t kFieldMark = 0x1F;
+    static constexpr size_t  kMaxSavedSessions = 50;
 
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
     };
 
+    struct SavedSession {
+        uint64_t id = 0;
+        int64_t updated_at = 0;
+        std::wstring model;
+        std::vector<ChatTurn> turns;
+    };
+
     AppContext* ctx_ = nullptr;
     std::mutex history_mtx_;
     std::mutex session_mtx_;
     std::vector<ChatTurn> turns_;
+    uint64_t active_chat_id_ = 0;
+    std::vector<SavedSession> saved_sessions_;
     std::atomic<uint64_t> session_id_{ 0 };
+
+    static std::filesystem::path getSessionsFilePath() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat";
+    }
+
+    static std::filesystem::path getHistoryTxtPath() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
+    }
 
     static std::string jsonEscape(const std::string& s) {
         std::string out;
@@ -175,12 +195,235 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
+    static std::wstring shortModelTag(const std::wstring& model) {
+        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
+            return model.substr(7);
+        }
+        return model;
+    }
+
+    static std::wstring makeSingleLineTitle(const std::wstring& raw) {
+        std::wstring clean;
+        clean.reserve(std::min<size_t>(raw.size(), 80));
+        bool lastSp = false;
+        for (wchar_t c : raw) {
+            if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            if (c == L' ') {
+                if (!clean.empty() && !lastSp) clean.push_back(L' ');
+                lastSp = true;
+            } else {
+                clean.push_back(c);
+                lastSp = false;
+            }
+            if (clean.size() >= 68) {
+                clean += L"...";
+                break;
+            }
+        }
+        return AppConfig::trim(clean);
+    }
+
+    static std::wstring formatRelativeTime(int64_t ts) {
+        int64_t now = (int64_t)std::time(nullptr);
+        int64_t diff = std::max<int64_t>(0, now - ts);
+        if (diff < 60) return L"Just now";
+        if (diff < 3600) return std::to_wstring(diff / 60) + L"m ago";
+        if (diff < 86400) return std::to_wstring(diff / 3600) + L"h ago";
+        if (diff < 172800) return L"Yesterday";
+
+        std::time_t t = (std::time_t)ts;
+        std::tm localTm{};
+        localtime_s(&localTm, &t);
+        wchar_t buf[32]{};
+        wcsftime(buf, 32, L"%b %d", &localTm);
+        return buf;
+    }
+
+    // ==================== PERSISTENT SESSION STORAGE (ai_sessions.dat) ====================
+    template <typename T>
+    static void writePod(std::ofstream& f, const T& v) {
+        f.write(reinterpret_cast<const char*>(&v), sizeof(T));
+    }
+
+    template <typename T>
+    static bool readPod(std::ifstream& f, T& v) {
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), sizeof(T)));
+    }
+
+    static void writeString(std::ofstream& f, const std::wstring& ws) {
+        std::string utf8 = AppConfig::toUtf8(ws);
+        uint32_t len = static_cast<uint32_t>(utf8.size());
+        writePod(f, len);
+        if (len > 0) f.write(utf8.data(), len);
+    }
+
+    static bool readString(std::ifstream& f, std::wstring& out) {
+        uint32_t len = 0;
+        if (!readPod(f, len) || len > 10 * 1024 * 1024) return false;
+        std::string utf8(len, '\0');
+        if (len > 0 && !f.read(utf8.data(), len)) return false;
+        out = AppConfig::fromUtf8(utf8);
+        return true;
+    }
+
+    void saveSessionsLocked() {
+        std::ofstream f(getSessionsFilePath(), std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return;
+
+        const char magic[4] = { 'Q', 'P', 'C', '1' };
+        f.write(magic, 4);
+
+        uint32_t count = static_cast<uint32_t>(std::min(saved_sessions_.size(), kMaxSavedSessions));
+        writePod(f, count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& s = saved_sessions_[i];
+            writePod(f, s.id);
+            writePod(f, s.updated_at);
+            writeString(f, s.model);
+            uint32_t tc = static_cast<uint32_t>(s.turns.size());
+            writePod(f, tc);
+            for (const auto& t : s.turns) {
+                uint8_t u = t.is_user ? 1 : 0;
+                writePod(f, u);
+                writeString(f, t.text);
+            }
+        }
+    }
+
+    void loadSessions() {
+        std::lock_guard<std::mutex> lock(history_mtx_);
+        saved_sessions_.clear();
+
+        std::ifstream f(getSessionsFilePath(), std::ios::binary);
+        if (!f.is_open()) return;
+
+        char magic[4]{};
+        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'C' || magic[3] != '1')
+            return;
+
+        uint32_t count = 0;
+        if (!readPod(f, count) || count > 200) return;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            SavedSession s;
+            if (!readPod(f, s.id) || !readPod(f, s.updated_at) || !readString(f, s.model)) break;
+            uint32_t tc = 0;
+            if (!readPod(f, tc) || tc > 500) break;
+            bool ok = true;
+            for (uint32_t j = 0; j < tc; ++j) {
+                uint8_t u = 1;
+                std::wstring txt;
+                if (!readPod(f, u) || !readString(f, txt)) { ok = false; break; }
+                s.turns.push_back({ u != 0, std::move(txt) });
+            }
+            if (!ok) break;
+            if (!s.turns.empty()) saved_sessions_.push_back(std::move(s));
+        }
+
+        std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
+            return a.updated_at > b.updated_at;
+        });
+    }
+
+    void upsertSavedSession(uint64_t chatId, const std::wstring& model, const std::vector<ChatTurn>& thread) {
+        if (thread.empty()) return;
+        std::lock_guard<std::mutex> lock(history_mtx_);
+
+        int64_t now = (int64_t)std::time(nullptr);
+        bool updated = false;
+        for (auto& s : saved_sessions_) {
+            if (s.id == chatId) {
+                s.updated_at = now;
+                s.model = model;
+                s.turns = thread;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            SavedSession s;
+            s.id = chatId;
+            s.updated_at = now;
+            s.model = model;
+            s.turns = thread;
+            saved_sessions_.insert(saved_sessions_.begin(), std::move(s));
+        }
+
+        std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
+            return a.updated_at > b.updated_at;
+        });
+        if (saved_sessions_.size() > kMaxSavedSessions) {
+            saved_sessions_.resize(kMaxSavedSessions);
+        }
+        saveSessionsLocked();
+    }
+
+    void appendChatHistoryTxt(const std::wstring& model, const std::wstring& prompt, const std::string& answerUtf8) {
+        std::lock_guard<std::mutex> lock(history_mtx_);
+
+        std::time_t now = std::time(nullptr);
+        std::tm localTm{};
+        localtime_s(&localTm, &now);
+        char timeBuf[32]{};
+        std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &localTm);
+
+        std::ofstream f(getHistoryTxtPath(), std::ios::app | std::ios::binary);
+        if (!f.is_open()) return;
+
+        f << "============================================================\r\n";
+        f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
+        f << "Q: " << AppConfig::toUtf8(prompt) << "\r\n";
+        f << "A: " << answerUtf8 << "\r\n\r\n";
+    }
+
+    void openSavedSession(uint64_t chatId) {
+        if (!ctx_ || !ctx_->show_answer_card) return;
+
+        SavedSession found;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lock(history_mtx_);
+            for (const auto& s : saved_sessions_) {
+                if (s.id == chatId) {
+                    found = s;
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        if (!ok || found.turns.empty()) return;
+
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            session_id_.fetch_add(1);
+            active_chat_id_ = found.id;
+            turns_ = found.turns;
+        }
+
+        std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
+            ? ctx_->config->gemini_model
+            : (found.model.empty() ? L"gemini-3.5-flash-lite" : found.model);
+
+        ctx_->show_answer_card(shortModelTag(activeModel), formatTranscript(found.turns));
+    }
+
+    void deleteSavedSession(uint64_t chatId) {
+        {
+            std::lock_guard<std::mutex> lock(history_mtx_);
+            saved_sessions_.erase(
+                std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
+                    [chatId](const SavedSession& s) { return s.id == chatId; }),
+                saved_sessions_.end()
+            );
+            saveSessionsLocked();
+        }
+        if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
+    }
+
     static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
+        // Completely neutral system instruction: no persona, no length cap, text/Markdown only
         const std::string sysPrompt =
-            "You are a helpful AI assistant inside QuickPalette on Windows. "
-            "Give complete, natural, well-structured answers with no artificial length limit. "
-            "Use standard Markdown formatting whenever helpful (headings, bold, italics, bullet or numbered lists, tables, blockquotes, and fenced code blocks). "
-            "Respond using text only: do not generate, embed, or attach media files, images, audio, video, or downloadable files.";
+            "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
 
         std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},\"contents\":[";
         for (size_t i = 0; i < list.size(); ++i) {
@@ -191,25 +434,6 @@ class QuickAnswerPlugin : public IPlugin {
         }
         body += "]}";
         return body;
-    }
-
-    void appendChatHistory(const std::wstring& model, const std::wstring& prompt, const std::string& answerUtf8) {
-        std::lock_guard<std::mutex> lock(history_mtx_);
-
-        std::time_t now = std::time(nullptr);
-        std::tm localTm{};
-        localtime_s(&localTm, &now);
-        char timeBuf[32]{};
-        std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &localTm);
-
-        std::filesystem::path histPath = std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
-        std::ofstream f(histPath, std::ios::app | std::ios::binary);
-        if (!f.is_open()) return;
-
-        f << "============================================================\r\n";
-        f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
-        f << "Q: " << AppConfig::toUtf8(prompt) << "\r\n";
-        f << "A: " << answerUtf8 << "\r\n\r\n";
     }
 
     void fetchGeminiAnswer(const std::wstring& prompt) {
@@ -224,24 +448,29 @@ class QuickAnswerPlugin : public IPlugin {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
                 L"Open QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply.");
-            ctx_->show_answer_card(L"Gemini API Key Required", msg);
+            ctx_->show_answer_card(L"API Key Needed", msg);
             return;
         }
 
         uint64_t mySession = session_id_.load();
+        uint64_t chatId = 0;
         std::vector<ChatTurn> snapshot;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
+            if (active_chat_id_ == 0) {
+                active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
+            }
+            chatId = active_chat_id_;
             turns_.push_back({ true, prompt });
             snapshot = turns_;
         }
 
         ctx_->show_answer_card(
-            L"Chat • " + model + L"  (Thinking...)",
+            shortModelTag(model) + L" · Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, prompt, apiKey, model, mySession, snapshot]() {
+        std::thread([this, prompt, apiKey, model, mySession, chatId, snapshot]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::vector<std::string> headers = {
                 "Content-Type: application/json",
@@ -288,17 +517,17 @@ class QuickAnswerPlugin : public IPlugin {
             if (statusCode != 200) {
                 std::string err = extractJsonStringField(response, "message");
                 std::wstring errW = err.empty() ? (L"HTTP Error " + std::to_wstring(statusCode)) : AppConfig::fromUtf8(err);
-                showError(L"Gemini API Error (" + model + L")", errW);
+                showError(L"API Error", errW);
                 return;
             }
 
             std::string ans = extractGeminiReplyText(response);
             if (ans.empty()) {
-                showError(L"No Answer", L"Gemini returned an empty response.");
+                showError(L"Empty Reply", L"Model returned an empty response.");
                 return;
             }
 
-            appendChatHistory(model, prompt, ans);
+            appendChatHistoryTxt(model, prompt, ans);
 
             std::vector<ChatTurn> updated;
             {
@@ -308,21 +537,29 @@ class QuickAnswerPlugin : public IPlugin {
                 updated = turns_;
             }
 
-            ctx_->show_answer_card(
-                L"Chat • " + model + L"  (Enter: send, Ctrl+C: copy last, Esc: close)",
-                formatTranscript(updated)
-            );
+            upsertSavedSession(chatId, model, updated);
+            ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
         }).detach();
     }
 
 public:
     std::wstring name() const override { return L"Quick Answer"; }
-    void init(AppContext& ctx) override { ctx_ = &ctx; }
+
+    void init(AppContext& ctx) override {
+        ctx_ = &ctx;
+        loadSessions();
+    }
+
+    void onConfigReload(AppContext& ctx) override {
+        ctx_ = &ctx;
+        loadSessions();
+    }
 
     void onPaletteHide() override {
         session_id_.fetch_add(1);
         std::lock_guard<std::mutex> lock(session_mtx_);
         turns_.clear();
+        active_chat_id_ = 0;
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -337,18 +574,70 @@ public:
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
 
         std::wstring q = AppConfig::trim(text);
-        SearchResult r;
-        r.id = L"qa:ask";
-        r.title = q.empty() ? L"Type a question and press Enter..." : (L"Ask: \"" + q + L"\"");
-        r.subtitle = L"";
-        r.category = L"Quick Answer";
-        r.badge = L" ? ";
-        r.score = 2000;
-        r.keep_open = true;
-        r.accent = RGB(167, 139, 250);
-        r.on_execute = [this, q]() {
-            if (!q.empty()) fetchGeminiAnswer(q);
-        };
-        out.push_back(std::move(r));
+        if (!q.empty()) {
+            SearchResult r;
+            r.id = L"qa:ask";
+            r.title = L"Ask: \"" + q + L"\"";
+            r.subtitle = L"";
+            r.category = L"Quick Answer";
+            r.badge = L"?";
+            r.score = 3000;
+            r.keep_open = true;
+            r.accent = RGB(167, 139, 250);
+            r.on_execute = [this, q]() { fetchGeminiAnswer(q); };
+            out.push_back(std::move(r));
+            return;
+        }
+
+        // Empty search box -> show saved recent chats right inside the palette
+        std::vector<SavedSession> snap;
+        {
+            std::lock_guard<std::mutex> lock(history_mtx_);
+            snap = saved_sessions_;
+        }
+
+        if (snap.empty()) {
+            SearchResult r;
+            r.id = L"qa:ask";
+            r.title = L"Type a question and press Enter...";
+            r.subtitle = L"";
+            r.category = L"Quick Answer";
+            r.badge = L"?";
+            r.score = 2000;
+            r.keep_open = true;
+            r.accent = RGB(167, 139, 250);
+            out.push_back(std::move(r));
+            return;
+        }
+
+        size_t limit = std::min<size_t>(snap.size(), 8);
+        for (size_t i = 0; i < limit; ++i) {
+            const auto& sess = snap[i];
+            std::wstring firstPrompt = L"Untitled Chat";
+            for (const auto& t : sess.turns) {
+                if (t.is_user && !t.text.empty()) {
+                    firstPrompt = makeSingleLineTitle(t.text);
+                    break;
+                }
+            }
+
+            size_t msgCount = sess.turns.size();
+            std::wstring meta = formatRelativeTime(sess.updated_at) + L" \u00B7 " +
+                std::to_wstring(msgCount) + (msgCount == 1 ? L" msg" : L" msgs");
+
+            SearchResult r;
+            r.id = L"qa:hist:" + std::to_wstring(sess.id);
+            r.title = firstPrompt;
+            r.subtitle = meta;
+            r.category = L"Recent Chats";
+            r.badge = L"CHAT";
+            r.score = 2500 - static_cast<int>(i);
+            r.keep_open = true;
+            r.accent = RGB(167, 139, 250);
+            uint64_t sid = sess.id;
+            r.on_execute = [this, sid]() { openSavedSession(sid); };
+            r.on_delete  = [this, sid]() { deleteSavedSession(sid); };
+            out.push_back(std::move(r));
+        }
     }
 };
