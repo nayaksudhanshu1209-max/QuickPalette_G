@@ -3,6 +3,7 @@
 #include <winhttp.h>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -13,8 +14,16 @@
 #include "../../core/config.h"
 
 class QuickAnswerPlugin : public IPlugin {
+    struct ChatTurn {
+        bool is_user = true;
+        std::wstring text;
+    };
+
     AppContext* ctx_ = nullptr;
     std::mutex history_mtx_;
+    std::mutex session_mtx_;
+    std::vector<ChatTurn> turns_;
+    std::atomic<uint64_t> session_id_{ 0 };
 
     static std::string jsonEscape(const std::string& s) {
         std::string out;
@@ -72,6 +81,33 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
+    static std::wstring formatTranscript(const std::vector<ChatTurn>& list, const std::wstring& pendingNote = L"") {
+        std::wstring out;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i > 0) out += L"\n\n";
+            out += (list[i].is_user ? L"You: " : L"Gemini: ") + list[i].text;
+        }
+        if (!pendingNote.empty()) {
+            if (!out.empty()) out += L"\n\n";
+            out += pendingNote;
+        }
+        return out;
+    }
+
+    static std::string buildContentsJson(const std::vector<ChatTurn>& list) {
+        const std::string hint = "Answer concisely in plain text (1-4 short sentences, no markdown formatting): ";
+        std::string body = "{\"contents\":[";
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i > 0) body += ",";
+            std::string role = list[i].is_user ? "user" : "model";
+            std::string txt = AppConfig::toUtf8(list[i].text);
+            if (i == 0 && list[i].is_user) txt = hint + txt;
+            body += "{\"role\":\"" + role + "\",\"parts\":[{\"text\":\"" + jsonEscape(txt) + "\"}]}";
+        }
+        body += "]}";
+        return body;
+    }
+
     void appendChatHistory(const std::wstring& model, const std::wstring& prompt, const std::string& answerUtf8) {
         std::lock_guard<std::mutex> lock(history_mtx_);
 
@@ -107,15 +143,23 @@ class QuickAnswerPlugin : public IPlugin {
             return;
         }
 
-        ctx_->show_answer_card(L"Thinking (" + model + L")...", L"Asking Gemini...");
+        uint64_t mySession = session_id_.load();
+        std::vector<ChatTurn> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            turns_.push_back({ true, prompt });
+            snapshot = turns_;
+        }
 
-        std::thread([this, prompt, apiKey, model]() {
+        ctx_->show_answer_card(
+            L"Chat • " + model + L"  (Thinking...)",
+            formatTranscript(snapshot, L"Gemini: Thinking...")
+        );
+
+        std::thread([this, prompt, apiKey, model, mySession, snapshot]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::wstring headers = L"Content-Type: application/json\r\nx-goog-api-key: " + apiKey + L"\r\n";
-
-            std::string systemHint = "Answer concisely in plain text (1-4 short sentences, no markdown formatting): ";
-            std::string body = "{\"contents\":[{\"parts\":[{\"text\":\"" +
-                jsonEscape(systemHint + AppConfig::toUtf8(prompt)) + "\"}]}]}";
+            std::string body = buildContentsJson(snapshot);
 
             std::string response;
             DWORD statusCode = 0;
@@ -153,32 +197,66 @@ class QuickAnswerPlugin : public IPlugin {
                 WinHttpCloseHandle(hSession);
             }
 
+            if (session_id_.load() != mySession) return;
+
+            auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
+                std::vector<ChatTurn> cur;
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    if (session_id_.load() != mySession) return;
+                    if (!turns_.empty() && turns_.back().is_user && turns_.back().text == prompt) {
+                        turns_.pop_back();
+                    }
+                    cur = turns_;
+                }
+                ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+            };
+
             if (response.empty()) {
-                ctx_->show_answer_card(L"Connection Error", L"Could not reach Gemini. Check your internet connection.");
+                showError(L"Connection Error", L"Could not reach Gemini. Check your internet connection.");
                 return;
             }
 
             if (statusCode != 200) {
                 std::string err = extractJsonStringField(response, "message");
                 std::wstring errW = err.empty() ? (L"HTTP Error " + std::to_wstring(statusCode)) : AppConfig::fromUtf8(err);
-                ctx_->show_answer_card(L"Gemini API Error (" + model + L")", errW);
+                showError(L"Gemini API Error (" + model + L")", errW);
                 return;
             }
 
             size_t candPos = response.find("\"candidates\"");
             std::string ans = extractJsonStringField(response, "text", candPos == std::string::npos ? 0 : candPos);
             if (ans.empty()) {
-                ctx_->show_answer_card(L"No Answer", L"Gemini returned an empty response.");
-            } else {
-                appendChatHistory(model, prompt, ans);
-                ctx_->show_answer_card(L"Answer • " + model + L"  (Enter / Ctrl+C to copy, Esc to close)", AppConfig::fromUtf8(ans));
+                showError(L"No Answer", L"Gemini returned an empty response.");
+                return;
             }
+
+            appendChatHistory(model, prompt, ans);
+
+            std::vector<ChatTurn> updated;
+            {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                if (session_id_.load() != mySession) return;
+                turns_.push_back({ false, AppConfig::fromUtf8(ans) });
+                updated = turns_;
+            }
+
+            ctx_->show_answer_card(
+                L"Chat • " + model + L"  (Enter: send, Ctrl+C: copy last, Esc: close)",
+                formatTranscript(updated)
+            );
         }).detach();
     }
 
 public:
     std::wstring name() const override { return L"Quick Answer"; }
     void init(AppContext& ctx) override { ctx_ = &ctx; }
+
+    void onPaletteHide() override {
+        session_id_.fetch_add(1);
+        std::lock_guard<std::mutex> lock(session_mtx_);
+        turns_.clear();
+    }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
