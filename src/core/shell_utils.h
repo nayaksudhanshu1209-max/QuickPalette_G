@@ -6,8 +6,15 @@
 #include <ole2.h>
 #include <string>
 #include <filesystem>
+#include <thread>
+#include <chrono>
 
 namespace ShellUtils {
+
+    inline bool isLightColor(COLORREF c) {
+        double luma = 0.299 * GetRValue(c) + 0.587 * GetGValue(c) + 0.114 * GetBValue(c);
+        return luma > 150.0;
+    }
 
     inline bool isRealFilePath(const std::wstring& path) {
         if (path.empty()) return false;
@@ -21,12 +28,13 @@ namespace ShellUtils {
         return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
     }
 
-    // Enable or disable Dark Glassy Blur + Win11 corner preference
-    inline void enableGlassEffect(HWND hwnd, bool enableBlur, int cornerRadius) {
-        BOOL dark = TRUE;
+    // Enable or disable Glassy Blur + Win11 native corner preference (adapts to dark/light themes)
+    inline void enableGlassEffect(HWND hwnd, bool enableBlur, int cornerRadius, COLORREF bgColor = RGB(22, 22, 28)) {
+        BOOL dark = isLightColor(bgColor) ? FALSE : TRUE;
         DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
 
-        int corner = (cornerRadius > 0 && cornerRadius <= 8) ? 2 : 1;
+        // On Win11, DWMWCP_ROUND (2) natively clips blur & corners cleanly during smooth resize
+        int corner = (cornerRadius > 0) ? 2 : 1;
         DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
         struct ACCENT_POLICY { int AccentState; int AccentFlags; int GradientColor; int AnimationId; };
@@ -37,21 +45,26 @@ namespace ShellUtils {
         if (user32) {
             auto fn = reinterpret_cast<pSetWCA>(GetProcAddress(user32, "SetWindowCompositionAttribute"));
             if (fn) {
-                int state = (enableBlur && cornerRadius <= 8) ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
-                ACCENT_POLICY policy{ state, 2, (int)0xCC16161C, 0 };
+                int state = (enableBlur && cornerRadius <= 12) ? 3 /*ACCENT_ENABLE_BLURBEHIND*/ : 0 /*ACCENT_DISABLED*/;
+                int abgr = (0xCC << 24) | (GetBValue(bgColor) << 16) | (GetGValue(bgColor) << 8) | GetRValue(bgColor);
+                ACCENT_POLICY policy{ state, 2, abgr, 0 };
                 WINDOWCOMPOSITIONATTRIBDATA data{ 19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy) };
                 fn(hwnd, &data);
             }
         }
     }
 
-    inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius) {
+    inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius, bool redraw = false) {
         if (radius > 0) {
             HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-            SetWindowRgn(hwnd, rgn, FALSE);
+            SetWindowRgn(hwnd, rgn, redraw ? TRUE : FALSE);
         } else {
-            SetWindowRgn(hwnd, nullptr, FALSE);
+            SetWindowRgn(hwnd, nullptr, redraw ? TRUE : FALSE);
         }
+    }
+
+    inline void clearRoundedRegion(HWND hwnd) {
+        SetWindowRgn(hwnd, nullptr, FALSE);
     }
 
     inline void setRunAtStartup(bool enable) {
@@ -84,6 +97,56 @@ namespace ShellUtils {
             }
             CloseClipboard();
         }
+    }
+
+    // Sends Ctrl+V asynchronously after palette hides so focus returns to the target window
+    inline void sendPasteAsync(int delayMs = 75) {
+        std::thread([delayMs]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            INPUT inputs[4]{};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = VK_CONTROL;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = 'V';
+            inputs[2].type = INPUT_KEYBOARD;
+            inputs[2].ki.wVk = 'V';
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD;
+            inputs[3].ki.wVk = VK_CONTROL;
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(4, inputs, sizeof(INPUT));
+        }).detach();
+    }
+
+    // Launches an executable, folder, URL, or shell command string cleanly
+    inline void launchActionString(const std::wstring& raw) {
+        std::wstring cmd = AppConfig::trim(raw);
+        if (cmd.empty()) return;
+
+        if (cmd.find(L"://") != std::wstring::npos || isRealFilePath(cmd)) {
+            ShellExecuteW(nullptr, L"open", cmd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+
+        std::wstring file, args;
+        if (cmd.front() == L'"') {
+            size_t endQ = cmd.find(L'"', 1);
+            if (endQ != std::wstring::npos) {
+                file = cmd.substr(1, endQ - 1);
+                args = AppConfig::trim(cmd.substr(endQ + 1));
+            } else {
+                file = cmd;
+            }
+        } else {
+            size_t sp = cmd.find(L' ');
+            if (sp != std::wstring::npos) {
+                file = cmd.substr(0, sp);
+                args = AppConfig::trim(cmd.substr(sp + 1));
+            } else {
+                file = cmd;
+            }
+        }
+        ShellExecuteW(nullptr, L"open", file.c_str(), args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
     }
 
     inline void openFileLocation(const std::wstring& path) {
