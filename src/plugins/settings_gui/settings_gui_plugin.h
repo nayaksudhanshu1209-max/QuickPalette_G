@@ -4,9 +4,17 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <gdiplus.h>
 #include <sstream>
+#include <fstream>
+#include <filesystem>
 #include <vector>
+#include <set>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <memory>
 #include <algorithm>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
@@ -27,6 +35,14 @@ class SettingsGuiPlugin : public IPlugin {
     int active_tab_ = 0; // 0: General, 1: Appearance, 2: Folders, 3: Bangs, 4: Commands, 5: AI
     std::wstring status_msg_;
 
+    // Live model dropdown fetch state
+    std::shared_ptr<std::atomic<bool>> dlg_alive_;
+    std::mutex models_mtx_;
+    std::vector<std::wstring> fetched_models_;
+    std::wstring fetched_model_status_;
+    bool models_loaded_once_ = false;
+    bool models_loading_ = false;
+
     // Live preview state (synced with sliders)
     struct PreviewState {
         int win_width = 680;
@@ -46,6 +62,7 @@ class SettingsGuiPlugin : public IPlugin {
     static constexpr int SIDEBAR_W = 175;
     static constexpr int FOOTER_H = 58;
     static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
+    static constexpr UINT WM_MODELS_LOADED = WM_APP + 20;
     bool is_dragging_slider_ = false;
 
     enum {
@@ -91,10 +108,10 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_API_STATUS,
         IDC_CLEAR_KEY,
         IDC_AI_MODEL,
-        IDC_MODEL_P1,
-        IDC_MODEL_P2,
-        IDC_MODEL_P3,
-        IDC_MODEL_P4,
+        IDC_REFRESH_MODELS,
+        IDC_MODEL_STATUS,
+        IDC_OPEN_HISTORY,
+        IDC_CLEAR_HISTORY,
         // Footer
         IDC_SAVE,
         IDC_OPEN_INI,
@@ -139,6 +156,10 @@ private:
         return s;
     }
 
+    static std::wstring getHistoryPath() {
+        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt").wstring();
+    }
+
     static COLORREF shadeColor(COLORREF c, int delta) {
         int r = std::clamp((int)GetRValue(c) + delta, 0, 255);
         int g = std::clamp((int)GetGValue(c) + delta, 0, 255);
@@ -157,6 +178,181 @@ private:
         path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
         path.AddArc(x, y + h - d, d, d, 90, 90);
         path.CloseFigure();
+    }
+
+    static std::string extractJsonError(const std::string& json) {
+        size_t pos = json.find("\"message\"");
+        if (pos == std::string::npos) return "";
+        pos = json.find(':', pos + 9);
+        if (pos == std::string::npos) return "";
+        pos = json.find('"', pos + 1);
+        if (pos == std::string::npos) return "";
+        pos++;
+        std::string out;
+        while (pos < json.size() && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < json.size()) pos++;
+            out.push_back(json[pos++]);
+        }
+        return out;
+    }
+
+    // Parse GET /v1beta/models JSON and keep only models supporting generateContent
+    static std::vector<std::wstring> parseAvailableModels(const std::string& json) {
+        std::vector<std::wstring> geminiModels;
+        std::vector<std::wstring> otherModels;
+        std::set<std::wstring> seen;
+
+        size_t pos = 0;
+        while (true) {
+            size_t nameKey = json.find("\"name\"", pos);
+            if (nameKey == std::string::npos) break;
+
+            size_t colon = json.find(':', nameKey + 6);
+            if (colon == std::string::npos) break;
+            size_t q1 = json.find('"', colon + 1);
+            if (q1 == std::string::npos) break;
+            size_t q2 = json.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+
+            std::string rawName = json.substr(q1 + 1, q2 - q1 - 1);
+            size_t nextName = json.find("\"name\"", q2 + 1);
+            size_t blockEnd = (nextName == std::string::npos) ? json.size() : nextName;
+
+            if (rawName.rfind("models/", 0) == 0) {
+                std::string block = json.substr(q2 + 1, blockEnd - (q2 + 1));
+                size_t methodsPos = block.find("\"supportedGenerationMethods\"");
+                if (methodsPos != std::string::npos &&
+                    block.find("\"generateContent\"", methodsPos) != std::string::npos) {
+                    std::wstring id = AppConfig::fromUtf8(rawName.substr(7));
+                    if (!id.empty() && seen.insert(id).second) {
+                        if (id.rfind(L"gemini", 0) == 0) geminiModels.push_back(id);
+                        else otherModels.push_back(id);
+                    }
+                }
+            }
+            pos = q2 + 1;
+        }
+
+        geminiModels.insert(geminiModels.end(), otherModels.begin(), otherModels.end());
+        return geminiModels;
+    }
+
+    void refreshAvailableModels(HWND h) {
+        if (!h || models_loading_) return;
+
+        // Use newly typed key in box if present, otherwise use saved key
+        std::wstring apiKey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (apiKey.empty()) apiKey = ctx_->config->gemini_api_key;
+
+        if (apiKey.empty()) {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter & save your Gemini API key first to load live models.");
+            return;
+        }
+
+        models_loading_ = true;
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching available models from Gemini API...");
+        auto alive = dlg_alive_;
+
+        std::thread([this, h, apiKey, alive]() {
+            std::wstring headers = L"x-goog-api-key: " + apiKey + L"\r\n";
+            std::string response;
+            DWORD statusCode = 0;
+
+            HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (hSession) {
+                WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+                HINTERNET hConnect = WinHttpConnect(hSession, L"generativelanguage.googleapis.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+                if (hConnect) {
+                    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/v1beta/models?pageSize=1000",
+                        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                    if (hRequest) {
+                        if (WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)headers.size(),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                            WinHttpReceiveResponse(hRequest, nullptr)) {
+
+                            DWORD sz = sizeof(statusCode);
+                            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
+
+                            DWORD avail = 0;
+                            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                                std::string chunk(avail, '\0');
+                                DWORD read = 0;
+                                if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
+                                    response.append(chunk.data(), read);
+                                }
+                            }
+                        }
+                        WinHttpCloseHandle(hRequest);
+                    }
+                    WinHttpCloseHandle(hConnect);
+                }
+                WinHttpCloseHandle(hSession);
+            }
+
+            std::vector<std::wstring> parsed;
+            std::wstring msg;
+            if (response.empty()) {
+                msg = L"Could not reach Gemini API. Check your internet connection.";
+            } else if (statusCode != 200) {
+                std::string err = extractJsonError(response);
+                msg = err.empty()
+                    ? (L"Failed to list models (HTTP " + std::to_wstring(statusCode) + L")")
+                    : (L"API Error: " + AppConfig::fromUtf8(err));
+            } else {
+                parsed = parseAvailableModels(response);
+                if (parsed.empty()) {
+                    msg = L"No generateContent models returned for this API key.";
+                } else {
+                    msg = L"Loaded " + std::to_wstring(parsed.size()) + L" available models from your API.";
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(models_mtx_);
+                fetched_models_ = std::move(parsed);
+                fetched_model_status_ = std::move(msg);
+            }
+
+            if (alive && alive->load()) {
+                PostMessageW(h, WM_MODELS_LOADED, 0, 0);
+            }
+        }).detach();
+    }
+
+    void applyLoadedModelsToCombo(HWND h) {
+        models_loading_ = false;
+        models_loaded_once_ = true;
+
+        std::vector<std::wstring> list;
+        std::wstring status;
+        {
+            std::lock_guard<std::mutex> lock(models_mtx_);
+            list = fetched_models_;
+            status = fetched_model_status_;
+        }
+
+        HWND combo = GetDlgItem(h, IDC_AI_MODEL);
+        if (combo && !list.empty()) {
+            std::wstring current = AppConfig::trim(getEditText(combo));
+            if (current.empty()) current = ctx_->config->gemini_model;
+
+            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+            int matchIdx = -1;
+            for (int i = 0; i < (int)list.size(); ++i) {
+                SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
+                if (list[i] == current) matchIdx = i;
+            }
+            if (matchIdx >= 0) {
+                SendMessageW(combo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
+            } else if (!current.empty()) {
+                SetWindowTextW(combo, current.c_str());
+            } else {
+                SendMessageW(combo, CB_SETCURSEL, 0, 0);
+            }
+        }
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
 
     void initThemeResources() {
@@ -233,7 +429,6 @@ private:
         preview_.bg_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), ctx_->config->bg_color);
         preview_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), ctx_->config->accent_color);
 
-        // Update numeric labels next to sliders
         SetWindowTextW(GetDlgItem(h, IDC_VAL_WIDTH), (std::to_wstring(preview_.win_width) + L" px").c_str());
         SetWindowTextW(GetDlgItem(h, IDC_VAL_HDR_H), (std::to_wstring(preview_.header_height) + L" px").c_str());
         SetWindowTextW(GetDlgItem(h, IDC_VAL_ROW_H), (std::to_wstring(preview_.row_height) + L" px").c_str());
@@ -247,7 +442,6 @@ private:
         ensurePreviewWindow();
         if (!preview_hwnd_) return;
 
-        // Height = header + category header (22) + 2 sample rows + padding (16)
         int totalH = preview_.header_height + 22 + (preview_.row_height * 2) + 16;
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
@@ -285,11 +479,9 @@ private:
             BYTE acG = GetGValue(preview_.accent_color);
             BYTE acB = GetBValue(preview_.accent_color);
 
-            // Clear outside corners with transparent color key
             Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
             g.FillRectangle(&keyBrush, 0, 0, w, hh);
 
-            // Rounded background fill + outer border
             Gdiplus::GraphicsPath borderPath;
             addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)hh - 1.5f, (float)preview_.corner_radius);
             Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
@@ -316,23 +508,19 @@ private:
             float midY = hdrH / 2.0f;
             float textY = midY - (fInput * 0.68f);
 
-            // Search icon
             Gdiplus::Pen iconPen(Gdiplus::Color(220, acR, acG, acB), 2.0f);
             g.DrawEllipse(&iconPen, 20.0f, midY - 9.0f, 14.0f, 14.0f);
             g.DrawLine(&iconPen, 32.0f, midY + 3.0f, 38.0f, midY + 9.0f);
 
             g.DrawString(L"Live Preview", -1, &inputFont, Gdiplus::PointF(50.0f, textY), &whiteBr);
 
-            // Divider
             Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
             g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
 
-            // Category header
             float y = (float)hdrH + 6.0f;
             g.DrawString(L"DEMO PREVIEW", -1, &catFont, Gdiplus::PointF(18.0f, y + 3.0f), &mutedBr);
             y += 22.0f;
 
-            // 2 Sample Rows
             float itemRadius = std::min(8.0f, (float)preview_.corner_radius);
             int rowH = preview_.row_height;
             const wchar_t* titles[2] = { L"Calculator", L"Desktop Notes.txt" };
@@ -419,6 +607,10 @@ private:
         int x = (sx - WIN_W) / 2;
         int y = std::max(120, (sy - WIN_H) / 2 + 60);
 
+        dlg_alive_ = std::make_shared<std::atomic<bool>>(true);
+        models_loaded_once_ = false;
+        models_loading_ = false;
+
         dlg_ = CreateWindowExW(0, wc.lpszClassName, L"QuickPalette Settings",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             x, y, WIN_W, WIN_H,
@@ -439,6 +631,9 @@ private:
             ShowWindow(tc.hwnd, (tc.tab == active_tab_) ? SW_SHOW : SW_HIDE);
         }
         if (active_tab_ != 1) hidePreviewWindow();
+        if (active_tab_ == 5 && !models_loaded_once_ && !ctx_->config->gemini_api_key.empty()) {
+            refreshAvailableModels(dlg_);
+        }
         InvalidateRect(dlg_, nullptr, TRUE);
     }
 
@@ -528,29 +723,37 @@ private:
         for (const auto& c : cfg->custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
         addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 340, IDC_CMDS, true);
 
-        // ==================== TAB 5: AI (GEMINI QUICK ANSWER) ====================
+        // ==================== TAB 5: AI (LIVE MODEL DROPDOWN + CHAT HISTORY) ====================
         addCtrl(5, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 68, cw, 20, 0);
         addCtrl(5, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 92, 385, 28, IDC_API_KEY);
-        addCtrl(5, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 395, 91, 115, 30, IDC_CLEAR_KEY);
+        addCtrl(5, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 395, 91, 135, 30, IDC_CLEAR_KEY);
 
         const wchar_t* keyStat = cfg->gemini_api_key.empty()
             ? L"Status: No API key saved yet"
             : L"Status: API key saved (leave box blank to keep current key)";
         addCtrl(5, L"STATIC", keyStat, 0, cx, 128, cw, 20, IDC_API_STATUS);
 
-        addCtrl(5, L"STATIC", L"Gemini Model ID (enter any model name from Google AI Studio):", 0, cx, 174, cw, 20, 0);
-        addCtrl(5, L"EDIT", cfg->gemini_model.c_str(), WS_BORDER | ES_AUTOHSCROLL, cx, 198, 385, 28, IDC_AI_MODEL, true);
+        addCtrl(5, L"STATIC", L"Model (live dropdown of models available for your API key):", 0, cx, 168, cw, 20, 0);
+        HWND combo = addCtrl(5, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 192, 385, 220, IDC_AI_MODEL, true);
+        if (!cfg->gemini_model.empty()) {
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)cfg->gemini_model.c_str());
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        }
+        addCtrl(5, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 395, 191, 135, 28, IDC_REFRESH_MODELS);
 
-        addCtrl(5, L"STATIC", L"Quick Model Presets:", 0, cx, 246, cw, 20, 0);
-        addCtrl(5, L"BUTTON", L"2.5 Flash-Lite", BS_OWNERDRAW, cx,       272, 125, 30, IDC_MODEL_P1);
-        addCtrl(5, L"BUTTON", L"2.5 Flash",      BS_OWNERDRAW, cx + 135, 272, 115, 30, IDC_MODEL_P2);
-        addCtrl(5, L"BUTTON", L"2.5 Pro",        BS_OWNERDRAW, cx + 260, 272, 115, 30, IDC_MODEL_P3);
-        addCtrl(5, L"BUTTON", L"3.5 Flash-Lite", BS_OWNERDRAW, cx + 385, 272, 125, 30, IDC_MODEL_P4);
+        const wchar_t* modStat = cfg->gemini_api_key.empty()
+            ? L"Enter your API key and click 'Refresh Models' to load available models."
+            : L"Click 'Refresh Models' to reload currently available models.";
+        addCtrl(5, L"STATIC", modStat, 0, cx, 228, cw, 20, IDC_MODEL_STATUS);
+
+        addCtrl(5, L"STATIC", L"Chat History (auto-saved to ai_history.txt beside QuickPalette.exe):", 0, cx, 276, cw, 20, 0);
+        addCtrl(5, L"BUTTON", L"Open Chat History", BS_OWNERDRAW, cx,       302, 175, 34, IDC_OPEN_HISTORY);
+        addCtrl(5, L"BUTTON", L"Clear History",     BS_OWNERDRAW, cx + 185, 302, 145, 34, IDC_CLEAR_HISTORY);
 
         addCtrl(5, L"STATIC",
             L"How to use: Open QuickPalette, type ? then Space for the Ask chip,\r\n"
             L"type your question, and press Enter. Press Enter or Ctrl+C to copy.",
-            0, cx, 328, cw, 44, 0);
+            0, cx, 360, cw, 44, 0);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = WIN_H - FOOTER_H - 26;
@@ -574,12 +777,6 @@ private:
         updatePreviewFromControls(h, true);
         SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
         status_msg_ = L"Preset previewing. Click 'Save & Apply' to keep.";
-        InvalidateRect(h, nullptr, TRUE);
-    }
-
-    void selectModelPreset(HWND h, const wchar_t* modelId) {
-        SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL), modelId);
-        status_msg_ = L"Model selected. Click 'Save & Apply' to keep.";
         InvalidateRect(h, nullptr, TRUE);
     }
 
@@ -610,9 +807,11 @@ private:
         cfg->animations = (SendMessageW(GetDlgItem(h, IDC_ANIM), BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg->max_results = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_MAXRES)).c_str()), 3, 15);
 
+        bool keyUpdated = false;
         std::wstring newKey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_API_KEY)));
         if (!newKey.empty()) {
             cfg->gemini_api_key = newKey;
+            keyUpdated = true;
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
             SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: API key saved (leave box blank to keep current key)");
         }
@@ -675,6 +874,11 @@ private:
         PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
         status_msg_ = L"Saved to config.ini & applied!";
         InvalidateRect(h, nullptr, TRUE);
+
+        if (keyUpdated) {
+            models_loaded_once_ = false;
+            refreshAvailableModels(h);
+        }
     }
 
     void paintWindow(HWND h, HDC hdc) {
@@ -798,6 +1002,10 @@ private:
             self->populateControls(h);
             return 0;
 
+        case WM_MODELS_LOADED:
+            self->applyLoadedModelsToCombo(h);
+            return 0;
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(h, &ps);
@@ -841,7 +1049,8 @@ private:
             return (LRESULT)self->br_bg_;
         }
 
-        case WM_CTLCOLOREDIT: {
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
             HDC hdc = (HDC)wp;
             SetTextColor(hdc, RGB(242, 244, 250));
             SetBkColor(hdc, shadeColor(self->ctx_->config->bg_color, 18));
@@ -898,15 +1107,31 @@ private:
             case IDC_CLEAR_KEY:
                 self->ctx_->config->gemini_api_key.clear();
                 self->ctx_->config->save();
+                self->models_loaded_once_ = false;
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
                 SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: No API key saved yet");
+                SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter your API key and click 'Refresh Models' to load available models.");
                 self->status_msg_ = L"Saved API key cleared.";
                 InvalidateRect(h, nullptr, TRUE);
                 break;
-            case IDC_MODEL_P1:      self->selectModelPreset(h, L"gemini-2.5-flash-lite"); break;
-            case IDC_MODEL_P2:      self->selectModelPreset(h, L"gemini-2.5-flash"); break;
-            case IDC_MODEL_P3:      self->selectModelPreset(h, L"gemini-2.5-pro"); break;
-            case IDC_MODEL_P4:      self->selectModelPreset(h, L"gemini-3.5-flash-lite"); break;
+            case IDC_REFRESH_MODELS:
+                self->refreshAvailableModels(h);
+                break;
+            case IDC_OPEN_HISTORY: {
+                std::wstring histPath = getHistoryPath();
+                std::error_code ec;
+                if (!std::filesystem::exists(std::filesystem::path(histPath), ec)) {
+                    std::ofstream createF(std::filesystem::path(histPath), std::ios::app);
+                }
+                ShellExecuteW(nullptr, L"open", L"notepad.exe", histPath.c_str(), nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            case IDC_CLEAR_HISTORY: {
+                std::ofstream clearF(std::filesystem::path(getHistoryPath()), std::ios::trunc);
+                self->status_msg_ = L"AI chat history cleared.";
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+            }
             case IDC_RESET:
                 self->ctx_->config->setDefaults();
                 self->ctx_->config->save();
@@ -923,6 +1148,7 @@ private:
         }
 
         case WM_DESTROY:
+            if (self->dlg_alive_) self->dlg_alive_->store(false);
             KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->cleanupThemeResources();
