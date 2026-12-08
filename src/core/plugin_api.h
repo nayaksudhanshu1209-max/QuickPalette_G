@@ -13,23 +13,24 @@
 struct AppConfig; // Forward declaration
 
 struct ChipInfo {
-    std::wstring trigger;   // e.g. "g"
-    std::wstring label;     // e.g. "Google"
+    std::wstring trigger;   // e.g. "g", "f", "pwr", "?"
+    std::wstring label;     // e.g. "Google", "Files", "Power Plan", "Ask"
     COLORREF color = RGB(59, 130, 246);
 };
 
 struct SearchResult {
     std::wstring id;            // Unique ID (used for hiding & frecency tracking)
     std::wstring title;         // Main display text
-    std::wstring subtitle;      // Secondary description
-    std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web"
+    std::wstring subtitle;      // Secondary description or right-aligned metadata
+    std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats"
     std::wstring badge;         // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=")
     std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu & Drag-Drop
     std::wstring ghost_text;    // Optional full completion string for Tab ghost-text
     int score = 0;              // Higher = shown first
-    bool keep_open = false;     // If true, pressing Enter keeps the palette open (e.g. for inline Answer Card)
+    bool keep_open = false;     // If true, pressing Enter keeps the palette open
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
+    std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat)
 };
 
 struct AppContext {
@@ -104,7 +105,7 @@ inline int editDistance(const std::wstring& a, const std::wstring& b) {
             int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
             int val = std::min({ dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost });
             if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                val = std::min(val, dp[i - 2][j - 2] + 1); // Adjacent letter swap
+                val = std::min(val, dp[i - 2][j - 2] + 1);
             }
             dp[i][j] = val;
         }
@@ -112,7 +113,7 @@ inline int editDistance(const std::wstring& a, const std::wstring& b) {
     return dp[n][m];
 }
 
-// Typo-tolerant fuzzy scorer (automatically upgrades Apps, Files, Power Plans, etc.)
+// Typo-tolerant fuzzy scorer
 inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& target) {
     if (query_lower.empty()) return 10;
     std::wstring t = toLower(target);
@@ -121,7 +122,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     size_t pos = t.find(query_lower);
     if (pos != std::wstring::npos) return 550 - (int)pos * 4;
 
-    // 1. Subsequence match (e.g. "vsc" -> "Visual Studio Code")
     size_t qi = 0;
     int bonus = 0;
     for (size_t ti = 0; ti < t.size() && qi < query_lower.size(); ++ti) {
@@ -132,7 +132,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     }
     if (qi == query_lower.size()) return 260 + bonus - (int)t.size();
 
-    // 2. Typo-tolerant word match (e.g. "calcluator" -> "Calculator", "notpad" -> "Notepad")
     if (query_lower.size() >= 3) {
         auto qWords = splitWords(query_lower);
         auto tWords = splitWords(t);
@@ -166,7 +165,7 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     return 0;
 }
 
-// Multi-word + typo-tolerant synonym matcher for Settings, Commands, etc.
+// Multi-word + typo-tolerant synonym matcher
 inline int matchWithSynonyms(const std::wstring& query_lower, const std::wstring& title, const std::wstring& synonyms) {
     int direct = fuzzyScore(query_lower, title);
     if (direct >= 500) return direct;
