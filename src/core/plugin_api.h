@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include <memory>
 #include <functional>
 #include <optional>
 #include <algorithm>
@@ -11,10 +12,11 @@
 #include <gdiplus.h>
 
 struct AppConfig; // Forward declaration
+class IPlugin;    // Forward declaration
 
 struct ChipInfo {
-    std::wstring trigger;   // e.g. "g", "f", "pwr", "?"
-    std::wstring label;     // e.g. "Google", "Files", "Power Plan", "Ask"
+    std::wstring trigger;   // e.g. "g", "f", "pwr", "?", "cb"
+    std::wstring label;     // e.g. "Google", "Files", "Power Plan", "Ask", "Clipboard"
     COLORREF color = RGB(59, 130, 246);
 };
 
@@ -22,23 +24,25 @@ struct SearchResult {
     std::wstring id;            // Unique ID (used for hiding & frecency tracking)
     std::wstring title;         // Main display text
     std::wstring subtitle;      // Secondary description or right-aligned metadata
-    std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats"
-    std::wstring badge;         // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=")
-    std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu & Drag-Drop
+    std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats", "Clipboard"
+    std::wstring badge;         // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=", "CB")
+    std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu, Drag-Drop & Auto Line-Art Icons
     std::wstring ghost_text;    // Optional full completion string for Tab ghost-text
     int score = 0;              // Higher = shown first
     bool keep_open = false;     // If true, pressing Enter keeps the palette open
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
-    std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat)
+    std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat or clipboard item)
 };
 
 struct AppContext {
     AppConfig* config = nullptr;
     HWND main_hwnd = nullptr;
+    std::vector<std::unique_ptr<IPlugin>>* plugins = nullptr;
     std::function<void()> hide_palette;
     std::function<void()> reload_config;
     std::function<void()> refresh_results;
+    std::function<void(const std::wstring& trigger)> activate_chip;
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
 };
 
@@ -50,6 +54,7 @@ public:
     virtual void init(AppContext& ctx) {}
     virtual void onConfigReload(AppContext& ctx) {}
     virtual void onPaletteHide() {}
+    virtual void onClipboardUpdate(HWND hwnd) {}
 
     virtual std::optional<ChipInfo> matchChip(const std::wstring& trigger) const {
         return std::nullopt;
