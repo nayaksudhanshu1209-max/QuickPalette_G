@@ -71,23 +71,38 @@ namespace QpMarkdown {
         float y = 0.0f;
         float h = 0.0f;
         float indent = 0.0f;
-        float pill_w = 0.0f; // Fitted width for right-aligned user pills
-        int level = 0;       // Heading level 1..4 or list nest px
+        float pill_w = 0.0f;
+        int level = 0; // Heading level 1..4 or list nest px
         std::wstring label;
+        std::wstring raw_code; // Full code snippet for Copy button / Ctrl+Shift+C
         std::vector<LayoutLine> lines;
         std::vector<float> col_widths;
         std::vector<TableRowLayout> table_rows;
     };
 
+    struct CodeCopyHit {
+        std::wstring code;
+        RECT rc{}; // Relative to chat viewport
+    };
+
     inline COLORREF blendColor(COLORREF base, COLORREF ov, int alpha255) {
-        int inv = 255 - alpha255;
-        int r = (GetRValue(base) * inv + GetRValue(ov) * alpha255) / 255;
-        int g = (GetGValue(base) * inv + GetGValue(ov) * alpha255) / 255;
-        int b = (GetBValue(base) * inv + GetBValue(ov) * alpha255) / 255;
+        int a = std::clamp(alpha255, 0, 255);
+        int inv = 255 - a;
+        int r = (GetRValue(base) * inv + GetRValue(ov) * a) / 255;
+        int g = (GetGValue(base) * inv + GetGValue(ov) * a) / 255;
+        int b = (GetBValue(base) * inv + GetBValue(ov) * a) / 255;
         return RGB(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b, 0, 255));
     }
 
+    inline Gdiplus::Color toGdipColor(COLORREF c, int alpha255 = 255) {
+        return Gdiplus::Color(
+            static_cast<BYTE>(std::clamp(alpha255, 0, 255)),
+            GetRValue(c), GetGValue(c), GetBValue(c)
+        );
+    }
+
     inline void addRoundedPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+        if (w <= 0.5f || h <= 0.5f) return;
         if (r <= 0.5f) {
             path.AddRectangle(Gdiplus::RectF(x, y, w, h));
             return;
@@ -108,7 +123,6 @@ namespace QpMarkdown {
         );
     }
 
-    // Exact advance width for the 1-4 line search box caret positioning
     inline float measureAdvanceW(Gdiplus::Graphics& g, const Gdiplus::Font& font,
                                  const Gdiplus::StringFormat& fmt, const std::wstring& s) {
         if (s.empty()) return 0.0f;
@@ -135,6 +149,7 @@ namespace QpMarkdown {
 
     struct GdiFontSet {
         float baseSize = 0.0f;
+        std::wstring faceName;
         HFONT regular = nullptr;
         HFONT bold = nullptr;
         HFONT italic = nullptr;
@@ -168,24 +183,27 @@ namespace QpMarkdown {
             del(strike); del(link); del(code);
             del(h1); del(h2); del(h3); del(smallBold); del(promptBold);
             baseSize = 0.0f;
+            faceName.clear();
         }
 
-        void ensure(float basePx) {
-            if (regular && std::abs(basePx - baseSize) < 0.1f) return;
+        void ensure(float basePx, const std::wstring& face) {
+            std::wstring fName = face.empty() ? L"Segoe UI" : face;
+            if (regular && std::abs(basePx - baseSize) < 0.1f && faceName == fName) return;
             destroy();
             baseSize = basePx;
-            regular    = makeFont(basePx, FW_NORMAL, false, false, false, L"Segoe UI");
-            bold       = makeFont(basePx, FW_SEMIBOLD, false, false, false, L"Segoe UI");
-            italic     = makeFont(basePx, FW_NORMAL, true,  false, false, L"Segoe UI");
-            boldItalic = makeFont(basePx, FW_SEMIBOLD, true, false, false, L"Segoe UI");
-            strike     = makeFont(basePx, FW_NORMAL, false, false, true,  L"Segoe UI");
-            link       = makeFont(basePx, FW_NORMAL, false, true,  false, L"Segoe UI");
+            faceName = fName;
+            regular    = makeFont(basePx, FW_NORMAL, false, false, false, faceName.c_str());
+            bold       = makeFont(basePx, FW_SEMIBOLD, false, false, false, faceName.c_str());
+            italic     = makeFont(basePx, FW_NORMAL, true,  false, false, faceName.c_str());
+            boldItalic = makeFont(basePx, FW_SEMIBOLD, true, false, false, faceName.c_str());
+            strike     = makeFont(basePx, FW_NORMAL, false, false, true,  faceName.c_str());
+            link       = makeFont(basePx, FW_NORMAL, false, true,  false, faceName.c_str());
             code       = makeFont(std::max(11.0f, basePx - 1.0f), FW_NORMAL, false, false, false, L"Consolas");
-            h1         = makeFont(basePx + 4.5f, FW_SEMIBOLD, false, false, false, L"Segoe UI");
-            h2         = makeFont(basePx + 2.5f, FW_SEMIBOLD, false, false, false, L"Segoe UI");
-            h3         = makeFont(basePx + 1.0f, FW_SEMIBOLD, false, false, false, L"Segoe UI");
-            smallBold  = makeFont(std::max(10.5f, basePx - 2.5f), FW_SEMIBOLD, false, false, false, L"Segoe UI");
-            promptBold = makeFont(basePx + 1.5f, FW_SEMIBOLD, false, false, false, L"Segoe UI");
+            h1         = makeFont(basePx + 4.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
+            h2         = makeFont(basePx + 2.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
+            h3         = makeFont(basePx + 1.0f, FW_SEMIBOLD, false, false, false, faceName.c_str());
+            smallBold  = makeFont(std::max(10.5f, basePx - 2.5f), FW_SEMIBOLD, false, false, false, faceName.c_str());
+            promptBold = makeFont(basePx + 1.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
         }
 
         HFONT pickFont(const LayoutSeg& seg, int headingLevel = 0, bool forceBold = false) const {
@@ -362,6 +380,12 @@ namespace QpMarkdown {
         return cols;
     }
 
+    inline float spacingFactor(int lineSpacingMode) {
+        if (lineSpacingMode == 0) return 1.36f; // Compact
+        if (lineSpacingMode == 2) return 1.66f; // Airy
+        return 1.50f;                          // Comfortable
+    }
+
     inline std::vector<LayoutLine> wrapRichSpans(
         HDC hdc,
         const GdiFontSet& fonts,
@@ -371,13 +395,14 @@ namespace QpMarkdown {
         bool forceBold = false,
         bool forceItalic = false,
         HFONT overrideFont = nullptr,
-        float overrideLineH = 0.0f) {
+        float overrideLineH = 0.0f,
+        float spMult = 1.50f) {
 
         float lineH = (overrideLineH > 0.0f) ? overrideLineH
                     : (headingLevel == 1 ? fonts.baseSize + 4.5f
                      : headingLevel == 2 ? fonts.baseSize + 2.5f
                      : headingLevel >= 3 ? fonts.baseSize + 1.0f
-                                         : fonts.baseSize) * 1.50f;
+                                         : fonts.baseSize) * spMult;
 
         std::vector<LayoutLine> lines;
         LayoutLine curLine;
@@ -548,41 +573,57 @@ namespace QpMarkdown {
         std::wstring source_body;
         float cached_width = 0.0f;
         float cached_font_size = 0.0f;
+        std::wstring cached_face;
         int cached_chat_style = -1;
+        int cached_spacing = -1;
         float total_height = 0.0f;
         float last_turn_y = 0.0f;
         uint64_t version = 1;
         GdiFontSet fonts;
         std::vector<LayoutBlock> blocks;
+        mutable std::vector<CodeCopyHit> code_copy_hits;
+        std::wstring latest_code_block;
 
         void invalidate() {
             source_body.clear();
             cached_width = 0.0f;
             cached_chat_style = -1;
+            cached_spacing = -1;
             blocks.clear();
+            code_copy_hits.clear();
+            latest_code_block.clear();
             total_height = 0.0f;
             last_turn_y = 0.0f;
             version++;
         }
 
-        void ensureBuilt(HDC hdc, const std::wstring& body, float width, float baseFontPx, int chatStyle) {
+        void ensureBuilt(HDC hdc, const std::wstring& body, float width, float baseFontPx,
+                         const std::wstring& fontFace, int chatStyle, int lineSpacingMode) {
+            std::wstring fName = fontFace.empty() ? L"Segoe UI" : fontFace;
             if (body == source_body &&
                 std::abs(width - cached_width) < 0.5f &&
                 std::abs(baseFontPx - cached_font_size) < 0.1f &&
-                cached_chat_style == chatStyle) {
+                cached_face == fName &&
+                cached_chat_style == chatStyle &&
+                cached_spacing == lineSpacingMode) {
                 return;
             }
 
             source_body = body;
             cached_width = width;
             cached_font_size = baseFontPx;
+            cached_face = fName;
             cached_chat_style = chatStyle;
+            cached_spacing = lineSpacingMode;
             blocks.clear();
+            code_copy_hits.clear();
+            latest_code_block.clear();
             total_height = 0.0f;
             last_turn_y = 0.0f;
             version++;
 
-            fonts.ensure(baseFontPx);
+            fonts.ensure(baseFontPx, fName);
+            float spMult = spacingFactor(lineSpacingMode);
 
             struct RawTurn { int kind; std::wstring text; }; // 0=User, 1=AI, 2=Info
             std::vector<RawTurn> turns;
@@ -613,7 +654,7 @@ namespace QpMarkdown {
                 const auto& turn = turns[tIdx];
 
                 if (turn.kind == 0) {
-                    if (tIdx > 0) curY += 18.0f;
+                    if (tIdx > 0) curY += 16.0f;
                     last_turn_y = curY;
 
                     LayoutBlock blk;
@@ -625,11 +666,11 @@ namespace QpMarkdown {
                     float maxLineW = 0.0f;
 
                     if (chatStyle == 0) {
-                        // Right-aligned compact pill fitted to content width
+                        // 0: Right-aligned compact user pill
                         float maxTextW = std::max(100.0f, width * 0.78f - 28.0f);
                         for (const auto& uln : uLines) {
                             std::vector<InlineSpan> sp = { { uln, false, false, false, false, false } };
-                            auto wrapped = wrapRichSpans(hdc, fonts, sp, maxTextW);
+                            auto wrapped = wrapRichSpans(hdc, fonts, sp, maxTextW, 0, false, false, nullptr, 0.0f, spMult);
                             for (auto& wl : wrapped) {
                                 wl.y = yOff;
                                 yOff += wl.h;
@@ -641,14 +682,14 @@ namespace QpMarkdown {
                         }
                         blk.pill_w = std::clamp(maxLineW + 28.0f, 52.0f, width * 0.82f);
                         blk.h = yOff + 16.0f;
-                    } else {
-                        // Left-aligned editorial hairline (no bubble, crisp accent title)
+                    } else if (chatStyle == 1) {
+                        // 1: Left-aligned editorial hairline
                         float maxTextW = std::max(100.0f, width - 20.0f);
-                        float promptLineH = (baseFontPx + 1.5f) * 1.42f;
+                        float promptLineH = (baseFontPx + 1.5f) * (spMult * 0.95f);
                         for (const auto& uln : uLines) {
                             std::vector<InlineSpan> sp = { { uln, true, false, false, false, false } };
                             auto wrapped = wrapRichSpans(hdc, fonts, sp, maxTextW, 0, true, false,
-                                fonts.promptBold, promptLineH);
+                                fonts.promptBold, promptLineH, spMult);
                             for (auto& wl : wrapped) {
                                 wl.y = yOff;
                                 yOff += wl.h;
@@ -656,6 +697,19 @@ namespace QpMarkdown {
                             }
                         }
                         blk.h = yOff + 6.0f;
+                    } else {
+                        // 2: Minimal indented prompt
+                        float maxTextW = std::max(100.0f, width - 16.0f);
+                        for (const auto& uln : uLines) {
+                            std::vector<InlineSpan> sp = { { uln, true, false, false, false, false } };
+                            auto wrapped = wrapRichSpans(hdc, fonts, sp, maxTextW, 0, true, false, nullptr, 0.0f, spMult);
+                            for (auto& wl : wrapped) {
+                                wl.y = yOff;
+                                yOff += wl.h;
+                                blk.lines.push_back(std::move(wl));
+                            }
+                        }
+                        blk.h = yOff + 4.0f;
                     }
 
                     curY += blk.h + 12.0f;
@@ -672,7 +726,7 @@ namespace QpMarkdown {
                     float yOff = 0.0f;
                     for (const auto& iln : iLines) {
                         std::vector<InlineSpan> sp = { { iln, false, true, false, false, false } };
-                        auto wrapped = wrapRichSpans(hdc, fonts, sp, std::max(80.0f, width - 16.0f));
+                        auto wrapped = wrapRichSpans(hdc, fonts, sp, std::max(80.0f, width - 16.0f), 0, false, false, nullptr, 0.0f, spMult);
                         for (auto& wl : wrapped) {
                             wl.y = yOff;
                             yOff += wl.h;
@@ -685,7 +739,6 @@ namespace QpMarkdown {
                     continue;
                 }
 
-                // AI Markdown response (no bulky GEMINI label; flows cleanly)
                 auto rawLines = splitLines(turn.text);
                 size_t i = 0;
                 while (i < rawLines.size()) {
@@ -702,31 +755,35 @@ namespace QpMarkdown {
                     if (trimmed.rfind(L"```", 0) == 0) {
                         std::wstring lang = AppConfig::trim(trimmed.substr(3));
                         std::vector<std::wstring> codeLines;
+                        std::wstring joinedCode;
                         i++;
                         while (i < rawLines.size()) {
                             if (AppConfig::trim(rawLines[i]).rfind(L"```", 0) == 0) {
                                 i++;
                                 break;
                             }
+                            if (!codeLines.empty()) joinedCode.push_back(L'\n');
+                            joinedCode += rawLines[i];
                             codeLines.push_back(rawLines[i]);
                             i++;
                         }
                         if (codeLines.empty()) codeLines.push_back(L"");
+                        latest_code_block = joinedCode;
 
                         LayoutBlock blk;
                         blk.kind = BlockKind::CodeBlock;
                         blk.y = curY;
                         blk.label = lang;
+                        blk.raw_code = std::move(joinedCode);
                         blk.lines = wrapPlainCodeLines(hdc, fonts, codeLines, std::max(80.0f, width - 28.0f));
                         float contentH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                        float topPad = lang.empty() ? 12.0f : 28.0f;
-                        blk.h = topPad + contentH + 12.0f;
+                        blk.h = 30.0f + contentH + 12.0f;
                         curY += blk.h + 10.0f;
                         blocks.push_back(std::move(blk));
                         continue;
                     }
 
-                    // 2. Modern Borderless Markdown Table
+                    // 2. Markdown Table
                     if (line.find(L'|') != std::wstring::npos &&
                         i + 1 < rawLines.size() && isTableSeparator(rawLines[i + 1])) {
                         std::vector<std::vector<std::wstring>> rawRows;
@@ -771,13 +828,13 @@ namespace QpMarkdown {
                                 tr.is_header = (rIdx == 0);
                                 tr.y = rowY;
                                 tr.cells.resize(numCols);
-                                float maxCellH = fonts.baseSize * 1.50f;
+                                float maxCellH = fonts.baseSize * spMult;
 
                                 for (size_t cIdx = 0; cIdx < numCols; ++cIdx) {
                                     std::wstring cellTxt = (cIdx < rawRows[rIdx].size()) ? rawRows[rIdx][cIdx] : L"";
                                     auto sp = parseInline(cellTxt);
                                     tr.cells[cIdx] = wrapRichSpans(hdc, fonts, sp,
-                                        std::max(32.0f, blk.col_widths[cIdx] - 16.0f), 0, tr.is_header, false);
+                                        std::max(32.0f, blk.col_widths[cIdx] - 16.0f), 0, tr.is_header, false, nullptr, 0.0f, spMult);
                                     if (!tr.cells[cIdx].empty()) {
                                         float ch = tr.cells[cIdx].back().y + tr.cells[cIdx].back().h;
                                         maxCellH = std::max(maxCellH, ch);
@@ -817,7 +874,7 @@ namespace QpMarkdown {
                             blk.kind = BlockKind::Heading;
                             blk.level = lvl;
                             blk.y = curY;
-                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(hTxt), width, lvl, true, false);
+                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(hTxt), width, lvl, true, false, nullptr, 0.0f, spMult);
                             float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
                             blk.h = textH + (lvl == 1 ? 6.0f : 3.0f);
                             curY += blk.h + 4.0f;
@@ -835,7 +892,7 @@ namespace QpMarkdown {
                         blk.y = curY;
                         blk.indent = 16.0f;
                         blk.lines = wrapRichSpans(hdc, fonts, parseInline(qTxt),
-                            std::max(80.0f, width - blk.indent - 8.0f), 0, false, true);
+                            std::max(80.0f, width - blk.indent - 8.0f), 0, false, true, nullptr, 0.0f, spMult);
                         float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
                         blk.h = textH + 6.0f;
                         curY += blk.h + 5.0f;
@@ -875,7 +932,7 @@ namespace QpMarkdown {
                         blk.label = listPrefix;
                         blk.level = static_cast<int>(nestIndent);
                         blk.lines = wrapRichSpans(hdc, fonts, parseInline(itemBody),
-                            std::max(80.0f, width - blk.indent));
+                            std::max(80.0f, width - blk.indent), 0, false, false, nullptr, 0.0f, spMult);
                         float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
                         blk.h = textH;
                         curY += blk.h + 4.0f;
@@ -888,7 +945,7 @@ namespace QpMarkdown {
                     LayoutBlock blk;
                     blk.kind = BlockKind::Paragraph;
                     blk.y = curY;
-                    blk.lines = wrapRichSpans(hdc, fonts, parseInline(line), width);
+                    blk.lines = wrapRichSpans(hdc, fonts, parseInline(line), width, 0, false, false, nullptr, 0.0f, spMult);
                     float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
                     blk.h = textH;
                     curY += blk.h + 4.0f;
@@ -901,26 +958,39 @@ namespace QpMarkdown {
         }
 
         void drawToDC(HDC dc, int viewW, int viewH, float scrollY,
-                      COLORREF bgColor, COLORREF accColor, int chatStyle) const {
+                      const AppConfig& cfg, const std::wstring& copiedCodeSnippet) const {
 
-            // Native GDI FillRect first -> completely eliminates the 1px black edge artifact
+            code_copy_hits.clear();
+
+            // Native GDI FillRect first -> eliminates the 1px black edge artifact
             RECT fullRc{ 0, 0, viewW, viewH };
-            HBRUSH clearBr = CreateSolidBrush(bgColor);
+            HBRUSH clearBr = CreateSolidBrush(cfg.bg_color);
             FillRect(dc, &fullRc, clearBr);
             DeleteObject(clearBr);
 
-            BYTE bgR = GetRValue(bgColor), bgG = GetGValue(bgColor), bgB = GetBValue(bgColor);
-            BYTE acR = GetRValue(accColor), acG = GetGValue(accColor), acB = GetBValue(accColor);
+            bool light = cfg.isLightTheme();
+            COLORREF fgCol = cfg.effectiveTextColor();
+            COLORREF mutCol = cfg.effectiveMutedColor();
+            COLORREF accCol = cfg.accent_color;
+            COLORREF softAccCol = light ? blendColor(accCol, RGB(0, 0, 0), 55)
+                                        : blendColor(accCol, RGB(255, 255, 255), 95);
+
+            BYTE acR = GetRValue(accCol), acG = GetGValue(accCol), acB = GetBValue(accCol);
+            int strokeAlpha = light ? 42 : 34;
             float fW = static_cast<float>(viewW);
             float fH = static_cast<float>(viewH);
 
-            // PASS 1: Vector shapes (user pills / editorial hairlines / code blocks / borderless tables)
+            // PASS 1: Vector shapes
             {
                 Gdiplus::Graphics g(dc);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
-                Gdiplus::SolidBrush codePillBr(Gdiplus::Color(85, 0, 0, 0));
-                Gdiplus::Pen codePillBorder(Gdiplus::Color(40, 255, 255, 255), 1.0f);
+                COLORREF pillFillCol = light ? blendColor(cfg.bg_color, accCol, 38)
+                                             : blendColor(cfg.bg_color, accCol, 68);
+                Gdiplus::SolidBrush codePillBr(Gdiplus::Color(light ? 18 : 85,
+                    light ? 0 : 0, light ? 0 : 0, light ? 0 : 0));
+                Gdiplus::Pen codePillBorder(Gdiplus::Color(strokeAlpha,
+                    light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
 
                 auto drawCodePills = [&](const std::vector<LayoutLine>& lines, float baseX, float baseY) {
                     for (const auto& ln : lines) {
@@ -943,18 +1013,15 @@ namespace QpMarkdown {
 
                     switch (blk.kind) {
                     case BlockKind::UserTurn: {
-                        if (chatStyle == 0) {
-                            // Right-aligned compact user pill
+                        if (cfg.chat_style == 0) {
                             float px = std::max(2.0f, fW - blk.pill_w - 2.0f);
                             Gdiplus::GraphicsPath uPath;
                             addRoundedPath(uPath, px, by, blk.pill_w, blk.h, 11.0f);
-                            COLORREF pillFill = blendColor(bgColor, accColor, 68);
-                            Gdiplus::SolidBrush uBg(Gdiplus::Color(255, GetRValue(pillFill), GetGValue(pillFill), GetBValue(pillFill)));
+                            Gdiplus::SolidBrush uBg(toGdipColor(pillFillCol, 255));
                             g.FillPath(&uBg, &uPath);
                             Gdiplus::Pen uPen(Gdiplus::Color(95, acR, acG, acB), 1.0f);
                             g.DrawPath(&uPen, &uPath);
-                        } else {
-                            // Left-aligned editorial hairline (2.5px vertical accent bar, zero box)
+                        } else if (cfg.chat_style == 1) {
                             Gdiplus::GraphicsPath barPath;
                             addRoundedPath(barPath, 1.0f, by + 2.0f, 2.8f, std::max(14.0f, blk.h - 4.0f), 1.4f);
                             Gdiplus::SolidBrush barBr(Gdiplus::Color(235, acR, acG, acB));
@@ -965,7 +1032,7 @@ namespace QpMarkdown {
                     case BlockKind::Heading:
                         drawCodePills(blk.lines, 0.0f, by);
                         if (blk.level == 1) {
-                            Gdiplus::Pen hLine(Gdiplus::Color(42, 255, 255, 255), 1.0f);
+                            Gdiplus::Pen hLine(Gdiplus::Color(strokeAlpha, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
                             g.DrawLine(&hLine, 0.0f, by + blk.h - 2.0f, fW, by + blk.h - 2.0f);
                         }
                         break;
@@ -989,24 +1056,49 @@ namespace QpMarkdown {
                     case BlockKind::CodeBlock: {
                         Gdiplus::GraphicsPath cbPath;
                         addRoundedPath(cbPath, 0.5f, by, fW - 1.5f, blk.h, 9.0f);
-                        BYTE cbR = (BYTE)std::max(0, (int)bgR - 9);
-                        BYTE cbG = (BYTE)std::max(0, (int)bgG - 9);
-                        BYTE cbB = (BYTE)std::max(0, (int)bgB - 9);
-                        Gdiplus::SolidBrush cbBg(Gdiplus::Color(255, cbR, cbG, cbB));
-                        g.FillPath(&cbBg, &cbPath);
-                        Gdiplus::Pen cbBorder(Gdiplus::Color(38, 255, 255, 255), 1.0f);
+                        COLORREF cbCol = light ? blendColor(cfg.bg_color, RGB(0, 0, 0), 14)
+                                               : blendColor(cfg.bg_color, RGB(0, 0, 0), 65);
+                        if (cfg.chat_code_style == 0) {
+                            Gdiplus::SolidBrush cbBg(toGdipColor(cbCol, 255));
+                            g.FillPath(&cbBg, &cbPath);
+                        }
+                        Gdiplus::Pen cbBorder(Gdiplus::Color(strokeAlpha + 8,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
                         g.DrawPath(&cbBorder, &cbPath);
 
-                        if (!blk.label.empty()) {
-                            Gdiplus::Pen sepPen(Gdiplus::Color(24, 255, 255, 255), 1.0f);
-                            g.DrawLine(&sepPen, 10.0f, by + 24.0f, fW - 10.0f, by + 24.0f);
-                        }
+                        Gdiplus::Pen sepPen(Gdiplus::Color(strokeAlpha,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
+                        g.DrawLine(&sepPen, 10.0f, by + 26.0f, fW - 10.0f, by + 26.0f);
+
+                        // Subtle Copy button on top-right of code block
+                        bool isCopied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == blk.raw_code);
+                        float btnW = isCopied ? 68.0f : 58.0f;
+                        float btnH = 19.0f;
+                        float btnX = fW - btnW - 10.0f;
+                        float btnY = by + 4.0f;
+
+                        Gdiplus::GraphicsPath btnPath;
+                        addRoundedPath(btnPath, btnX, btnY, btnW, btnH, 5.0f);
+                        Gdiplus::SolidBrush btnBg(isCopied
+                            ? Gdiplus::Color(55, 52, 211, 153)
+                            : Gdiplus::Color(22, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
+                        g.FillPath(&btnBg, &btnPath);
+
+                        LineIcons::draw(g, isCopied ? LineIcons::IconKind::Check : LineIcons::IconKind::Copy,
+                            btnX + 6.0f, btnY + 4.0f, 11.0f,
+                            isCopied ? Gdiplus::Color(255, 52, 211, 153) : toGdipColor(mutCol, 220), 1.35f);
+
+                        code_copy_hits.push_back({
+                            blk.raw_code,
+                            { (LONG)btnX, (LONG)btnY, (LONG)(btnX + btnW), (LONG)(btnY + btnH) }
+                        });
                         break;
                     }
                     case BlockKind::Table: {
-                        // Modern sleek table: subtle header bar + clean horizontal row hairlines only
-                        Gdiplus::Pen rowLine(Gdiplus::Color(32, 255, 255, 255), 1.0f);
-                        Gdiplus::Pen hdrLine(Gdiplus::Color(60, 255, 255, 255), 1.0f);
+                        Gdiplus::Pen rowLine(Gdiplus::Color(strokeAlpha,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
+                        Gdiplus::Pen hdrLine(Gdiplus::Color(strokeAlpha + 22,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
                         for (size_t rIdx = 0; rIdx < blk.table_rows.size(); ++rIdx) {
                             const auto& row = blk.table_rows[rIdx];
                             float ry = by + row.y;
@@ -1015,7 +1107,8 @@ namespace QpMarkdown {
                             if (row.is_header) {
                                 Gdiplus::GraphicsPath hdrPath;
                                 addRoundedPath(hdrPath, 0.0f, ry, fW - 1.0f, row.h, 6.0f);
-                                Gdiplus::SolidBrush hdrBg(Gdiplus::Color(18, 255, 255, 255));
+                                Gdiplus::SolidBrush hdrBg(Gdiplus::Color(18,
+                                    light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
                                 g.FillPath(&hdrBg, &hdrPath);
                                 g.DrawLine(&hdrLine, 0.0f, ry + row.h, fW - 1.0f, ry + row.h);
                             } else {
@@ -1032,7 +1125,8 @@ namespace QpMarkdown {
                         break;
                     }
                     case BlockKind::Divider: {
-                        Gdiplus::Pen hrPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
+                        Gdiplus::Pen hrPen(Gdiplus::Color(strokeAlpha + 8,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
                         g.DrawLine(&hrPen, 0.0f, by + 6.0f, fW, by + 6.0f);
                         break;
                     }
@@ -1046,11 +1140,9 @@ namespace QpMarkdown {
             int savedDC = SaveDC(dc);
             SetBkMode(dc, TRANSPARENT);
 
-            const COLORREF colWhite = RGB(238, 241, 248);
-            const COLORREF colMuted = RGB(158, 164, 180);
-            const COLORREF colCode  = RGB(222, 230, 245);
-            const COLORREF colAcc   = accColor;
-            const COLORREF colSoftAcc = blendColor(accColor, RGB(255, 255, 255), 95);
+            COLORREF colUserPillTxt = light ? RGB(20, 24, 34) : RGB(248, 250, 255);
+            COLORREF colCodeTxt = light ? RGB(30, 41, 59) : RGB(222, 230, 245);
+            COLORREF colCopied = RGB(52, 211, 153);
 
             HFONT activeFont = nullptr;
             COLORREF activeCol = CLR_INVALID;
@@ -1071,9 +1163,9 @@ namespace QpMarkdown {
                     for (const auto& seg : ln.segs) {
                         HFONT f = overrideFont ? overrideFont : fonts.pickFont(seg, headingLevel, forceBold);
                         if (seg.code) {
-                            drawTxt(f, colCode, baseX + seg.x + 4.0f, ly + 1.5f, seg.text);
+                            drawTxt(f, colCodeTxt, baseX + seg.x + 4.0f, ly + 1.5f, seg.text);
                         } else {
-                            COLORREF c = seg.link ? colSoftAcc : defaultCol;
+                            COLORREF c = seg.link ? softAccCol : defaultCol;
                             drawTxt(f, c, baseX + seg.x, ly + 1.0f, seg.text);
                         }
                     }
@@ -1086,46 +1178,53 @@ namespace QpMarkdown {
 
                 switch (blk.kind) {
                 case BlockKind::UserTurn:
-                    if (chatStyle == 0) {
+                    if (cfg.chat_style == 0) {
                         float px = std::max(2.0f, fW - blk.pill_w - 2.0f);
-                        drawLines(blk.lines, px + 14.0f, by + 8.0f, 0, false, RGB(248, 250, 255));
+                        drawLines(blk.lines, px + 14.0f, by + 8.0f, 0, false, colUserPillTxt);
+                    } else if (cfg.chat_style == 1) {
+                        drawLines(blk.lines, 14.0f, by + 3.0f, 0, true, softAccCol, fonts.promptBold);
                     } else {
-                        drawLines(blk.lines, 14.0f, by + 3.0f, 0, true, colSoftAcc, fonts.promptBold);
+                        drawLines(blk.lines, 4.0f, by + 2.0f, 0, true, softAccCol);
                     }
                     break;
 
                 case BlockKind::InfoNote:
-                    drawLines(blk.lines, 2.0f, by + 4.0f, 0, false, colMuted);
+                    drawLines(blk.lines, 2.0f, by + 4.0f, 0, false, mutCol);
                     break;
 
                 case BlockKind::Heading:
-                    drawLines(blk.lines, 0.0f, by, blk.level, true, (blk.level <= 2) ? colSoftAcc : colWhite);
+                    drawLines(blk.lines, 0.0f, by, blk.level, true, (blk.level <= 2) ? softAccCol : fgCol);
                     break;
 
                 case BlockKind::Paragraph:
-                    drawLines(blk.lines, 0.0f, by, 0, false, colWhite);
+                    drawLines(blk.lines, 0.0f, by, 0, false, fgCol);
                     break;
 
                 case BlockKind::ListItem:
-                    drawTxt(fonts.bold, colSoftAcc, static_cast<float>(blk.level) + 2.0f, by + 1.0f, blk.label);
-                    drawLines(blk.lines, blk.indent, by, 0, false, colWhite);
+                    drawTxt(fonts.bold, softAccCol, static_cast<float>(blk.level) + 2.0f, by + 1.0f, blk.label);
+                    drawLines(blk.lines, blk.indent, by, 0, false, fgCol);
                     break;
 
                 case BlockKind::Blockquote:
-                    drawLines(blk.lines, blk.indent, by + 3.0f, 0, false, colMuted);
+                    drawLines(blk.lines, blk.indent, by + 3.0f, 0, false, mutCol);
                     break;
 
                 case BlockKind::CodeBlock: {
-                    float codeY = by + 12.0f;
                     if (!blk.label.empty()) {
-                        drawTxt(fonts.smallBold, colMuted, 14.0f, by + 6.0f, blk.label);
-                        codeY = by + 30.0f;
+                        drawTxt(fonts.smallBold, mutCol, 14.0f, by + 5.0f, blk.label);
                     }
+                    bool isCopied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == blk.raw_code);
+                    float btnW = isCopied ? 68.0f : 58.0f;
+                    float btnX = fW - btnW - 10.0f;
+                    drawTxt(fonts.smallBold, isCopied ? colCopied : mutCol,
+                        btnX + 20.0f, by + 5.0f, isCopied ? L"Copied" : L"Copy");
+
+                    float codeY = by + 32.0f;
                     for (const auto& ln : blk.lines) {
                         float ly = codeY + ln.y;
                         if (ly + ln.h < -4.0f || ly > fH + 4.0f) continue;
                         if (!ln.segs.empty()) {
-                            drawTxt(fonts.code, colCode, 14.0f, ly + 1.0f, ln.segs[0].text);
+                            drawTxt(fonts.code, colCodeTxt, 14.0f, ly + 1.0f, ln.segs[0].text);
                         }
                     }
                     break;
@@ -1135,7 +1234,7 @@ namespace QpMarkdown {
                         float ry = by + row.y;
                         if (ry + row.h < -8.0f || ry > fH + 8.0f) continue;
                         float cx = 0.0f;
-                        COLORREF rowCol = row.is_header ? colSoftAcc : colWhite;
+                        COLORREF rowCol = row.is_header ? softAccCol : fgCol;
                         for (size_t cIdx = 0; cIdx < blk.col_widths.size(); ++cIdx) {
                             if (cIdx < row.cells.size()) {
                                 drawLines(row.cells[cIdx], cx + 8.0f, ry + 7.0f, 0, row.is_header, rowCol);
@@ -1164,7 +1263,10 @@ namespace QpMarkdown {
         float scrollY = -1.0f;
         COLORREF bg = 0;
         COLORREF acc = 0;
+        COLORREF txt = 0;
         int style = -1;
+        int codeStyle = -1;
+        std::wstring copiedSnip;
 
         ViewportCache() = default;
         ~ViewportCache() { destroy(); }
@@ -1191,13 +1293,16 @@ namespace QpMarkdown {
 
         void ensureRendered(HDC refDC, const DocumentLayout& layout,
                             int reqW, int reqH, float curScroll,
-                            COLORREF bgColor, COLORREF accColor, int chatStyle) {
+                            const AppConfig& cfg, const std::wstring& copiedCodeSnippet) {
             if (reqW <= 0 || reqH <= 0) return;
 
+            COLORREF effTxt = cfg.effectiveTextColor();
             if (dc && bmp && w == reqW && h == reqH &&
                 layoutVer == layout.version &&
                 std::abs(scrollY - curScroll) < 0.25f &&
-                bg == bgColor && acc == accColor && style == chatStyle) {
+                bg == cfg.bg_color && acc == cfg.accent_color && txt == effTxt &&
+                style == cfg.chat_style && codeStyle == cfg.chat_code_style &&
+                copiedSnip == copiedCodeSnippet) {
                 return;
             }
 
@@ -1210,12 +1315,15 @@ namespace QpMarkdown {
                 h = reqH;
             }
 
-            layout.drawToDC(dc, reqW, reqH, curScroll, bgColor, accColor, chatStyle);
+            layout.drawToDC(dc, reqW, reqH, curScroll, cfg, copiedCodeSnippet);
             layoutVer = layout.version;
             scrollY = curScroll;
-            bg = bgColor;
-            acc = accColor;
-            style = chatStyle;
+            bg = cfg.bg_color;
+            acc = cfg.accent_color;
+            txt = effTxt;
+            style = cfg.chat_style;
+            codeStyle = cfg.chat_code_style;
+            copiedSnip = copiedCodeSnippet;
         }
     };
 } // namespace QpMarkdown
@@ -1256,9 +1364,10 @@ public:
     std::vector<MenuAction> menu_items;
     RECT menu_box{};
 
-    // Hybrid Quick-Dock items
+    // Configurable Quick-Dock items
     struct DockAction {
         std::wstring label;
+        std::wstring action;
         LineIcons::IconKind icon;
         std::function<void()> fn;
         RECT rc{};
@@ -1271,6 +1380,7 @@ public:
     bool answer_open = false;
     std::wstring answer_title;
     std::wstring answer_body;
+    std::wstring copied_code_snippet;
     std::mutex answer_mtx;
     QpMarkdown::DocumentLayout md_layout;
     QpMarkdown::ViewportCache chat_cache;
@@ -1282,20 +1392,19 @@ public:
     RECT answer_scroll_track{};
     bool dragging_scrollbar = false;
 
-    // Persistent window backbuffer (eliminates per-frame HBITMAP allocation lag)
+    // Persistent window backbuffer
     HDC win_buf_dc = nullptr;
     HBITMAP win_buf_bmp = nullptr;
     HBITMAP win_buf_old = nullptr;
     int win_buf_w = 0;
     int win_buf_h = 0;
 
-    int current_header_h = 58;
-    float current_height = 58.0f;
-    float target_height = 58.0f;
+    int current_header_h = 56;
+    float current_height = 56.0f;
+    float target_height = 56.0f;
     float current_alpha = 0.0f;
     float sel_pill_y = 0.0f;
     bool sel_pill_init = false;
-    bool rgn_dirty = true;
     bool caret_visible = true;
     bool is_visible = false;
     bool dragging_candidate = false;
@@ -1315,9 +1424,11 @@ public:
         config = cfg;
         plugins = plugList;
         current_header_h = config->header_height;
-        current_height = (float)config->header_height;
-        target_height = (float)config->header_height;
-        buildDockActions();
+        rebuildDockActions();
+
+        int initialH = computeCollapsedHeight();
+        current_height = (float)initialH;
+        target_height = (float)initialH;
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -1327,33 +1438,42 @@ public:
         wc.lpszClassName = L"QuickPaletteWindowClass";
         RegisterClassExW(&wc);
 
-        int sx = GetSystemMetrics(SM_CXSCREEN);
-        int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - config->win_width) / 2;
-        int y = (sy * config->y_offset_percent) / 100;
+        int x = 0, y = 0;
+        computeAnchoredTopLeft(initialH, x, y);
 
         hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             wc.lpszClassName, L"QuickPalette",
             WS_POPUP,
-            x, y, config->win_width, config->header_height,
+            x, y, config->win_width, initialH,
             nullptr, nullptr, hInst, this
         );
         if (!hwnd) return false;
 
-        applyAppearance();
-
         ctx.config = config;
         ctx.main_hwnd = hwnd;
+        ctx.plugins = plugins;
         ctx.hide_palette = [this]() { hide(); };
         ctx.reload_config = [this]() {
             config->load();
             ShellUtils::setRunAtStartup(config->run_at_startup);
+            rebuildDockActions();
             applyAppearance();
             for (auto& p : *plugins) p->onConfigReload(ctx);
             updateQuery();
         };
         ctx.refresh_results = [this]() { updateQuery(); };
+        ctx.activate_chip = [this](const std::wstring& trig) {
+            for (auto& p : *plugins) {
+                if (auto ch = p->matchChip(trig)) {
+                    active_chip = ch;
+                    input_text.clear();
+                    caret_pos = sel_anchor = 0;
+                    updateQuery();
+                    return;
+                }
+            }
+        };
         ctx.show_answer_card = [this](const std::wstring& title, const std::wstring& body) {
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
@@ -1366,19 +1486,21 @@ public:
         };
 
         for (auto& p : *plugins) p->init(ctx);
+        applyAppearance();
         return true;
     }
 
     void applyAppearance() {
-        ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius);
+        ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius, config->bg_color);
         SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)config->opacity, LWA_COLORKEY | LWA_ALPHA);
-        int sx = GetSystemMetrics(SM_CXSCREEN);
-        int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - config->win_width) / 2;
-        int y = (sy * config->y_offset_percent) / 100;
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, (int)current_height, SWP_NOACTIVATE);
-        ShellUtils::applyRoundedRegion(hwnd, config->win_width, (int)current_height, config->corner_radius);
-        rgn_dirty = false;
+        // Never set a fixed-height HRGN that clips animated expansion; DWM rounds corners natively
+        ShellUtils::clearRoundedRegion(hwnd);
+
+        int hCur = std::max(config->header_height, (int)std::round(current_height));
+        int x = 0, y = 0;
+        computeAnchoredTopLeft(hCur, x, y);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, hCur, SWP_NOACTIVATE);
+
         md_layout.invalidate();
         chat_cache.invalidate();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1400,6 +1522,7 @@ public:
         dock_hover_idx = -1;
         sel_pill_init = false;
         current_ghost.clear();
+        copied_code_snippet.clear();
         menu_open = false;
         rename_mode = false;
         rename_target_path.clear();
@@ -1416,20 +1539,20 @@ public:
         }
 
         current_header_h = config->header_height;
-        int initialH = current_header_h + (isQuickDockVisible() ? (DOCK_H + 8) : 0);
+        int initialH = computeCollapsedHeight();
         current_height = (float)initialH;
         target_height = (float)initialH;
-        current_alpha = config->animations ? 0.0f : (float)config->opacity;
+        bool useFade = config->animations && config->anim_fade;
+        current_alpha = useFade ? 0.0f : (float)config->opacity;
 
-        int sx = GetSystemMetrics(SM_CXSCREEN);
-        int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - config->win_width) / 2;
-        int y = (sy * config->y_offset_percent) / 100;
+        int x = 0, y = 0;
+        computeAnchoredTopLeft(initialH, x, y);
 
+        ShellUtils::enableGlassEffect(hwnd, config->glass_blur, config->corner_radius, config->bg_color);
+        ShellUtils::clearRoundedRegion(hwnd);
         SetLayeredWindowAttributes(hwnd, RGB(1, 0, 1), (BYTE)current_alpha, LWA_COLORKEY | LWA_ALPHA);
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, initialH, SWP_NOACTIVATE | SWP_HIDEWINDOW);
-        ShellUtils::applyRoundedRegion(hwnd, config->win_width, initialH, config->corner_radius);
-        rgn_dirty = false;
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, initialH,
+            SWP_NOACTIVATE | SWP_HIDEWINDOW);
 
         is_visible = true;
         caret_visible = true;
@@ -1439,7 +1562,11 @@ public:
         SetFocus(hwnd);
 
         SetTimer(hwnd, TIMER_ANIM, 16, nullptr);
-        SetTimer(hwnd, TIMER_CARET, 530, nullptr);
+        if (config->caret_blink) {
+            SetTimer(hwnd, TIMER_CARET, 530, nullptr);
+        } else {
+            KillTimer(hwnd, TIMER_CARET);
+        }
     }
 
     void hide() {
@@ -1448,6 +1575,7 @@ public:
         rename_mode = false;
         dragging_scrollbar = false;
         sel_pill_init = false;
+        copied_code_snippet.clear();
         md_layout.invalidate();
         chat_cache.destroy();
         {
@@ -1480,7 +1608,10 @@ public:
         if (rename_mode) {
             current_header_h = computeHeaderHeight();
             target_height = (float)current_header_h;
-            if (!config->animations) { current_height = target_height; resizeToCurrentHeight(true); }
+            if (!config->animations || !config->anim_height) {
+                current_height = target_height;
+                resizeToCurrentHeight();
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
@@ -1567,25 +1698,31 @@ public:
     }
 
 private:
-    void buildDockActions() {
-        dock_actions.clear();
-        dock_actions.push_back({ L"Ask AI", LineIcons::IconKind::Sparkles, [this]() {
-            active_chip = ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
-            input_text.clear();
-            caret_pos = sel_anchor = 0;
-            updateQuery();
-        } });
-        dock_actions.push_back({ L"Calculator", LineIcons::IconKind::Calculator, [this]() {
-            hide();
-            ShellExecuteW(nullptr, L"open", L"calc.exe", nullptr, nullptr, SW_SHOWNORMAL);
-        } });
-        dock_actions.push_back({ L"Settings", LineIcons::IconKind::Gear, [this]() {
-            openSettingsDirectly();
-        } });
-        dock_actions.push_back({ L"Lock PC", LineIcons::IconKind::Lock, [this]() {
-            hide();
-            LockWorkStation();
-        } });
+    float animLerpFactor(float baseRate) const {
+        float speedScale = 0.55f + (std::clamp(config->anim_speed, 1, 10) - 1) * 0.16f;
+        return std::clamp(baseRate * speedScale, 0.12f, 0.92f);
+    }
+
+    int padOuter() const {
+        if (!config) return 12;
+        if (config->padding_mode == 0) return 8;
+        if (config->padding_mode == 2) return 18;
+        return 12;
+    }
+
+    int effectiveRowStep() const {
+        if (!config) return 48;
+        return config->row_height + std::clamp(config->row_gap, 0, 8);
+    }
+
+    bool isChatMode() const {
+        return active_chip.has_value() && active_chip->trigger == L"?";
+    }
+
+    bool isInputAtBottom() const {
+        if (!config) return false;
+        if (isChatMode()) return config->ai_input_pos == 1;
+        return config->search_box_pos == 1;
     }
 
     bool isQuickDockVisible() const {
@@ -1594,6 +1731,67 @@ private:
 
     bool isRecentChatsMode() const {
         return !results.empty() && results[0].category == L"Recent Chats";
+    }
+
+    int computeCollapsedHeight() const {
+        int h = current_header_h;
+        if (isQuickDockVisible()) h += DOCK_H + 8;
+        return h;
+    }
+
+    void computeAnchoredTopLeft(int winH, int& outX, int& outY) const {
+        int sx = GetSystemMetrics(SM_CXSCREEN);
+        int sy = GetSystemMetrics(SM_CYSCREEN);
+        outX = (sx - config->win_width) / 2;
+        int baseY = (sy * config->y_offset_percent) / 100;
+        if (isInputAtBottom()) {
+            // Anchor bottom near baseY + header_height so expanding upward keeps the bottom input steady
+            int bottomAnchor = std::min(sy - 16, baseY + config->header_height + 12);
+            outY = std::max(12, bottomAnchor - winH);
+        } else {
+            outY = baseY;
+        }
+    }
+
+    void executeDockActionItem(const DockAction& act) {
+        std::wstring low = toLower(AppConfig::trim(act.action));
+        if (low == L"internal:ask") {
+            if (ctx.activate_chip) ctx.activate_chip(L"?");
+            return;
+        }
+        if (low == L"internal:clipboard") {
+            if (ctx.activate_chip) ctx.activate_chip(L"cb");
+            return;
+        }
+        if (low == L"internal:settings") {
+            openSettingsDirectly();
+            return;
+        }
+        if (low == L"internal:lock") {
+            hide();
+            LockWorkStation();
+            return;
+        }
+        if (low == L"internal:quit") {
+            PostQuitMessage(0);
+            return;
+        }
+        hide();
+        ShellUtils::launchActionString(act.action);
+    }
+
+    void rebuildDockActions() {
+        dock_actions.clear();
+        if (!config) return;
+        for (const auto& item : config->dock_items) {
+            DockAction da;
+            da.label = item.label;
+            da.action = item.action;
+            da.icon = LineIcons::resolveForDockAction(item.label, item.action);
+            da.fn = [this, da]() { executeDockActionItem(da); };
+            dock_actions.push_back(std::move(da));
+        }
+        if (dock_selected_idx >= (int)dock_actions.size()) dock_selected_idx = 0;
     }
 
     void destroyBackbuffer() {
@@ -1665,6 +1863,7 @@ private:
         bool isWeb  = (item.category == L"Web");
         bool isCalc = (item.category == L"Calculator");
         bool isHist = (item.category == L"Recent Chats");
+        bool isClip = (item.category == L"Clipboard");
         bool realFile = ShellUtils::isRealFilePath(item.shell_path);
         bool isDir    = ShellUtils::isDirectoryPath(item.shell_path);
 
@@ -1675,6 +1874,18 @@ private:
             if (item.on_delete) {
                 auto delFn = item.on_delete;
                 menu_items.push_back({ L"Delete Chat", [this, delFn]() {
+                    menu_open = false;
+                    delFn();
+                } });
+            }
+        } else if (isClip) {
+            menu_items.push_back({ L"Paste Now", [this, item]() {
+                hide();
+                if (item.on_execute) item.on_execute();
+            } });
+            if (item.on_delete) {
+                auto delFn = item.on_delete;
+                menu_items.push_back({ L"Remove Clip", [this, delFn]() {
                     menu_open = false;
                     delFn();
                 } });
@@ -1722,7 +1933,7 @@ private:
             }
         }
 
-        if (!isHist && !item.id.empty() && item.id != L"calc:result" &&
+        if (!isHist && !isClip && !item.id.empty() && item.id != L"calc:result" &&
             item.id != L"fallback:web" && item.id != L"qa:ask") {
             std::wstring id = item.id;
             menu_items.push_back({ L"Hide from QuickPalette", [this, id]() {
@@ -1770,12 +1981,72 @@ private:
         if (ctx.reload_config) ctx.reload_config();
     }
 
-    float getRowTopY(int rowIndex) const {
-        float y = (float)current_header_h + 6.0f;
-        if (isQuickDockVisible()) y += (float)DOCK_H;
-        if (isRecentChatsMode())  y += (float)RECENT_HDR_H;
-        y += (float)(rowIndex * config->row_height);
-        return y;
+    // Computes body origin Y and each row's Y respecting Top/Bottom search box & Dock position
+    void computeLayoutMetrics(int winH, int& outHdrTopY, float& outBodyTopY,
+                              std::vector<float>& outRowYs, float& outDockY) const {
+        outRowYs.clear();
+        bool bottomBox = isInputAtBottom();
+        bool dockVis = isQuickDockVisible();
+        bool dockAbove = (config->dock_position == 1);
+        bool grouped = config->categorize_results || isRecentChatsMode();
+
+        if (bottomBox) {
+            outHdrTopY = std::max(0, winH - current_header_h);
+            float bodyBottomY = (float)outHdrTopY - 8.0f;
+            if (dockVis && !dockAbove) {
+                outDockY = bodyBottomY - (float)DOCK_H;
+                bodyBottomY = outDockY - 6.0f;
+            } else {
+                outDockY = 8.0f;
+            }
+
+            // Build rows bottom-up so index 0 sits closest to the bottom input box
+            int n = (int)results.size();
+            outRowYs.resize(n, 0.0f);
+            float curY = bodyBottomY - 4.0f;
+            int step = effectiveRowStep();
+
+            for (int i = 0; i < n; ++i) {
+                curY -= (float)step;
+                outRowYs[i] = curY;
+                if (grouped && i + 1 < n && results[i].category != results[i + 1].category) {
+                    curY -= (float)RECENT_HDR_H;
+                }
+            }
+            if (grouped && n > 0) {
+                curY -= (float)RECENT_HDR_H;
+            }
+            outBodyTopY = std::max(8.0f, curY);
+            if (dockVis && dockAbove) {
+                outDockY = outBodyTopY;
+                outBodyTopY += (float)(DOCK_H + 6);
+            }
+        } else {
+            outHdrTopY = 0;
+            float y = (float)current_header_h + 8.0f;
+            if (dockVis && dockAbove) {
+                outDockY = y;
+                y += (float)(DOCK_H + 6);
+            } else {
+                outDockY = y;
+            }
+
+            int step = effectiveRowStep();
+            std::wstring lastCat;
+            for (int i = 0; i < (int)results.size(); ++i) {
+                if (grouped && results[i].category != lastCat) {
+                    y += (float)RECENT_HDR_H;
+                    lastCat = results[i].category;
+                }
+                outRowYs.push_back(y);
+                y += (float)step;
+            }
+
+            if (dockVis && !dockAbove) {
+                outDockY = y + 2.0f;
+            }
+            outBodyTopY = (float)current_header_h + 8.0f;
+        }
     }
 
     void recalcTargetHeight() {
@@ -1794,15 +2065,15 @@ private:
         }
         if (isAns) {
             int sy = GetSystemMetrics(SM_CYSCREEN);
-            int topY = (sy * config->y_offset_percent) / 100;
-            int maxBodyH = std::clamp(sy - topY - current_header_h - 80, 240, 540);
+            int maxBodyH = std::clamp((sy * std::clamp(config->chat_max_height_pct, 35, 80)) / 100, 180, 620);
 
-            float contentW = std::max(160.0f, (float)config->win_width - 52.0f);
+            float contentW = std::max(160.0f, (float)config->win_width - (float)(padOuter() * 2 + 24));
             float baseFontPx = std::max(12.0f, (float)config->font_size - 2.0f);
 
             HDC hdc = GetDC(hwnd);
             if (hdc) {
-                md_layout.ensureBuilt(hdc, bodyCopy, contentW, baseFontPx, config->chat_style);
+                md_layout.ensureBuilt(hdc, bodyCopy, contentW, baseFontPx,
+                    config->font_family, config->chat_style, config->chat_line_spacing);
                 ReleaseDC(hwnd, hdc);
             }
 
@@ -1823,13 +2094,13 @@ private:
                 answer_auto_scroll = false;
             } else {
                 target_scroll = std::clamp(target_scroll, 0.0f, answer_max_scroll);
-                answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
+                if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
             target_height = (float)(current_header_h + viewH + 22);
-            if (!config->animations) {
+            if (!config->animations || !config->anim_height) {
                 current_height = target_height;
-                resizeToCurrentHeight(true);
+                resizeToCurrentHeight();
             }
             return;
         }
@@ -1839,9 +2110,17 @@ private:
         if (dockVis) h += DOCK_H + 8;
 
         if (!results.empty()) {
-            h += (dockVis ? 2 : 10);
-            if (isRecentChatsMode()) h += RECENT_HDR_H;
-            h += (int)results.size() * config->row_height;
+            h += (dockVis ? 4 : 12);
+            bool grouped = config->categorize_results || isRecentChatsMode();
+            int step = effectiveRowStep();
+            std::wstring lastCat;
+            for (const auto& r : results) {
+                if (grouped && r.category != lastCat) {
+                    h += RECENT_HDR_H;
+                    lastCat = r.category;
+                }
+                h += step;
+            }
             h += 10;
         }
 
@@ -1852,9 +2131,9 @@ private:
         }
 
         target_height = (float)h;
-        if (!config->animations) {
+        if (!config->animations || !config->anim_height) {
             current_height = target_height;
-            resizeToCurrentHeight(true);
+            resizeToCurrentHeight();
         }
     }
 
@@ -1928,20 +2207,24 @@ private:
             Gdiplus::Graphics g(hdc);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
+            std::wstring face = config->font_family.empty() ? L"Segoe UI" : config->font_family;
             float fInput = (float)config->font_size;
-            Gdiplus::FontFamily fontFam(L"Segoe UI");
+            Gdiplus::FontFamily fontFam(face.c_str());
             Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-            float cursorX = 50.0f;
-            if (active_chip.has_value()) {
+            bool hasChip = active_chip.has_value();
+            bool showSearch = config->show_search_icon && !(hasChip && config->chip_replaces_search_icon);
+            float cursorX = showSearch ? 50.0f : 22.0f;
+
+            if (hasChip) {
                 Gdiplus::RectF box;
                 g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
                 cursorX += (box.Width + 20.0f) + 10.0f;
             }
 
-            float rightReserve = answer_open ? 168.0f : 54.0f;
-            float availW = std::max(120.0f, (float)config->win_width - cursorX - rightReserve);
+            float rightReserve = (answer_open && config->chat_show_model) ? 168.0f : (config->show_settings_icon ? 52.0f : 20.0f);
+            float availW = std::max(100.0f, (float)config->win_width - cursorX - rightReserve);
             Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
             QpMarkdown::configureTypographicFormat(fmt);
 
@@ -1955,19 +2238,14 @@ private:
         return computedH;
     }
 
-    // Only rebuild Win32 HRGN when animation settles to prevent DWM blur stutter
-    void resizeToCurrentHeight(bool applyRgn) {
+    void resizeToCurrentHeight() {
         RECT rc;
         GetWindowRect(hwnd, &rc);
         int newH = std::max(config->header_height, (int)std::round(current_height));
-        SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, config->win_width, newH,
+        int x = 0, y = 0;
+        computeAnchoredTopLeft(newH, x, y);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, config->win_width, newH,
             SWP_NOACTIVATE | SWP_NOZORDER);
-        if (applyRgn) {
-            ShellUtils::applyRoundedRegion(hwnd, config->win_width, newH, config->corner_radius);
-            rgn_dirty = false;
-        } else {
-            rgn_dirty = true;
-        }
     }
 
     void executeSelected() {
@@ -1980,7 +2258,6 @@ private:
             return;
         }
 
-        // Hybrid Quick-Dock keyboard execution when input box is empty
         if (isQuickDockVisible() && input_text.empty() && results.empty()) {
             if (dock_selected_idx >= 0 && dock_selected_idx < (int)dock_actions.size()) {
                 auto fn = dock_actions[dock_selected_idx].fn;
@@ -1989,8 +2266,7 @@ private:
             return;
         }
 
-        // Ask / Chat Mode
-        if (active_chip.has_value() && active_chip->trigger == L"?") {
+        if (isChatMode()) {
             std::wstring trimmed = AppConfig::trim(input_text);
             if (!trimmed.empty()) {
                 if (!results.empty() && results[0].on_execute) {
@@ -2003,7 +2279,6 @@ private:
                 }
                 return;
             }
-            // Empty input & no open chat -> open the selected Recent Chat
             bool isAns = false;
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
@@ -2054,6 +2329,84 @@ private:
         QpMarkdown::addRoundedPath(path, x, y, w, h, r);
     }
 
+    void drawCaret(Gdiplus::Graphics& g, float cx, float cy, float lineH, BYTE acR, BYTE acG, BYTE acB) const {
+        if (!caret_visible || menu_open) return;
+        Gdiplus::Color cCol(255, acR, acG, acB);
+        if (config->caret_style == 0) {
+            Gdiplus::Pen pen(cCol, 1.8f);
+            g.DrawLine(&pen, cx, cy + 1.0f, cx, cy + lineH * 0.88f);
+        } else if (config->caret_style == 1) {
+            Gdiplus::SolidBrush br(cCol);
+            g.FillRectangle(&br, cx, cy + 1.0f, 3.0f, lineH * 0.88f);
+        } else if (config->caret_style == 2) {
+            Gdiplus::Pen pen(cCol, 2.0f);
+            g.DrawLine(&pen, cx, cy + lineH * 0.92f, cx + 8.0f, cy + lineH * 0.92f);
+        } else {
+            Gdiplus::SolidBrush br(Gdiplus::Color(90, acR, acG, acB));
+            g.FillRectangle(&br, cx, cy + 1.0f, 8.5f, lineH * 0.88f);
+            Gdiplus::Pen pen(cCol, 1.4f);
+            g.DrawLine(&pen, cx, cy + 1.0f, cx, cy + lineH * 0.88f);
+        }
+    }
+
+    // Draws a result title with optional substring highlight in accent color
+    void drawTitleWithMatch(Gdiplus::Graphics& g, const Gdiplus::Font& font,
+                              const std::wstring& title, float x, float y, float maxW, float boxH,
+                              bool singleLine, bool isLight, COLORREF fgCol, COLORREF accCol) const {
+        Gdiplus::StringFormat sf;
+        sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        if (singleLine) sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        Gdiplus::SolidBrush normBr(QpMarkdown::toGdipColor(fgCol, 255));
+        std::wstring qLow = toLower(AppConfig::trim(input_text));
+
+        if (!config->highlight_matches || qLow.empty() || active_chip.has_value()) {
+            g.DrawString(title.c_str(), -1, &font, Gdiplus::RectF(x, y, maxW, boxH), &sf, &normBr);
+            return;
+        }
+
+        std::wstring tLow = toLower(title);
+        size_t pos = tLow.find(qLow);
+        if (pos == std::wstring::npos || pos + qLow.size() > title.size()) {
+            g.DrawString(title.c_str(), -1, &font, Gdiplus::RectF(x, y, maxW, boxH), &sf, &normBr);
+            return;
+        }
+
+        Gdiplus::StringFormat typFmt(Gdiplus::StringFormat::GenericTypographic());
+        QpMarkdown::configureTypographicFormat(typFmt);
+
+        std::wstring pre = title.substr(0, pos);
+        std::wstring hit = title.substr(pos, qLow.size());
+        std::wstring suf = title.substr(pos + qLow.size());
+
+        float drawY = y;
+        if (singleLine) {
+            Gdiplus::RectF box;
+            g.MeasureString(title.c_str(), -1, &font, Gdiplus::PointF(0, 0), &typFmt, &box);
+            drawY = y + std::max(0.0f, (boxH - box.Height) * 0.5f);
+        }
+
+        COLORREF hiCol = isLight ? QpMarkdown::blendColor(accCol, RGB(0, 0, 0), 45)
+                                 : QpMarkdown::blendColor(accCol, RGB(255, 255, 255), 85);
+        Gdiplus::SolidBrush hiBr(QpMarkdown::toGdipColor(hiCol, 255));
+
+        float cx = x;
+        if (!pre.empty()) {
+            float w1 = measureTextW(g, font, typFmt, pre);
+            g.DrawString(pre.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, maxW, boxH), &sf, &normBr);
+            cx += w1;
+        }
+        if (!hit.empty()) {
+            float w2 = measureTextW(g, font, typFmt, hit);
+            g.DrawString(hit.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, std::max(10.0f, x + maxW - cx), boxH), &sf, &hiBr);
+            cx += w2;
+        }
+        if (!suf.empty() && cx < x + maxW - 4.0f) {
+            g.DrawString(suf.c_str(), -1, &font, Gdiplus::RectF(cx, drawY, std::max(10.0f, x + maxW - cx), boxH), &sf, &sf.GetTrimming() ? &normBr : &normBr);
+        }
+    }
+
     void paint(HDC hdc) {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -2074,25 +2427,32 @@ private:
             }
         }
 
+        int pad = padOuter();
         int hdrH = current_header_h;
-        RECT chatClipRc{ 0, 0, 0, 0 };
+        int hdrTopY = 0;
+        float bodyTopY = 0.0f;
+        float dockY = 0.0f;
+        std::vector<float> rowYs;
+        computeLayoutMetrics(h, hdrTopY, bodyTopY, rowYs, dockY);
 
+        RECT chatClipRc{ 0, 0, 0, 0 };
         if (isAns) {
-            int clipX = 20;
-            int clipY = hdrH + 10;
-            int clipW = std::max(140, w - 48);
+            int clipX = pad + 8;
+            int clipY = isInputAtBottom() ? 12 : (hdrH + 10);
+            int clipW = std::max(140, w - (pad * 2 + 24));
             int clipH = std::max(24, h - hdrH - 22);
             chatClipRc = { clipX, clipY, clipX + clipW, clipY + clipH };
 
             float baseMdFont = std::max(12.0f, (float)config->font_size - 2.0f);
-            md_layout.ensureBuilt(memDC, bCopy, (float)clipW, baseMdFont, config->chat_style);
+            md_layout.ensureBuilt(memDC, bCopy, (float)clipW, baseMdFont,
+                config->font_family, config->chat_style, config->chat_line_spacing);
             answer_content_h = std::max(44.0f, md_layout.total_height);
             answer_max_scroll = std::max(0.0f, answer_content_h - (float)clipH);
             target_scroll = std::clamp(target_scroll, 0.0f, answer_max_scroll);
             answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
 
             chat_cache.ensureRendered(memDC, md_layout, clipW, clipH,
-                answer_scroll, config->bg_color, config->accent_color, config->chat_style);
+                answer_scroll, *config, copied_code_snippet);
         }
 
         {
@@ -2100,12 +2460,14 @@ private:
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-            BYTE bgR = GetRValue(config->bg_color);
-            BYTE bgG = GetGValue(config->bg_color);
-            BYTE bgB = GetBValue(config->bg_color);
-            BYTE acR = GetRValue(config->accent_color);
-            BYTE acG = GetGValue(config->accent_color);
-            BYTE acB = GetBValue(config->accent_color);
+            bool isLight = config->isLightTheme();
+            COLORREF fgCol = config->effectiveTextColor();
+            COLORREF mutCol = config->effectiveMutedColor();
+            COLORREF softMutCol = isLight ? QpMarkdown::blendColor(mutCol, fgCol, 55)
+                                          : QpMarkdown::blendColor(mutCol, fgCol, 70);
+
+            BYTE bgR = GetRValue(config->bg_color), bgG = GetGValue(config->bg_color), bgB = GetBValue(config->bg_color);
+            BYTE acR = GetRValue(config->accent_color), acG = GetGValue(config->accent_color), acB = GetBValue(config->accent_color);
 
             Gdiplus::SolidBrush keyBrush(Gdiplus::Color(255, 1, 0, 1));
             g.FillRectangle(&keyBrush, 0, 0, w, h);
@@ -2115,14 +2477,21 @@ private:
             Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, bgR, bgG, bgB));
             g.FillPath(&bgBrush, &borderPath);
 
-            Gdiplus::Pen borderPen(Gdiplus::Color(55, 255, 255, 255), 1.0f);
-            g.DrawPath(&borderPen, &borderPath);
+            if (config->border_style == 1) {
+                Gdiplus::Pen borderPen(Gdiplus::Color(isLight ? 38 : 55,
+                    isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                g.DrawPath(&borderPen, &borderPath);
+            } else if (config->border_style == 2) {
+                Gdiplus::Pen borderPen(Gdiplus::Color(115, acR, acG, acB), 1.2f);
+                g.DrawPath(&borderPen, &borderPath);
+            }
 
+            std::wstring face = config->font_family.empty() ? L"Segoe UI" : config->font_family;
             float fInput = (float)config->font_size;
             float fTitle = std::max(12.0f, fInput - 1.5f);
             float fSub   = std::max(10.5f, fInput - 4.0f);
 
-            Gdiplus::FontFamily fontFam(L"Segoe UI");
+            Gdiplus::FontFamily fontFam(face.c_str());
             Gdiplus::Font inputFont(&fontFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::Font chipFont(&fontFam, std::max(11.0f, fInput - 3.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
             Gdiplus::Font titleFont(&fontFam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
@@ -2132,38 +2501,49 @@ private:
             Gdiplus::Font dockFont(&fontFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::Font menuFont(&fontFam, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-            Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 242, 244, 250));
-            Gdiplus::SolidBrush mutedBrush(Gdiplus::Color(255, 136, 142, 158));
-            Gdiplus::SolidBrush softBrush(Gdiplus::Color(255, 175, 182, 198));
-            Gdiplus::SolidBrush ghostBrush(Gdiplus::Color(145, 145, 150, 165));
+            Gdiplus::SolidBrush fgBrush(QpMarkdown::toGdipColor(fgCol, 255));
+            Gdiplus::SolidBrush mutedBrush(QpMarkdown::toGdipColor(mutCol, 255));
+            Gdiplus::SolidBrush softBrush(QpMarkdown::toGdipColor(softMutCol, 255));
+            Gdiplus::SolidBrush ghostBrush(QpMarkdown::toGdipColor(mutCol, 155));
+            Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 248, 250, 255));
+            Gdiplus::SolidBrush accBrush(Gdiplus::Color(255, acR, acG, acB));
 
             int baseHdrH = config->header_height;
-            float midY = baseHdrH / 2.0f;
+            float hdrCenterY = (float)hdrTopY + baseHdrH * 0.5f;
+            float textY = hdrCenterY - (fInput * 0.68f);
 
-            // Minimalist vector Search icon
-            LineIcons::draw(g, LineIcons::IconKind::Search, 20.0f, midY - 9.0f, 18.0f,
-                Gdiplus::Color(235, acR, acG, acB), 1.7f);
+            bool hasChip = active_chip.has_value();
+            bool showSearchIcon = config->show_search_icon && !(hasChip && config->chip_replaces_search_icon);
+            float cursorX = showSearchIcon ? 50.0f : (float)(pad + 10);
 
-            // Minimalist vector Gear icon on the right
-            gear_rect = { w - 44, (int)(midY - 15), w - 14, (int)(midY + 15) };
-            LineIcons::draw(g, LineIcons::IconKind::Gear, (float)gear_rect.left + 7.0f, midY - 8.5f, 17.0f,
-                Gdiplus::Color(185, 160, 168, 185), 1.4f);
+            if (showSearchIcon) {
+                LineIcons::draw(g, LineIcons::IconKind::Search, 20.0f, hdrCenterY - 9.0f, 18.0f,
+                    Gdiplus::Color(235, acR, acG, acB), 1.7f);
+            }
 
-            // Compact model pill in header when chat is active
-            float rightReserve = 52.0f;
-            if (isAns && !tCopy.empty()) {
+            gear_rect = { 0, 0, 0, 0 };
+            float rightReserve = (float)(pad + 8);
+            if (config->show_settings_icon) {
+                gear_rect = { w - 44, (int)(hdrCenterY - 15), w - 14, (int)(hdrCenterY + 15) };
+                LineIcons::draw(g, LineIcons::IconKind::Gear, (float)gear_rect.left + 7.0f, hdrCenterY - 8.5f, 17.0f,
+                    QpMarkdown::toGdipColor(mutCol, 215), 1.45f);
+                rightReserve = 52.0f;
+            }
+
+            if (isAns && config->chat_show_model && !tCopy.empty()) {
                 Gdiplus::RectF tagBox;
                 g.MeasureString(tCopy.c_str(), -1, &metaFont, Gdiplus::PointF(0, 0), &tagBox);
-                float tagW = std::min(160.0f, tagBox.Width + 16.0f);
+                float tagW = std::min(165.0f, tagBox.Width + 16.0f);
                 float tagH = 22.0f;
-                float tagX = (float)gear_rect.left - tagW - 8.0f;
-                float tagY = midY - tagH / 2.0f;
+                float anchorRight = config->show_settings_icon ? ((float)gear_rect.left - 8.0f) : ((float)w - (float)pad - 4.0f);
+                float tagX = anchorRight - tagW;
+                float tagY = hdrCenterY - tagH * 0.5f;
 
                 Gdiplus::GraphicsPath tagPath;
                 addRoundedRect(tagPath, tagX, tagY, tagW, tagH, 6.0f);
-                Gdiplus::SolidBrush tagBg(Gdiplus::Color(16, 255, 255, 255));
+                Gdiplus::SolidBrush tagBg(Gdiplus::Color(18, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
                 g.FillPath(&tagBg, &tagPath);
-                Gdiplus::Pen tagPen(Gdiplus::Color(35, 255, 255, 255), 1.0f);
+                Gdiplus::Pen tagPen(Gdiplus::Color(35, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
                 g.DrawPath(&tagPen, &tagPath);
 
                 Gdiplus::StringFormat tagSf;
@@ -2177,27 +2557,56 @@ private:
                 rightReserve = (float)w - tagX + 10.0f;
             }
 
-            float cursorX = 50.0f;
-            float textY = midY - (fInput * 0.68f);
-
-            if (active_chip.has_value()) {
+            if (hasChip) {
                 Gdiplus::RectF box;
                 g.MeasureString(active_chip->label.c_str(), -1, &chipFont, Gdiplus::PointF(0, 0), &box);
                 float chipW = box.Width + 20.0f;
                 float chipH = 26.0f;
-                float chipY = (baseHdrH - chipH) / 2.0f;
+                float chipY = (float)hdrTopY + (baseHdrH - chipH) * 0.5f;
 
-                Gdiplus::GraphicsPath chipPath;
-                addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
-                Gdiplus::SolidBrush chipBg(Gdiplus::Color(
-                    225, GetRValue(active_chip->color), GetGValue(active_chip->color), GetBValue(active_chip->color)));
-                g.FillPath(&chipBg, &chipPath);
-
-                Gdiplus::StringFormat cSf;
-                cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                g.DrawString(active_chip->label.c_str(), -1, &chipFont,
-                    Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &whiteBrush);
+                BYTE cr = GetRValue(active_chip->color), cg = GetGValue(active_chip->color), cb = GetBValue(active_chip->color);
+                if (config->chip_style == 0) {
+                    Gdiplus::GraphicsPath chipPath;
+                    addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
+                    Gdiplus::SolidBrush chipBg(Gdiplus::Color(230, cr, cg, cb));
+                    g.FillPath(&chipBg, &chipPath);
+                    Gdiplus::StringFormat cSf;
+                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(active_chip->label.c_str(), -1, &chipFont,
+                        Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &whiteBrush);
+                } else if (config->chip_style == 1) {
+                    Gdiplus::GraphicsPath chipPath;
+                    addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
+                    Gdiplus::SolidBrush chipBg(Gdiplus::Color(48, cr, cg, cb));
+                    Gdiplus::Pen chipPen(Gdiplus::Color(115, cr, cg, cb), 1.0f);
+                    g.FillPath(&chipBg, &chipPath);
+                    g.DrawPath(&chipPen, &chipPath);
+                    Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
+                    Gdiplus::StringFormat cSf;
+                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(active_chip->label.c_str(), -1, &chipFont,
+                        Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
+                } else if (config->chip_style == 2) {
+                    Gdiplus::GraphicsPath chipPath;
+                    addRoundedRect(chipPath, cursorX, chipY, chipW, chipH, 8.0f);
+                    Gdiplus::Pen chipPen(Gdiplus::Color(175, cr, cg, cb), 1.2f);
+                    g.DrawPath(&chipPen, &chipPath);
+                    Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
+                    Gdiplus::StringFormat cSf;
+                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(active_chip->label.c_str(), -1, &chipFont,
+                        Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
+                } else {
+                    Gdiplus::SolidBrush cTxt(Gdiplus::Color(255, cr, cg, cb));
+                    Gdiplus::StringFormat cSf;
+                    cSf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    cSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(active_chip->label.c_str(), -1, &chipFont,
+                        Gdiplus::RectF(cursorX, chipY, chipW, chipH), &cSf, &cTxt);
+                }
 
                 cursorX += chipW + 10.0f;
             }
@@ -2206,13 +2615,15 @@ private:
             QpMarkdown::configureTypographicFormat(fmt);
             float availW = std::max(100.0f, (float)w - cursorX - rightReserve);
 
-            if (input_text.empty() && !active_chip.has_value()) {
-                g.DrawString(L"Search or type ? to ask...", -1, &inputFont,
-                    Gdiplus::RectF(cursorX, textY, availW, fInput * 1.5f), &fmt, &mutedBrush);
-                if (caret_visible && !menu_open) {
-                    Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
-                    g.DrawLine(&caretPen, cursorX, textY + 1.0f, cursorX, textY + fInput * 1.25f);
+            if (input_text.empty() && !hasChip) {
+                if (config->show_placeholder) {
+                    std::wstring ph = config->placeholder_text.empty()
+                        ? L"Search or type ? to ask..."
+                        : config->placeholder_text;
+                    g.DrawString(ph.c_str(), -1, &inputFont,
+                        Gdiplus::RectF(cursorX, textY, availW, fInput * 1.5f), &fmt, &mutedBrush);
                 }
+                drawCaret(g, cursorX, textY, fInput * 1.4f, acR, acG, acB);
             } else {
                 float lineH = fInput * 1.4f;
                 auto lines = wrapInputLines(g, inputFont, fmt, input_text, availW);
@@ -2238,7 +2649,7 @@ private:
 
                     if (!ln.text.empty()) {
                         g.DrawString(ln.text.c_str(), -1, &inputFont,
-                            Gdiplus::RectF(cursorX, curY, availW + 20.0f, lineH + 8.0f), &fmt, &whiteBrush);
+                            Gdiplus::RectF(cursorX, curY, availW + 20.0f, lineH + 8.0f), &fmt, &fgBrush);
                     }
 
                     if (caret_pos >= lnStart && caret_pos <= lnEnd) {
@@ -2249,11 +2660,14 @@ private:
                     if (i + 1 < lines.size()) curY += lineH;
                 }
 
-                if (input_text.empty() && active_chip.has_value() && active_chip->trigger == L"?") {
-                    const wchar_t* ph = isAns ? L"Ask a follow-up..." : L"Type to start a new chat...";
-                    g.DrawString(ph, -1, &inputFont,
-                        Gdiplus::RectF(cursorX + 4.0f, textY, availW, lineH + 8.0f), &fmt, &mutedBrush);
-                } else if (!current_ghost.empty() && !isAns && lines.size() == 1 && caret_pos == input_text.size() && !hasSelection()) {
+                if (input_text.empty() && hasChip && active_chip->trigger == L"?") {
+                    if (config->show_placeholder) {
+                        const wchar_t* ph = isAns ? L"Ask a follow-up..." : L"Type to start a new chat...";
+                        g.DrawString(ph, -1, &inputFont,
+                            Gdiplus::RectF(cursorX + 4.0f, textY, availW, lineH + 8.0f), &fmt, &mutedBrush);
+                    }
+                } else if (!current_ghost.empty() && !isAns && lines.size() == 1 &&
+                           caret_pos == input_text.size() && !hasSelection() && config->show_placeholder) {
                     float lastW = measureTextW(g, inputFont, fmt, lines[0].text);
                     float ghostW = measureTextW(g, inputFont, fmt, current_ghost);
                     if (lastW + ghostW <= availW) {
@@ -2262,73 +2676,84 @@ private:
                     }
                 }
 
-                if (caret_visible && !menu_open) {
-                    Gdiplus::Pen caretPen(Gdiplus::Color(255, acR, acG, acB), 1.8f);
-                    g.DrawLine(&caretPen, caretDrawX, caretDrawY + 1.0f, caretDrawX, caretDrawY + fInput * 1.25f);
-                }
+                drawCaret(g, caretDrawX, caretDrawY, lineH, acR, acG, acB);
             }
 
-            // Ultra-subtle hairline separating header only when body content is visible
+            // Divider between search box and body
             bool hasBody = isAns || isQuickDockVisible() || !results.empty();
-            if (hasBody) {
-                Gdiplus::Pen divPen(Gdiplus::Color(24, 255, 255, 255), 1.0f);
-                g.DrawLine(&divPen, 16, hdrH, w - 16, hdrH);
+            if (hasBody && config->header_divider > 0) {
+                float divY = isInputAtBottom() ? (float)hdrTopY : (float)hdrH;
+                float inset = (config->header_divider == 2) ? 0.0f : (float)(pad + 4);
+                Gdiplus::Pen divPen(Gdiplus::Color(isLight ? 26 : 24,
+                    isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                g.DrawLine(&divPen, inset, divY, (float)w - inset, divY);
             }
 
             row_rects.clear();
             answer_scroll_track = { 0, 0, 0, 0 };
 
-            // Hybrid Quick-Dock horizontal action pills
+            // Configurable Quick-Dock
             if (isQuickDockVisible()) {
-                float dx = 16.0f;
-                float dy = (float)hdrH + 10.0f;
+                float dx = (float)(pad + 4);
                 float chipH = 30.0f;
                 bool keyboardOnDock = input_text.empty() && results.empty();
 
                 for (int i = 0; i < (int)dock_actions.size(); ++i) {
                     auto& act = dock_actions[i];
-                    Gdiplus::RectF lblBox;
-                    g.MeasureString(act.label.c_str(), -1, &dockFont, Gdiplus::PointF(0, 0), &lblBox);
-                    float chipW = std::round(lblBox.Width) + 38.0f;
-                    if (dx + chipW > (float)w - 16.0f) {
+                    bool iconOnly = (config->dock_style == 2);
+                    float chipW = 34.0f;
+                    if (!iconOnly) {
+                        Gdiplus::RectF lblBox;
+                        g.MeasureString(act.label.c_str(), -1, &dockFont, Gdiplus::PointF(0, 0), &lblBox);
+                        chipW = std::round(lblBox.Width) + 38.0f;
+                    }
+                    if (dx + chipW > (float)w - (float)(pad + 4)) {
                         act.rc = { 0, 0, 0, 0 };
                         continue;
                     }
-                    act.rc = { (LONG)dx, (LONG)dy, (LONG)(dx + chipW), (LONG)(dy + chipH) };
+                    act.rc = { (LONG)dx, (LONG)dockY, (LONG)(dx + chipW), (LONG)(dockY + chipH) };
 
                     bool active = (keyboardOnDock && i == dock_selected_idx) || (i == dock_hover_idx);
-                    Gdiplus::GraphicsPath cp;
-                    addRoundedRect(cp, dx, dy, chipW, chipH, 15.0f);
-                    if (active) {
-                        Gdiplus::SolidBrush cBg(Gdiplus::Color(55, acR, acG, acB));
-                        g.FillPath(&cBg, &cp);
-                        Gdiplus::Pen cPen(Gdiplus::Color(115, acR, acG, acB), 1.0f);
-                        g.DrawPath(&cPen, &cp);
-                    } else {
-                        Gdiplus::SolidBrush cBg(Gdiplus::Color(14, 255, 255, 255));
-                        g.FillPath(&cBg, &cp);
-                        Gdiplus::Pen cPen(Gdiplus::Color(28, 255, 255, 255), 1.0f);
-                        g.DrawPath(&cPen, &cp);
+                    if (config->dock_style != 1) {
+                        Gdiplus::GraphicsPath cp;
+                        addRoundedRect(cp, dx, dockY, chipW, chipH, 15.0f);
+                        if (active) {
+                            Gdiplus::SolidBrush cBg(Gdiplus::Color(55, acR, acG, acB));
+                            Gdiplus::Pen cPen(Gdiplus::Color(115, acR, acG, acB), 1.0f);
+                            g.FillPath(&cBg, &cp);
+                            g.DrawPath(&cPen, &cp);
+                        } else if (config->dock_style == 0) {
+                            Gdiplus::SolidBrush cBg(Gdiplus::Color(14, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                            Gdiplus::Pen cPen(Gdiplus::Color(28, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                            g.FillPath(&cBg, &cp);
+                            g.DrawPath(&cPen, &cp);
+                        }
+                    } else if (active) {
+                        Gdiplus::SolidBrush barBr(Gdiplus::Color(220, acR, acG, acB));
+                        g.FillRectangle(&barBr, dx + 6.0f, dockY + chipH - 2.0f, chipW - 12.0f, 2.0f);
                     }
 
                     Gdiplus::Color icCol = active
                         ? Gdiplus::Color(255, acR, acG, acB)
-                        : Gdiplus::Color(210, 185, 192, 208);
-                    LineIcons::draw(g, act.icon, dx + 11.0f, dy + 8.0f, 14.0f, icCol, 1.4f);
+                        : QpMarkdown::toGdipColor(softMutCol, 225);
 
-                    Gdiplus::StringFormat dSf;
-                    dSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    g.DrawString(act.label.c_str(), -1, &dockFont,
-                        Gdiplus::RectF(dx + 29.0f, dy, chipW - 34.0f, chipH), &dSf, &whiteBrush);
+                    if (iconOnly) {
+                        LineIcons::draw(g, act.icon, dx + (chipW - 15.0f) * 0.5f, dockY + 7.5f, 15.0f, icCol, 1.45f);
+                    } else {
+                        LineIcons::draw(g, act.icon, dx + 11.0f, dockY + 8.0f, 14.0f, icCol, 1.4f);
+                        Gdiplus::StringFormat dSf;
+                        dSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        g.DrawString(act.label.c_str(), -1, &dockFont,
+                            Gdiplus::RectF(dx + 29.0f, dockY, chipW - 34.0f, chipH), &dSf, &fgBrush);
+                    }
 
                     dx += chipW + 8.0f;
                 }
             }
 
             if (isAns) {
-                // Thin minimal scrollbar on the far right edge
-                if (answer_max_scroll > 1.0f && answer_content_h > 1.0f) {
-                    float trackX = (float)w - 11.0f;
+                if (config->chat_scrollbar_style != 2 && answer_max_scroll > 1.0f && answer_content_h > 1.0f) {
+                    float trackX = (float)w - (float)pad - 2.0f;
                     float trackY = (float)chatClipRc.top;
                     float trackH = (float)(chatClipRc.bottom - chatClipRc.top);
                     answer_scroll_track = { (LONG)(trackX - 8.0f), (LONG)trackY, (LONG)(trackX + 10.0f), (LONG)(trackY + trackH) };
@@ -2337,120 +2762,160 @@ private:
                     float ratio = std::clamp(answer_scroll / answer_max_scroll, 0.0f, 1.0f);
                     float thumbY = trackY + ratio * (trackH - thumbH);
 
-                    Gdiplus::SolidBrush thumbBr(Gdiplus::Color(dragging_scrollbar ? 210 : 115, acR, acG, acB));
+                    int thumbAlpha = (config->chat_scrollbar_style == 1 && !dragging_scrollbar) ? 55 : (dragging_scrollbar ? 220 : 120);
+                    Gdiplus::SolidBrush thumbBr(Gdiplus::Color(thumbAlpha, acR, acG, acB));
                     Gdiplus::GraphicsPath thumbPath;
                     addRoundedRect(thumbPath, trackX, thumbY, 4.0f, thumbH, 2.0f);
                     g.FillPath(&thumbBr, &thumbPath);
                 }
-            } else if (!results.empty()) {
-                float y = (float)hdrH + (isQuickDockVisible() ? (float)(DOCK_H + 6) : 8.0f);
+            } else if (!results.empty() && !rowYs.empty()) {
                 int rowH = config->row_height;
-                float pillRadius = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
+                float pillRadius = std::min((float)config->item_radius, (float)rowH * 0.45f);
                 bool recentMode = isRecentChatsMode();
+                bool grouped = config->categorize_results || recentMode;
 
-                if (recentMode) {
-                    g.DrawString(L"RECENT CHATS", -1, &catFont, Gdiplus::PointF(22.0f, y + 4.0f), &mutedBrush);
-                    y += (float)RECENT_HDR_H;
+                // Category / Recent Chats headers
+                if (grouped) {
+                    std::wstring lastCat;
+                    for (int i = 0; i < (int)results.size(); ++i) {
+                        if (results[i].category != lastCat) {
+                            std::wstring catUpper = results[i].category;
+                            for (auto& c : catUpper) c = (wchar_t)towupper(c);
+                            float hdrLabelY = rowYs[i] - (float)RECENT_HDR_H + 3.0f;
+                            g.DrawString(catUpper.c_str(), -1, &catFont,
+                                Gdiplus::PointF((float)(pad + 10), hdrLabelY), &mutedBrush);
+                            lastCat = results[i].category;
+                        }
+                    }
                 }
 
-                // Snap floating selection pill on first paint
-                float targetPillY = y + (float)(selected_idx * rowH);
-                if (!sel_pill_init || !config->animations) {
+                float targetPillY = rowYs[std::clamp(selected_idx, 0, (int)rowYs.size() - 1)];
+                if (!sel_pill_init || !config->animations || !config->anim_selection) {
                     sel_pill_y = targetPillY;
                     sel_pill_init = true;
                 }
 
-                // Draw smooth sliding floating selection pill behind the active row
-                COLORREF pillTint = (recentMode || (active_chip.has_value() && active_chip->trigger == L"?"))
+                COLORREF pillTint = (recentMode || (hasChip && active_chip->trigger == L"?"))
                     ? RGB(167, 139, 250)
                     : config->accent_color;
                 BYTE pr = GetRValue(pillTint), pg = GetGValue(pillTint), pb = GetBValue(pillTint);
 
-                Gdiplus::RectF pillBox(12.0f, sel_pill_y + 2.0f, (float)w - 24.0f, (float)rowH - 4.0f);
-                Gdiplus::GraphicsPath selPath;
-                addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
-                Gdiplus::SolidBrush selBg(Gdiplus::Color(48, pr, pg, pb));
-                g.FillPath(&selBg, &selPath);
-                Gdiplus::Pen selBorder(Gdiplus::Color(92, pr, pg, pb), 1.0f);
-                g.DrawPath(&selBorder, &selPath);
+                float rowLeft = (float)pad;
+                float rowW = std::max(120.0f, (float)w - (float)(pad * 2));
+                Gdiplus::RectF pillBox(rowLeft, sel_pill_y, rowW, (float)rowH);
 
-                Gdiplus::StringFormat trimSf;
-                trimSf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-                trimSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                if (config->selection_style == 0) {
+                    // 0: Floating Pill
+                    Gdiplus::GraphicsPath selPath;
+                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                    Gdiplus::SolidBrush selBg(Gdiplus::Color(48, pr, pg, pb));
+                    Gdiplus::Pen selBorder(Gdiplus::Color(95, pr, pg, pb), 1.0f);
+                    g.FillPath(&selBg, &selPath);
+                    g.DrawPath(&selBorder, &selPath);
+                } else if (config->selection_style == 1) {
+                    // 1: Soft Tinted Row
+                    Gdiplus::GraphicsPath selPath;
+                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                    Gdiplus::SolidBrush selBg(Gdiplus::Color(36, pr, pg, pb));
+                    g.FillPath(&selBg, &selPath);
+                } else if (config->selection_style == 2) {
+                    // 2: Thin Outline
+                    Gdiplus::GraphicsPath selPath;
+                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                    Gdiplus::Pen selPen(Gdiplus::Color(145, pr, pg, pb), 1.2f);
+                    g.DrawPath(&selPen, &selPath);
+                } else if (config->selection_style == 3) {
+                    // 3: Left Accent Stripe
+                    Gdiplus::GraphicsPath barPath;
+                    addRoundedRect(barPath, pillBox.X + 2.0f, pillBox.Y + 6.0f, 3.5f, pillBox.Height - 12.0f, 1.7f);
+                    Gdiplus::SolidBrush barBr(Gdiplus::Color(240, pr, pg, pb));
+                    g.FillPath(&barBr, &barPath);
+                }
 
                 Gdiplus::StringFormat rightSf;
                 rightSf.SetAlignment(Gdiplus::StringAlignmentFar);
                 rightSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                 rightSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
+                float iconSz = (float)std::clamp(config->icon_size, 12, 22);
+                bool showIcons = (config->icon_mode != 3);
+
                 for (int i = 0; i < (int)results.size(); ++i) {
                     const auto& item = results[i];
-                    Gdiplus::RectF rowBox(12.0f, y + 2.0f, (float)w - 24.0f, (float)rowH - 4.0f);
+                    Gdiplus::RectF rowBox(rowLeft, rowYs[i], rowW, (float)rowH);
                     row_rects.push_back({ i, { (LONG)rowBox.X, (LONG)rowBox.Y, (LONG)(rowBox.X + rowBox.Width), (LONG)(rowBox.Y + rowBox.Height) } });
 
                     bool sel = (i == selected_idx);
+                    float leftCursor = rowBox.X + 12.0f;
 
-                    // Minimalist Lucide-style vector line icon on the left
-                    LineIcons::IconKind iconKind = LineIcons::resolve(item.category, item.badge, item.title, item.shell_path);
-                    float iconSz = 16.5f;
-                    float iconX = rowBox.X + 16.0f;
-                    float iconY = rowBox.Y + (rowBox.Height - iconSz) / 2.0f;
-                    Gdiplus::Color iconCol = sel
-                        ? Gdiplus::Color(255, 240, 244, 252)
-                        : Gdiplus::Color(195, 165, 172, 190);
-                    LineIcons::draw(g, iconKind, iconX, iconY, iconSz, iconCol, 1.45f);
+                    if (config->show_quick_numbers && i < 9) {
+                        std::wstring numStr = std::to_wstring(i + 1);
+                        g.DrawString(numStr.c_str(), -1, &metaFont,
+                            Gdiplus::RectF(leftCursor, rowBox.Y, 16.0f, rowBox.Height), &rightSf, &mutedBrush);
+                        leftCursor += 20.0f;
+                    }
 
-                    // Right-aligned quiet label + subtle arrow on selected row
-                    std::wstring rightText = recentMode
-                        ? item.subtitle
-                        : LineIcons::friendlyTypeLabel(item.category, item.badge);
+                    if (showIcons) {
+                        Gdiplus::Color icCol = (config->icon_tint == 1)
+                            ? Gdiplus::Color(sel ? 255 : 210, acR, acG, acB)
+                            : (sel ? QpMarkdown::toGdipColor(fgCol, 255) : QpMarkdown::toGdipColor(softMutCol, 210));
+                        LineIcons::drawForItem(g, *config, item.category, item.badge, item.title, item.shell_path,
+                            leftCursor, rowBox.Y + ((float)rowH - iconSz) * 0.5f, iconSz, icCol, 1.45f);
+                        leftCursor += iconSz + 12.0f;
+                    }
 
-                    float rightMargin = 14.0f;
-                    if (sel) {
+                    std::wstring rightText;
+                    if (recentMode) {
+                        rightText = item.subtitle;
+                    } else if (config->show_type_labels) {
+                        rightText = LineIcons::friendlyTypeLabel(item.category, item.badge);
+                    }
+
+                    float rightMargin = 12.0f;
+                    if (sel && config->show_selection_arrow) {
                         LineIcons::draw(g, LineIcons::IconKind::ArrowRight,
-                            rowBox.X + rowBox.Width - 28.0f, rowBox.Y + (rowBox.Height - 13.0f) / 2.0f,
+                            rowBox.X + rowBox.Width - 26.0f, rowBox.Y + ((float)rowH - 13.0f) * 0.5f,
                             13.0f, Gdiplus::Color(225, pr, pg, pb), 1.5f);
-                        rightMargin = 34.0f;
+                        rightMargin = 32.0f;
                     }
 
                     float rightLabelW = 0.0f;
                     if (!rightText.empty()) {
                         Gdiplus::RectF rBox;
                         g.MeasureString(rightText.c_str(), -1, &metaFont, Gdiplus::PointF(0, 0), &rBox);
-                        rightLabelW = std::min(160.0f, rBox.Width + 10.0f);
+                        rightLabelW = std::min(165.0f, rBox.Width + 8.0f);
                         g.DrawString(rightText.c_str(), -1, &metaFont,
                             Gdiplus::RectF(rowBox.X + rowBox.Width - rightMargin - rightLabelW, rowBox.Y,
                                 rightLabelW, rowBox.Height),
                             &rightSf, sel ? &softBrush : &mutedBrush);
                     }
 
-                    float textLeft = rowBox.X + 46.0f;
-                    float textMaxW = std::max(80.0f, rowBox.Width - 46.0f - rightMargin - rightLabelW - 12.0f);
+                    float textMaxW = std::max(70.0f, rowBox.X + rowBox.Width - leftCursor - rightMargin - rightLabelW - 10.0f);
+                    bool showTwoLines = (!recentMode && config->show_subtitles && !item.subtitle.empty());
 
-                    bool showTwoLines = (!recentMode && !item.subtitle.empty());
                     if (!showTwoLines) {
-                        Gdiplus::StringFormat cTrim(&trimSf);
-                        cTrim.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                        g.DrawString(item.title.c_str(), -1, &titleFont,
-                            Gdiplus::RectF(textLeft, rowBox.Y, textMaxW, rowBox.Height), &cTrim, &whiteBrush);
+                        drawTitleWithMatch(g, titleFont, item.title, leftCursor, rowBox.Y, textMaxW, rowBox.Height,
+                            true, isLight, sel && config->selection_style == 4 ? softAccCol : fgCol, config->accent_color);
                     } else {
-                        g.DrawString(item.title.c_str(), -1, &titleFont,
-                            Gdiplus::RectF(textLeft, rowBox.Y + rowBox.Height * 0.10f, textMaxW, fTitle * 1.4f),
-                            &trimSf, &whiteBrush);
-                        g.DrawString(item.subtitle.c_str(), -1, &subFont,
-                            Gdiplus::RectF(textLeft, rowBox.Y + rowBox.Height * 0.54f, textMaxW, fSub * 1.4f),
-                            &trimSf, &mutedBrush);
-                    }
+                        drawTitleWithMatch(g, titleFont, item.title, leftCursor, rowBox.Y + rowBox.Height * 0.08f,
+                            textMaxW, fTitle * 1.38f, false, isLight,
+                            sel && config->selection_style == 4 ? softAccCol : fgCol, config->accent_color);
 
-                    y += (float)rowH;
+                        Gdiplus::StringFormat subSf;
+                        subSf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                        subSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                        g.DrawString(item.subtitle.c_str(), -1, &subFont,
+                            Gdiplus::RectF(leftCursor, rowBox.Y + rowBox.Height * 0.53f, textMaxW, fSub * 1.38f),
+                            &subSf, &mutedBrush);
+                    }
                 }
             }
 
             // Integrated Themed Context Menu Overlay
             if (menu_open && !menu_items.empty()) {
                 int mH = (int)menu_items.size() * MENU_ITEM_H + 12;
-                int mX = w - MENU_W - 18;
-                int mY = hdrH + 8;
+                int mX = w - MENU_W - pad - 4;
+                int mY = isInputAtBottom() ? std::max(8, hdrTopY - mH - 8) : (hdrH + 8);
 
                 for (const auto& rr : row_rects) {
                     if (rr.result_idx == selected_idx) {
@@ -2458,26 +2923,22 @@ private:
                         break;
                     }
                 }
-                if (mY + mH > h - 8) {
-                    mY = std::max(hdrH + 8, h - mH - 8);
-                }
-
+                mY = std::clamp(mY, 8, std::max(8, h - mH - 8));
                 menu_box = { mX, mY, mX + MENU_W, mY + mH };
 
-                Gdiplus::SolidBrush dimBr(Gdiplus::Color(65, 0, 0, 0));
-                g.FillRectangle(&dimBr, 0, hdrH + 1, w, h - hdrH - 1);
+                Gdiplus::SolidBrush dimBr(Gdiplus::Color(60, 0, 0, 0));
+                g.FillRectangle(&dimBr, 0, 0, w, h);
 
-                float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius));
+                float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
                 Gdiplus::GraphicsPath mPath;
                 addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
 
-                BYTE mR = (BYTE)std::min(255, (int)bgR + 12);
-                BYTE mG = (BYTE)std::min(255, (int)bgG + 12);
-                BYTE mB = (BYTE)std::min(255, (int)bgB + 14);
-                Gdiplus::SolidBrush mBg(Gdiplus::Color(252, mR, mG, mB));
+                COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 18)
+                                        : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 18);
+                Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 254));
                 g.FillPath(&mBg, &mPath);
 
-                Gdiplus::Pen mBorder(Gdiplus::Color(85, acR, acG, acB), 1.0f);
+                Gdiplus::Pen mBorder(Gdiplus::Color(95, acR, acG, acB), 1.0f);
                 g.DrawPath(&mBorder, &mPath);
 
                 for (int i = 0; i < (int)menu_items.size(); ++i) {
@@ -2492,7 +2953,7 @@ private:
                     mSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     g.DrawString(menu_items[i].label.c_str(), -1, &menuFont,
                         Gdiplus::RectF((float)(mX + 16), iy, (float)(MENU_W - 28), (float)(MENU_ITEM_H - 2)),
-                        &mSf, &whiteBrush);
+                        &mSf, &fgBrush);
                 }
             }
         }
@@ -2518,6 +2979,24 @@ private:
         if (!isQuickDockVisible()) return -1;
         for (int i = 0; i < (int)dock_actions.size(); ++i) {
             if (PtInRect(&dock_actions[i].rc, pt)) return i;
+        }
+        return -1;
+    }
+
+    int hitTestCodeCopy(POINT pt) const {
+        bool isAns = false;
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            isAns = answer_open;
+        }
+        if (!isAns) return -1;
+
+        int pad = padOuter();
+        int clipX = pad + 8;
+        int clipY = isInputAtBottom() ? 12 : (current_header_h + 10);
+        POINT rel{ pt.x - clipX, pt.y - clipY };
+        for (int i = 0; i < (int)md_layout.code_copy_hits.size(); ++i) {
+            if (PtInRect(&md_layout.code_copy_hits[i].rc, rel)) return i;
         }
         return -1;
     }
@@ -2568,9 +3047,9 @@ private:
             }
             if (ansOpen && self->answer_max_scroll > 0.0f) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                float step = (delta > 0 ? -76.0f : 76.0f);
+                float step = (delta > 0 ? -78.0f : 78.0f);
                 self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
-                if (!self->config->animations) {
+                if (!self->config->animations || !self->config->anim_scroll) {
                     self->answer_scroll = self->target_scroll;
                     InvalidateRect(h, nullptr, FALSE);
                 }
@@ -2592,39 +3071,61 @@ private:
             if (wp == TIMER_ANIM) {
                 bool changed = false;
 
-                // Smooth height interpolation (rebuilds HRGN only when settled)
-                if (std::abs(self->current_height - self->target_height) > 0.8f) {
-                    self->current_height += (self->target_height - self->current_height) * 0.36f;
-                    self->resizeToCurrentHeight(false);
-                    changed = true;
-                } else if (self->current_height != self->target_height || self->rgn_dirty) {
+                if (self->config->animations && self->config->anim_height) {
+                    float hRate = self->animLerpFactor(0.38f);
+                    if (std::abs(self->current_height - self->target_height) > 0.8f) {
+                        self->current_height += (self->target_height - self->current_height) * hRate;
+                        self->resizeToCurrentHeight();
+                        changed = true;
+                    } else if (self->current_height != self->target_height) {
+                        self->current_height = self->target_height;
+                        self->resizeToCurrentHeight();
+                        changed = true;
+                    }
+                } else if (self->current_height != self->target_height) {
                     self->current_height = self->target_height;
-                    self->resizeToCurrentHeight(true);
+                    self->resizeToCurrentHeight();
                     changed = true;
                 }
 
-                // Smooth fade-in
                 float targetAlpha = (float)self->config->opacity;
                 if (self->current_alpha < targetAlpha) {
-                    self->current_alpha = std::min(targetAlpha, self->current_alpha + 48.0f);
+                    if (self->config->animations && self->config->anim_fade) {
+                        float aStep = 28.0f * self->animLerpFactor(1.4f);
+                        self->current_alpha = std::min(targetAlpha, self->current_alpha + aStep);
+                    } else {
+                        self->current_alpha = targetAlpha;
+                    }
                     SetLayeredWindowAttributes(h, RGB(1, 0, 1), (BYTE)self->current_alpha, LWA_COLORKEY | LWA_ALPHA);
                     changed = true;
                 }
 
-                // Smooth eased chat scrolling
                 if (std::abs(self->answer_scroll - self->target_scroll) > 0.4f) {
-                    self->answer_scroll += (self->target_scroll - self->answer_scroll) * 0.34f;
+                    if (self->config->animations && self->config->anim_scroll) {
+                        self->answer_scroll += (self->target_scroll - self->answer_scroll) * self->animLerpFactor(0.36f);
+                    } else {
+                        self->answer_scroll = self->target_scroll;
+                    }
                     changed = true;
                 } else if (self->answer_scroll != self->target_scroll) {
                     self->answer_scroll = self->target_scroll;
                     changed = true;
                 }
 
-                // Smooth sliding selection pill
                 if (self->sel_pill_init && !self->results.empty() && !self->answer_open) {
-                    float desiredY = self->getRowTopY(self->selected_idx);
+                    int idx = std::clamp(self->selected_idx, 0, (int)self->results.size() - 1);
+                    int hdrTop = 0;
+                    float bTop = 0.0f, dY = 0.0f;
+                    std::vector<float> rYs;
+                    self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, bTop, rYs, dY);
+                    float desiredY = (idx < (int)rYs.size()) ? rYs[idx] : self->sel_pill_y;
+
                     if (std::abs(self->sel_pill_y - desiredY) > 0.4f) {
-                        self->sel_pill_y += (desiredY - self->sel_pill_y) * 0.42f;
+                        if (self->config->animations && self->config->anim_selection) {
+                            self->sel_pill_y += (desiredY - self->sel_pill_y) * self->animLerpFactor(0.45f);
+                        } else {
+                            self->sel_pill_y = desiredY;
+                        }
                         changed = true;
                     } else if (self->sel_pill_y != desiredY) {
                         self->sel_pill_y = desiredY;
@@ -2634,9 +3135,10 @@ private:
 
                 if (changed) InvalidateRect(h, nullptr, FALSE);
             } else if (wp == TIMER_CARET) {
-                self->caret_visible = !self->caret_visible;
-                RECT hdrRc{ 0, 0, self->config->win_width, self->current_header_h };
-                InvalidateRect(h, &hdrRc, FALSE);
+                if (self->config->caret_blink) {
+                    self->caret_visible = !self->caret_visible;
+                    InvalidateRect(h, nullptr, FALSE);
+                }
             }
             return 0;
 
@@ -2644,6 +3146,7 @@ private:
             self->caret_visible = true;
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
             bool ansOpen = false;
             {
@@ -2675,6 +3178,24 @@ private:
                 return 0;
             }
 
+            // Ctrl+, opens Settings anytime (even when gear icon is hidden)
+            if (ctrl && wp == VK_OEM_COMMA) {
+                self->openSettingsDirectly();
+                return 0;
+            }
+
+            // Alt+1..9 quick launch when enabled
+            if (alt && self->config->show_quick_numbers && !ansOpen && !self->results.empty()) {
+                int digit = -1;
+                if (wp >= '1' && wp <= '9') digit = (int)(wp - '1');
+                else if (wp >= VK_NUMPAD1 && wp <= VK_NUMPAD9) digit = (int)(wp - VK_NUMPAD1);
+                if (digit >= 0 && digit < (int)self->results.size()) {
+                    self->selected_idx = digit;
+                    self->executeSelected();
+                    return 0;
+                }
+            }
+
             if (wp == VK_ESCAPE) {
                 if (self->rename_mode) {
                     self->rename_mode = false;
@@ -2699,6 +3220,15 @@ private:
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
+            if (ctrl && shift && wp == 'C') {
+                if (ansOpen && !self->md_layout.latest_code_block.empty()) {
+                    self->copied_code_snippet = self->md_layout.latest_code_block;
+                    self->chat_cache.invalidate();
+                    ShellUtils::copyTextToClipboard(h, self->copied_code_snippet);
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (ctrl && wp == 'C') {
                 if (self->hasSelection()) {
                     size_t a = self->selStart(), b = self->selEnd();
@@ -2708,11 +3238,10 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(self->answer_mtx);
                         bodyCopy = self->answer_body;
-                        self->answer_title = L"Copied";
+                        if (self->config->chat_show_model) self->answer_title = L"Copied";
                     }
                     ShellUtils::copyTextToClipboard(h, extractLatestReply(bodyCopy));
-                    RECT hdrRc{ 0, 0, self->config->win_width, self->current_header_h };
-                    InvalidateRect(h, &hdrRc, FALSE);
+                    InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -2738,7 +3267,6 @@ private:
                 return 0;
             }
 
-            // Left/Right navigate Hybrid Quick-Dock when input is empty
             if (self->isQuickDockVisible() && self->input_text.empty() && self->results.empty()) {
                 int nDock = (int)self->dock_actions.size();
                 if (nDock > 0 && wp == VK_LEFT) {
@@ -2810,13 +3338,17 @@ private:
                 if (ansOpen) {
                     float step = (wp == VK_NEXT) ? 200.0f : 56.0f;
                     self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
-                    if (!self->config->animations) {
+                    if (!self->config->animations || !self->config->anim_scroll) {
                         self->answer_scroll = self->target_scroll;
                         InvalidateRect(h, nullptr, FALSE);
                     }
                 } else if (!self->results.empty()) {
                     self->selected_idx = (self->selected_idx + 1) % (int)self->results.size();
-                    if (!self->config->animations) self->sel_pill_y = self->getRowTopY(self->selected_idx);
+                    if (!self->config->animations || !self->config->anim_selection) {
+                        int hdrTop = 0; float bTop = 0.0f, dY = 0.0f; std::vector<float> rYs;
+                        self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, bTop, rYs, dY);
+                        if (self->selected_idx < (int)rYs.size()) self->sel_pill_y = rYs[self->selected_idx];
+                    }
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
@@ -2825,13 +3357,17 @@ private:
                 if (ansOpen) {
                     float step = (wp == VK_PRIOR) ? 200.0f : 56.0f;
                     self->target_scroll = std::clamp(self->target_scroll - step, 0.0f, self->answer_max_scroll);
-                    if (!self->config->animations) {
+                    if (!self->config->animations || !self->config->anim_scroll) {
                         self->answer_scroll = self->target_scroll;
                         InvalidateRect(h, nullptr, FALSE);
                     }
                 } else if (!self->results.empty()) {
                     self->selected_idx = (self->selected_idx - 1 + (int)self->results.size()) % (int)self->results.size();
-                    if (!self->config->animations) self->sel_pill_y = self->getRowTopY(self->selected_idx);
+                    if (!self->config->animations || !self->config->anim_selection) {
+                        int hdrTop = 0; float bTop = 0.0f, dY = 0.0f; std::vector<float> rYs;
+                        self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, bTop, rYs, dY);
+                        if (self->selected_idx < (int)rYs.size()) self->sel_pill_y = rYs[self->selected_idx];
+                    }
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
@@ -2844,7 +3380,6 @@ private:
                 } else if (!self->results.empty() && !ansOpen) {
                     int n = (int)self->results.size();
                     self->selected_idx = shift ? (self->selected_idx - 1 + n) % n : (self->selected_idx + 1) % n;
-                    if (!self->config->animations) self->sel_pill_y = self->getRowTopY(self->selected_idx);
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
@@ -2871,6 +3406,7 @@ private:
                     self->updateQuery();
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
                     self->active_chip.reset();
+                    self->copied_code_snippet.clear();
                     self->md_layout.invalidate();
                     self->chat_cache.invalidate();
                     {
@@ -2921,7 +3457,19 @@ private:
                 }
                 return 0;
             }
-            if (PtInRect(&self->gear_rect, pt)) { self->openSettingsDirectly(); return 0; }
+            if (self->config->show_settings_icon && PtInRect(&self->gear_rect, pt)) {
+                self->openSettingsDirectly();
+                return 0;
+            }
+
+            int copyIdx = self->hitTestCodeCopy(pt);
+            if (copyIdx >= 0 && copyIdx < (int)self->md_layout.code_copy_hits.size()) {
+                self->copied_code_snippet = self->md_layout.code_copy_hits[copyIdx].code;
+                self->chat_cache.invalidate();
+                ShellUtils::copyTextToClipboard(h, self->copied_code_snippet);
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
 
             int dIdx = self->hitTestDock(pt);
             if (dIdx >= 0 && dIdx < (int)self->dock_actions.size()) {
