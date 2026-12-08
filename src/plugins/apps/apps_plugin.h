@@ -52,9 +52,10 @@ public:
                 r.category = L"Apps";
                 r.badge = L"APP";
                 r.shell_path = app.shell_path;
+                std::wstring launchTarget = L"shell:AppsFolder\\" + app.aumid;
+                r.dock_action = launchTarget;
                 r.score = sc + 200;
                 r.accent = RGB(56, 189, 248);
-                std::wstring launchTarget = L"shell:AppsFolder\\" + app.aumid;
                 r.on_execute = [launchTarget]() {
                     ShellExecuteW(nullptr, L"open", L"explorer.exe", launchTarget.c_str(), nullptr, SW_SHOWNORMAL);
                 };
@@ -98,7 +99,10 @@ private:
                         AppEntry e;
                         e.name = pszName;
                         e.aumid = pszAumid;
-                        e.shell_path = pszParse ? std::wstring(pszParse) : (L"shell:AppsFolder\\" + e.aumid);
+                        // Ensure UWP / Windows prebuilt apps always use a valid shell:AppsFolder\ parsing path
+                        std::wstring parsed = pszParse ? std::wstring(pszParse) : L"";
+                        bool isFileOnDisk = (!parsed.empty() && GetFileAttributesW(parsed.c_str()) != INVALID_FILE_ATTRIBUTES);
+                        e.shell_path = isFileOnDisk ? parsed : (L"shell:AppsFolder\\" + e.aumid);
                         loaded.push_back(std::move(e));
                     }
 
