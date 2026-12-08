@@ -38,18 +38,20 @@ struct AppConfig {
     int max_results = 8;
 
     // [AI]
-    std::wstring gemini_api_key;                        // Decrypted in memory only
+    std::wstring gemini_api_key; // Decrypted in memory only
     std::wstring gemini_model = L"gemini-3.5-flash-lite";
 
     // [Appearance]
     int win_width = 680;
     int header_height = 58;
-    int row_height = 48;
+    int row_height = 46;
     int corner_radius = 12;
     int opacity = 240;
     bool glass_blur = true;
     int font_size = 16;
     int y_offset_percent = 20;
+    int launcher_style = 0; // 0: Zen Flow, 1: Hybrid Quick-Dock + Flow
+    int chat_style = 0;     // 0: Right-Aligned User Pills, 1: Editorial Hairline
     COLORREF bg_color = RGB(22, 22, 28);
     COLORREF accent_color = RGB(99, 179, 237);
 
@@ -68,7 +70,7 @@ struct AppConfig {
     // [Habits]
     std::map<std::wstring, int> url_habits;
 
-    // [Frecency] - key is "g|<id>" (global) or "p|<prefix>|<id>" (per-prefix)
+    // [Frecency]
     std::map<std::wstring, FrecencyEntry> frecency;
 
     static std::wstring getExeDir() {
@@ -102,7 +104,6 @@ struct AppConfig {
         return s.substr(a, b - a + 1);
     }
 
-    // Windows DPAPI encryption tied to the current Windows user account
     static std::wstring encryptSecret(const std::wstring& plain) {
         if (plain.empty()) return L"";
         std::string utf8 = toUtf8(plain);
@@ -158,14 +159,15 @@ struct AppConfig {
 
     static int calcRecencyMultiplier(long long lastUsed, long long now) {
         long long age = std::max(0LL, now - lastUsed);
-        if (age < 3600) return 4;         // Within 1 hour
-        if (age < 86400) return 3;        // Within 24 hours
-        if (age < 86400 * 7) return 2;    // Within 7 days
-        return 1;                         // Older
+        if (age < 3600) return 4;
+        if (age < 86400) return 3;
+        if (age < 86400 * 7) return 2;
+        return 1;
     }
 
     void recordUsage(const std::wstring& queryText, const std::wstring& itemId) {
-        if (itemId.empty() || itemId == L"fallback:web" || itemId == L"calc:result" || itemId == L"qa:ask")
+        if (itemId.empty() || itemId == L"fallback:web" || itemId == L"calc:result" ||
+            itemId == L"qa:ask" || itemId.rfind(L"qa:hist:", 0) == 0)
             return;
         long long now = (long long)std::time(nullptr);
 
@@ -186,14 +188,12 @@ struct AppConfig {
         long long now = (long long)std::time(nullptr);
         int boost = 0;
 
-        // Global frecency boost
         auto git = frecency.find(L"g|" + itemId);
         if (git != frecency.end()) {
             int mult = calcRecencyMultiplier(git->second.last_used, now);
             boost += std::min(git->second.count * 25 * mult, 350);
         }
 
-        // Exact query-prefix frecency boost (stronger so typing "c" or "wi" learns your exact habit)
         std::wstring pref = normalizePrefix(queryText);
         if (!pref.empty()) {
             auto pit = frecency.find(L"p|" + pref + L"|" + itemId);
@@ -229,12 +229,14 @@ struct AppConfig {
 
         win_width = 680;
         header_height = 58;
-        row_height = 48;
+        row_height = 46;
         corner_radius = 12;
         opacity = 240;
         glass_blur = true;
         font_size = 16;
         y_offset_percent = 20;
+        launcher_style = 0;
+        chat_style = 0;
         bg_color = RGB(22, 22, 28);
         accent_color = RGB(99, 179, 237);
 
@@ -248,11 +250,11 @@ struct AppConfig {
         }
 
         bangs = {
-            {L"g",  L"Google",    L"https://www.google.com/search?q={q}",              RGB(66, 133, 244)},
-            {L"yt", L"YouTube",   L"https://www.youtube.com/results?search_query={q}", RGB(239, 68, 68)},
-            {L"w",  L"Wikipedia", L"https://en.wikipedia.org/wiki/Special:Search?search={q}", RGB(156, 163, 175)},
-            {L"gh", L"GitHub",    L"https://github.com/search?q={q}",                  RGB(139, 92, 246)},
-            {L"ddg",L"DuckDuckGo",L"https://duckduckgo.com/?q={q}",                    RGB(249, 115, 22)}
+            {L"g",  L"Google",     L"https://www.google.com/search?q={q}",                     RGB(66, 133, 244)},
+            {L"yt", L"YouTube",    L"https://www.youtube.com/results?search_query={q}",        RGB(239, 68, 68)},
+            {L"w",  L"Wikipedia",  L"https://en.wikipedia.org/wiki/Special:Search?search={q}", RGB(156, 163, 175)},
+            {L"gh", L"GitHub",     L"https://github.com/search?q={q}",                         RGB(139, 92, 246)},
+            {L"ddg",L"DuckDuckGo", L"https://duckduckgo.com/?q={q}",                           RGB(249, 115, 22)}
         };
 
         custom_commands = {
@@ -273,6 +275,8 @@ struct AppConfig {
 
         gemini_api_key.clear();
         gemini_model = L"gemini-3.5-flash-lite";
+        launcher_style = 0;
+        chat_style = 0;
         search_folders.clear();
         bangs.clear();
         custom_commands.clear();
@@ -311,6 +315,8 @@ struct AppConfig {
                 else if (key == L"glass_blur") glass_blur = (val == L"1" || val == L"true");
                 else if (key == L"font_size") font_size = std::clamp(_wtoi(val.c_str()), 12, 22);
                 else if (key == L"y_offset_percent") y_offset_percent = std::clamp(_wtoi(val.c_str()), 5, 45);
+                else if (key == L"launcher_style") launcher_style = std::clamp(_wtoi(val.c_str()), 0, 1);
+                else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"bg_color") bg_color = parseHexColor(val, bg_color);
                 else if (key == L"accent_color") accent_color = parseHexColor(val, accent_color);
             } else if (section == L"Folders") {
@@ -371,6 +377,8 @@ struct AppConfig {
         f << "glass_blur=" << (glass_blur ? "true" : "false") << "\n";
         f << "font_size=" << font_size << "\n";
         f << "y_offset_percent=" << y_offset_percent << "\n";
+        f << "launcher_style=" << launcher_style << "\n";
+        f << "chat_style=" << chat_style << "\n";
         f << "bg_color=" << toUtf8(colorToHex(bg_color)) << "\n";
         f << "accent_color=" << toUtf8(colorToHex(accent_color)) << "\n\n";
 
