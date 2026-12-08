@@ -23,10 +23,5 @@ endif()
 
 target_link_libraries(QuickPalette PRIVATE
     user32 gdi32 gdiplus dwmapi shell32 ole32 oleaut32
-    advapi32 shlwapi comctl32 propsys uuid
-)
-
-target_link_libraries(QuickPalette PRIVATE
-    user32 gdi32 gdiplus dwmapi shell32 ole32 oleaut32
     advapi32 shlwapi comctl32 propsys uuid winhttp crypt32
 )
