@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <wincrypt.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -35,6 +36,10 @@ struct AppConfig {
     bool run_at_startup = false;
     bool animations = true;
     int max_results = 8;
+
+    // [AI]
+    std::wstring gemini_api_key;                        // Decrypted in memory only
+    std::wstring gemini_model = L"gemini-3.5-flash-lite";
 
     // [Appearance]
     int win_width = 680;
@@ -97,6 +102,53 @@ struct AppConfig {
         return s.substr(a, b - a + 1);
     }
 
+    // Windows DPAPI encryption tied to the current Windows user account
+    static std::wstring encryptSecret(const std::wstring& plain) {
+        if (plain.empty()) return L"";
+        std::string utf8 = toUtf8(plain);
+        DATA_BLOB in{ (DWORD)utf8.size(), reinterpret_cast<BYTE*>(utf8.data()) };
+        DATA_BLOB out{};
+        if (!CryptProtectData(&in, L"QuickPaletteKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+            return L"";
+
+        static const wchar_t* hex = L"0123456789ABCDEF";
+        std::wstring res;
+        res.reserve(out.cbData * 2);
+        for (DWORD i = 0; i < out.cbData; ++i) {
+            res.push_back(hex[out.pbData[i] >> 4]);
+            res.push_back(hex[out.pbData[i] & 0x0F]);
+        }
+        LocalFree(out.pbData);
+        return res;
+    }
+
+    static std::wstring decryptSecret(const std::wstring& hexStr) {
+        if (hexStr.size() < 2 || (hexStr.size() % 2) != 0) return L"";
+        std::vector<BYTE> bytes;
+        bytes.reserve(hexStr.size() / 2);
+        auto hexVal = [](wchar_t c) -> int {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
+            if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+            return -1;
+        };
+        for (size_t i = 0; i < hexStr.size(); i += 2) {
+            int hi = hexVal(hexStr[i]);
+            int lo = hexVal(hexStr[i + 1]);
+            if (hi < 0 || lo < 0) return L"";
+            bytes.push_back((BYTE)((hi << 4) | lo));
+        }
+
+        DATA_BLOB in{ (DWORD)bytes.size(), bytes.data() };
+        DATA_BLOB out{};
+        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+            return L"";
+
+        std::string utf8(reinterpret_cast<char*>(out.pbData), out.cbData);
+        LocalFree(out.pbData);
+        return fromUtf8(utf8);
+    }
+
     static std::wstring normalizePrefix(std::wstring q) {
         q = trim(q);
         for (auto& c : q) c = (wchar_t)towlower(c);
@@ -113,7 +165,8 @@ struct AppConfig {
     }
 
     void recordUsage(const std::wstring& queryText, const std::wstring& itemId) {
-        if (itemId.empty() || itemId == L"fallback:web" || itemId == L"calc:result") return;
+        if (itemId.empty() || itemId == L"fallback:web" || itemId == L"calc:result" || itemId == L"qa:ask")
+            return;
         long long now = (long long)std::time(nullptr);
 
         auto& g = frecency[L"g|" + itemId];
@@ -172,6 +225,7 @@ struct AppConfig {
         run_at_startup = false;
         animations = true;
         max_results = 8;
+        gemini_model = L"gemini-3.5-flash-lite";
 
         win_width = 680;
         header_height = 58;
@@ -217,6 +271,8 @@ struct AppConfig {
             return;
         }
 
+        gemini_api_key.clear();
+        gemini_model = L"gemini-3.5-flash-lite";
         search_folders.clear();
         bangs.clear();
         custom_commands.clear();
@@ -243,6 +299,9 @@ struct AppConfig {
                 else if (key == L"run_at_startup") run_at_startup = (val == L"1" || val == L"true");
                 else if (key == L"animations") animations = (val == L"1" || val == L"true");
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
+            } else if (section == L"AI") {
+                if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
+                else if (key == L"model" && !val.empty()) gemini_model = val;
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 44, 80);
@@ -296,6 +355,12 @@ struct AppConfig {
         f << "run_at_startup=" << (run_at_startup ? "true" : "false") << "\n";
         f << "animations=" << (animations ? "true" : "false") << "\n";
         f << "max_results=" << max_results << "\n\n";
+
+        f << "[AI]\n";
+        f << "model=" << toUtf8(gemini_model) << "\n";
+        if (!gemini_api_key.empty())
+            f << "api_key_enc=" << toUtf8(encryptSecret(gemini_api_key)) << "\n";
+        f << "\n";
 
         f << "[Appearance]\n";
         f << "width=" << win_width << "\n";
