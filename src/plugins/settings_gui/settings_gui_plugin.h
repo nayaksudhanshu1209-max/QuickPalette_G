@@ -19,6 +19,7 @@
 #include "../../core/config.h"
 #include "../../core/shell_utils.h"
 #include "../../core/http_utils.h"
+#include "../../core/line_icons.h"
 
 class SettingsGuiPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
@@ -43,23 +44,25 @@ class SettingsGuiPlugin : public IPlugin {
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
 
-    // Live preview state (synced with sliders)
+    // Live preview state (synced with sliders & style toggles)
     struct PreviewState {
         int win_width = 680;
         int header_height = 58;
-        int row_height = 48;
+        int row_height = 46;
         int corner_radius = 12;
         int opacity = 240;
         int font_size = 16;
         int y_offset_percent = 20;
+        int launcher_style = 0; // 0: Zen Flow, 1: Hybrid Quick-Dock
+        int chat_style = 0;     // 0: Right-Aligned Pills, 1: Editorial Hairline
         bool glass_blur = true;
         COLORREF bg_color = RGB(22, 22, 28);
         COLORREF accent_color = RGB(99, 179, 237);
     } preview_;
 
-    static constexpr int WIN_W = 800;
-    static constexpr int WIN_H = 590;
-    static constexpr int SIDEBAR_W = 175;
+    static constexpr int WIN_W = 810;
+    static constexpr int WIN_H = 625;
+    static constexpr int SIDEBAR_W = 180;
     static constexpr int FOOTER_H = 58;
     static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
     static constexpr UINT WM_MODELS_LOADED = WM_APP + 20;
@@ -72,6 +75,11 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ANIM,
         IDC_MAXRES,
         IDC_UNHIDE,
+        // Appearance Style Toggles
+        IDC_STYLE_ZEN,
+        IDC_STYLE_DOCK,
+        IDC_CHAT_PILL,
+        IDC_CHAT_HAIRLINE,
         // Appearance Sliders
         IDC_SLD_WIDTH,
         IDC_SLD_HDR_H,
@@ -160,6 +168,10 @@ private:
         return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt").wstring();
     }
 
+    static std::wstring getSessionsPath() {
+        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat").wstring();
+    }
+
     static COLORREF shadeColor(COLORREF c, int delta) {
         int r = std::clamp((int)GetRValue(c) + delta, 0, 255);
         int g = std::clamp((int)GetGValue(c) + delta, 0, 255);
@@ -172,7 +184,7 @@ private:
             path.AddRectangle(Gdiplus::RectF(x, y, w, h));
             return;
         }
-        float d = r * 2.0f;
+        float d = std::min(r * 2.0f, std::min(w, h));
         path.AddArc(x, y, d, d, 180, 90);
         path.AddArc(x + w - d, y, d, d, 270, 90);
         path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
@@ -196,7 +208,6 @@ private:
         return out;
     }
 
-    // Parse GET /v1beta/models JSON and keep only models supporting generateContent
     static std::vector<std::wstring> parseAvailableModels(const std::string& json) {
         std::vector<std::wstring> geminiModels;
         std::vector<std::wstring> otherModels;
@@ -365,7 +376,7 @@ private:
         if (br_input_) { DeleteObject(br_input_); br_input_ = nullptr; }
     }
 
-    // ==================== LIVE DEMO PALETTE PREVIEW ====================
+    // ==================== LIVE MINIMALIST PALETTE PREVIEW ====================
     void ensurePreviewWindow() {
         if (preview_hwnd_ && IsWindow(preview_hwnd_)) return;
 
@@ -425,7 +436,8 @@ private:
         ensurePreviewWindow();
         if (!preview_hwnd_) return;
 
-        int totalH = preview_.header_height + 22 + (preview_.row_height * 2) + 16;
+        int dockExtra = (preview_.launcher_style == 1) ? 46 : 0;
+        int totalH = preview_.header_height + dockExtra + (preview_.row_height * 3) + 20;
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - preview_.win_width) / 2;
@@ -467,77 +479,115 @@ private:
 
             Gdiplus::GraphicsPath borderPath;
             addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.5f, (float)hh - 1.5f, (float)preview_.corner_radius);
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(240, bgR, bgG, bgB));
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, bgR, bgG, bgB));
             g.FillPath(&bgBrush, &borderPath);
 
-            Gdiplus::Pen borderPen(Gdiplus::Color(90, 255, 255, 255), 1.2f);
+            Gdiplus::Pen borderPen(Gdiplus::Color(55, 255, 255, 255), 1.0f);
             g.DrawPath(&borderPen, &borderPath);
 
             float fInput = (float)preview_.font_size;
-            float fTitle = std::max(11.0f, fInput - 2.0f);
-            float fSub = std::max(10.0f, fInput - 4.5f);
+            float fTitle = std::max(12.0f, fInput - 1.5f);
 
             Gdiplus::FontFamily fam(L"Segoe UI");
             Gdiplus::Font inputFont(&fam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::Font titleFont(&fam, fTitle, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font subFont(&fam, fSub, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font catFont(&fam, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font badgeFont(&fam, 10, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::Font metaFont(&fam, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::Font dockFont(&fam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-            Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 245, 245, 250));
-            Gdiplus::SolidBrush mutedBr(Gdiplus::Color(255, 145, 148, 160));
+            Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 242, 244, 250));
+            Gdiplus::SolidBrush mutedBr(Gdiplus::Color(255, 136, 142, 158));
+            Gdiplus::SolidBrush softBr(Gdiplus::Color(255, 175, 182, 198));
 
             int hdrH = preview_.header_height;
             float midY = hdrH / 2.0f;
             float textY = midY - (fInput * 0.68f);
 
-            Gdiplus::Pen iconPen(Gdiplus::Color(220, acR, acG, acB), 2.0f);
-            g.DrawEllipse(&iconPen, 20.0f, midY - 9.0f, 14.0f, 14.0f);
-            g.DrawLine(&iconPen, 32.0f, midY + 3.0f, 38.0f, midY + 9.0f);
-
+            LineIcons::draw(g, LineIcons::IconKind::Search, 20.0f, midY - 9.0f, 18.0f,
+                Gdiplus::Color(235, acR, acG, acB), 1.7f);
             g.DrawString(L"Live Preview", -1, &inputFont, Gdiplus::PointF(50.0f, textY), &whiteBr);
+            LineIcons::draw(g, LineIcons::IconKind::Gear, (float)w - 37.0f, midY - 8.5f, 17.0f,
+                Gdiplus::Color(185, 160, 168, 185), 1.4f);
 
-            Gdiplus::Pen divPen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
-            g.DrawLine(&divPen, 12, hdrH, w - 12, hdrH);
+            Gdiplus::Pen divPen(Gdiplus::Color(24, 255, 255, 255), 1.0f);
+            g.DrawLine(&divPen, 16, hdrH, w - 16, hdrH);
 
-            float y = (float)hdrH + 6.0f;
-            g.DrawString(L"DEMO PREVIEW", -1, &catFont, Gdiplus::PointF(18.0f, y + 3.0f), &mutedBr);
-            y += 22.0f;
+            float y = (float)hdrH + 8.0f;
 
-            float itemRadius = std::min(8.0f, (float)preview_.corner_radius);
+            if (preview_.launcher_style == 1) {
+                // Show Hybrid Quick-Dock pills in preview
+                const wchar_t* dLabels[4] = { L"Ask AI", L"Calculator", L"Settings", L"Lock PC" };
+                const LineIcons::IconKind dIcons[4] = {
+                    LineIcons::IconKind::Sparkles, LineIcons::IconKind::Calculator,
+                    LineIcons::IconKind::Gear, LineIcons::IconKind::Lock
+                };
+                float dx = 16.0f;
+                float dy = (float)hdrH + 10.0f;
+                for (int i = 0; i < 4; ++i) {
+                    Gdiplus::RectF lb;
+                    g.MeasureString(dLabels[i], -1, &dockFont, Gdiplus::PointF(0, 0), &lb);
+                    float cw = std::round(lb.Width) + 38.0f;
+                    if (dx + cw > (float)w - 16.0f) break;
+
+                    Gdiplus::GraphicsPath cp;
+                    addRoundedRect(cp, dx, dy, cw, 30.0f, 15.0f);
+                    Gdiplus::SolidBrush cBg(i == 0 ? Gdiplus::Color(55, acR, acG, acB) : Gdiplus::Color(14, 255, 255, 255));
+                    Gdiplus::Pen cPen(i == 0 ? Gdiplus::Color(115, acR, acG, acB) : Gdiplus::Color(28, 255, 255, 255), 1.0f);
+                    g.FillPath(&cBg, &cp);
+                    g.DrawPath(&cPen, &cp);
+
+                    LineIcons::draw(g, dIcons[i], dx + 11.0f, dy + 8.0f, 14.0f,
+                        i == 0 ? Gdiplus::Color(255, acR, acG, acB) : Gdiplus::Color(210, 185, 192, 208), 1.4f);
+                    Gdiplus::StringFormat dSf;
+                    dSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(dLabels[i], -1, &dockFont, Gdiplus::RectF(dx + 29.0f, dy, cw - 34.0f, 30.0f), &dSf, &whiteBr);
+                    dx += cw + 8.0f;
+                }
+                y = (float)hdrH + 50.0f;
+            }
+
+            float pillRadius = std::min(10.0f, (float)std::max(6, preview_.corner_radius - 2));
             int rowH = preview_.row_height;
-            const wchar_t* titles[2] = { L"Calculator", L"Desktop Notes.txt" };
-            const wchar_t* subs[2]   = { L"", L"C:\\Users\\Desktop\\Notes.txt" };
-            const wchar_t* badges[2] = { L"APP", L"FILE" };
+            const wchar_t* titles[3] = { L"File Explorer", L"Desktop Notes.txt", L"Display Settings" };
+            const wchar_t* types[3]  = { L"App", L"File", L"Setting" };
+            const LineIcons::IconKind icons[3] = {
+                LineIcons::IconKind::Folder, LineIcons::IconKind::FileText, LineIcons::IconKind::Sliders
+            };
 
-            for (int i = 0; i < 2; ++i) {
-                Gdiplus::RectF rowBox(10.0f, y, (float)w - 20.0f, (float)rowH - 4.0f);
-                if (i == 0) {
+            Gdiplus::StringFormat leftSf;
+            leftSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::StringFormat rightSf;
+            rightSf.SetAlignment(Gdiplus::StringAlignmentFar);
+            rightSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+            for (int i = 0; i < 3; ++i) {
+                Gdiplus::RectF rowBox(12.0f, y + 2.0f, (float)w - 24.0f, (float)rowH - 4.0f);
+                bool sel = (i == 0);
+                if (sel) {
                     Gdiplus::GraphicsPath selPath;
-                    addRoundedRect(selPath, rowBox.X, rowBox.Y, rowBox.Width, rowBox.Height, itemRadius);
-                    Gdiplus::SolidBrush selBg(Gdiplus::Color(55, acR, acG, acB));
+                    addRoundedRect(selPath, rowBox.X, rowBox.Y, rowBox.Width, rowBox.Height, pillRadius);
+                    Gdiplus::SolidBrush selBg(Gdiplus::Color(48, acR, acG, acB));
                     g.FillPath(&selBg, &selPath);
-
-                    Gdiplus::SolidBrush barBrush(Gdiplus::Color(255, acR, acG, acB));
-                    g.FillRectangle(&barBrush, rowBox.X + 2.0f, rowBox.Y + 8.0f, 3.0f, rowBox.Height - 16.0f);
+                    Gdiplus::Pen selBorder(Gdiplus::Color(92, acR, acG, acB), 1.0f);
+                    g.DrawPath(&selBorder, &selPath);
                 }
 
-                float badgeY = rowBox.Y + (rowBox.Height - 26.0f) / 2.0f;
-                Gdiplus::GraphicsPath badgePath;
-                addRoundedRect(badgePath, rowBox.X + 12.0f, badgeY, 34.0f, 26.0f, std::min(6.0f, itemRadius));
-                Gdiplus::SolidBrush badgeBg(Gdiplus::Color(55, acR, acG, acB));
-                g.FillPath(&badgeBg, &badgePath);
-                Gdiplus::SolidBrush badgeFg(Gdiplus::Color(255, acR, acG, acB));
-                g.DrawString(badges[i], -1, &badgeFont, Gdiplus::PointF(rowBox.X + 16.0f, badgeY + 6.0f), &badgeFg);
+                LineIcons::draw(g, icons[i], rowBox.X + 16.0f, rowBox.Y + (rowBox.Height - 16.5f) / 2.0f, 16.5f,
+                    sel ? Gdiplus::Color(255, 240, 244, 252) : Gdiplus::Color(195, 165, 172, 190), 1.45f);
 
-                if (subs[i][0] == L'\0') {
-                    float titleY = rowBox.Y + (rowBox.Height - fTitle * 1.35f) / 2.0f;
-                    g.DrawString(titles[i], -1, &titleFont, Gdiplus::PointF(rowBox.X + 56.0f, titleY), &whiteBr);
-                } else {
-                    g.DrawString(titles[i], -1, &titleFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.12f), &whiteBr);
-                    g.DrawString(subs[i], -1, &subFont, Gdiplus::PointF(rowBox.X + 56.0f, rowBox.Y + rowBox.Height * 0.52f), &mutedBr);
+                g.DrawString(titles[i], -1, &titleFont,
+                    Gdiplus::RectF(rowBox.X + 46.0f, rowBox.Y, rowBox.Width - 150.0f, rowBox.Height), &leftSf, &whiteBr);
+
+                float rightMargin = sel ? 34.0f : 14.0f;
+                if (sel) {
+                    LineIcons::draw(g, LineIcons::IconKind::ArrowRight,
+                        rowBox.X + rowBox.Width - 28.0f, rowBox.Y + (rowBox.Height - 13.0f) / 2.0f,
+                        13.0f, Gdiplus::Color(225, acR, acG, acB), 1.5f);
                 }
-                y += rowH;
+                g.DrawString(types[i], -1, &metaFont,
+                    Gdiplus::RectF(rowBox.X + rowBox.Width - rightMargin - 80.0f, rowBox.Y, 80.0f, rowBox.Height),
+                    &rightSf, sel ? &softBr : &mutedBr);
+
+                y += (float)rowH;
             }
         }
 
@@ -588,7 +638,7 @@ private:
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - WIN_W) / 2;
-        int y = std::max(120, (sy - WIN_H) / 2 + 60);
+        int y = std::max(80, (sy - WIN_H) / 2 + 30);
 
         dlg_alive_ = std::make_shared<std::atomic<bool>>(true);
         models_loaded_once_ = false;
@@ -624,6 +674,11 @@ private:
         tab_controls_.clear();
         initThemeResources();
 
+        RECT cliRc{};
+        GetClientRect(h, &cliRc);
+        int cliW = cliRc.right - cliRc.left;
+        int cliH = cliRc.bottom - cliRc.top;
+
         auto addCtrl = [&](int tab, const wchar_t* cls, const wchar_t* txt, DWORD style,
                            int x, int y, int w, int ht, int id, bool mono = false) {
             HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | style,
@@ -635,8 +690,11 @@ private:
         };
 
         auto* cfg = ctx_->config;
+        preview_.launcher_style = cfg->launcher_style;
+        preview_.chat_style = cfg->chat_style;
+
         int cx = SIDEBAR_W + 26;
-        int cw = WIN_W - SIDEBAR_W - 64;
+        int cw = cliW - SIDEBAR_W - 52;
 
         // ==================== TAB 0: GENERAL ====================
         addCtrl(0, L"STATIC", L"Global Hotkey (e.g. Ctrl+Space, Alt+Space, Win+Q):", 0, cx, 70, 360, 20, 0);
@@ -648,23 +706,32 @@ private:
         HWND chkStart = addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (no boot lag)", BS_AUTOCHECKBOX, cx, 186, 380, 24, IDC_STARTUP);
         SendMessageW(chkStart, BM_SETCHECK, cfg->run_at_startup ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        HWND chkAnim = addCtrl(0, L"BUTTON", L"Enable smooth fade & height animations", BS_AUTOCHECKBOX, cx, 220, 380, 24, IDC_ANIM);
+        HWND chkAnim = addCtrl(0, L"BUTTON", L"Enable smooth fade, slide & scroll animations", BS_AUTOCHECKBOX, cx, 220, 380, 24, IDC_ANIM);
         SendMessageW(chkAnim, BM_SETCHECK, cfg->animations ? BST_CHECKED : BST_UNCHECKED, 0);
 
         addCtrl(0, L"STATIC", L"Hidden Items Management:", 0, cx, 272, 240, 20, 0);
         addCtrl(0, L"BUTTON", L"Unhide All Hidden Items", BS_OWNERDRAW, cx, 298, 200, 34, IDC_UNHIDE);
 
-        // ==================== TAB 1: APPEARANCE (SLIDERS + LIVE DEMO) ====================
-        addCtrl(1, L"STATIC", L"Quick Theme Presets (hold any slider to preview at top of screen):", 0, cx, 62, cw, 20, 0);
-        addCtrl(1, L"BUTTON", L"Midnight Glass", BS_OWNERDRAW, cx, 86, 125, 30, IDC_PRESET_GLASS);
-        addCtrl(1, L"BUTTON", L"OLED Black",     BS_OWNERDRAW, cx + 135, 86, 115, 30, IDC_PRESET_OLED);
-        addCtrl(1, L"BUTTON", L"Nord Dark",      BS_OWNERDRAW, cx + 260, 86, 115, 30, IDC_PRESET_NORD);
-        addCtrl(1, L"BUTTON", L"Compact Mode",   BS_OWNERDRAW, cx + 385, 86, 125, 30, IDC_PRESET_COMPACT);
+        // ==================== TAB 1: APPEARANCE (STYLES + SLIDERS + LIVE DEMO) ====================
+        addCtrl(1, L"STATIC", L"Quick Theme Presets (drag sliders or click styles to preview):", 0, cx, 56, cw, 20, 0);
+        addCtrl(1, L"BUTTON", L"Midnight Glass", BS_OWNERDRAW, cx,       78, 125, 28, IDC_PRESET_GLASS);
+        addCtrl(1, L"BUTTON", L"OLED Black",     BS_OWNERDRAW, cx + 135, 78, 115, 28, IDC_PRESET_OLED);
+        addCtrl(1, L"BUTTON", L"Nord Dark",      BS_OWNERDRAW, cx + 260, 78, 115, 28, IDC_PRESET_NORD);
+        addCtrl(1, L"BUTTON", L"Compact Mode",   BS_OWNERDRAW, cx + 385, 78, 125, 28, IDC_PRESET_COMPACT);
+
+        // Launcher & Chat Style Selectors
+        addCtrl(1, L"STATIC", L"Launcher Layout:", 0, cx, 120, 130, 20, 0);
+        addCtrl(1, L"BUTTON", L"Zen Flow",          BS_OWNERDRAW, cx + 135, 115, 165, 28, IDC_STYLE_ZEN);
+        addCtrl(1, L"BUTTON", L"Hybrid Quick-Dock", BS_OWNERDRAW, cx + 310, 115, 175, 28, IDC_STYLE_DOCK);
+
+        addCtrl(1, L"STATIC", L"AI Chat Style:", 0, cx, 154, 130, 20, 0);
+        addCtrl(1, L"BUTTON", L"Right-Aligned Pills", BS_OWNERDRAW, cx + 135, 149, 165, 28, IDC_CHAT_PILL);
+        addCtrl(1, L"BUTTON", L"Editorial Hairline",  BS_OWNERDRAW, cx + 310, 149, 175, 28, IDC_CHAT_HAIRLINE);
 
         auto addSlider = [&](const wchar_t* lbl, int minV, int maxV, int curV, int row, int sldId, int valId) {
-            int y = 132 + row * 34;
+            int y = 190 + row * 31;
             addCtrl(1, L"STATIC", lbl, 0, cx, y + 4, 155, 20, 0);
-            HWND sld = addCtrl(1, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, cx + 160, y, 315, 26, sldId);
+            HWND sld = addCtrl(1, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, cx + 160, y, 315, 24, sldId);
             SendMessageW(sld, TBM_SETRANGE, TRUE, MAKELONG(minV, maxV));
             SendMessageW(sld, TBM_SETPOS, TRUE, curV);
             addCtrl(1, L"STATIC", std::to_wstring(curV).c_str(), SS_RIGHT, cx + 480, y + 4, 65, 20, valId, true);
@@ -678,33 +745,33 @@ private:
         addSlider(L"Font Size:",           12,   22, cfg->font_size,        5, IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE);
         addSlider(L"Top Screen Pos %:",     5,   45, cfg->y_offset_percent, 6, IDC_SLD_YPOS,     IDC_VAL_YPOS);
 
-        HWND chkBlur = addCtrl(1, L"BUTTON", L"Enable Glass Blur Effect", BS_AUTOCHECKBOX, cx, 380, 220, 24, IDC_BLUR);
+        HWND chkBlur = addCtrl(1, L"BUTTON", L"Enable Glass Blur Effect", BS_AUTOCHECKBOX, cx, 412, 220, 24, IDC_BLUR);
         SendMessageW(chkBlur, BM_SETCHECK, cfg->glass_blur ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        addCtrl(1, L"STATIC", L"Background:", 0, cx, 418, 90, 20, 0);
-        addCtrl(1, L"EDIT", AppConfig::colorToHex(cfg->bg_color).c_str(), WS_BORDER, cx + 95, 414, 85, 26, IDC_BGCOLOR, true);
+        addCtrl(1, L"STATIC", L"Background:", 0, cx, 448, 90, 20, 0);
+        addCtrl(1, L"EDIT", AppConfig::colorToHex(cfg->bg_color).c_str(), WS_BORDER, cx + 95, 444, 85, 26, IDC_BGCOLOR, true);
 
-        addCtrl(1, L"STATIC", L"Accent:", 0, cx + 220, 418, 60, 20, 0);
-        addCtrl(1, L"EDIT", AppConfig::colorToHex(cfg->accent_color).c_str(), WS_BORDER, cx + 285, 414, 85, 26, IDC_ACCENT, true);
+        addCtrl(1, L"STATIC", L"Accent:", 0, cx + 220, 448, 60, 20, 0);
+        addCtrl(1, L"EDIT", AppConfig::colorToHex(cfg->accent_color).c_str(), WS_BORDER, cx + 285, 444, 85, 26, IDC_ACCENT, true);
 
         // ==================== TAB 2: FOLDERS ====================
         addCtrl(2, L"STATIC", L"Only these folders are indexed for file search (keeps HDD fast):", 0, cx, 68, cw, 20, 0);
         std::wstring foldersTxt;
         for (const auto& f : cfg->search_folders) foldersTxt += f + L"\r\n";
-        addCtrl(2, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 300, IDC_FOLDERS, true);
-        addCtrl(2, L"BUTTON", L"+ Browse & Add Folder", BS_OWNERDRAW, cx, 408, 190, 34, IDC_ADD_FOLDER);
+        addCtrl(2, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 315, IDC_FOLDERS, true);
+        addCtrl(2, L"BUTTON", L"+ Browse & Add Folder", BS_OWNERDRAW, cx, 422, 190, 34, IDC_ADD_FOLDER);
 
         // ==================== TAB 3: BANGS ====================
         addCtrl(3, L"STATIC", L"Format: trigger=Chip Label|https://site.com/search?q={q}", 0, cx, 68, cw, 20, 0);
         std::wstring bangsTxt;
         for (const auto& b : cfg->bangs) bangsTxt += b.trigger + L"=" + b.label + L"|" + b.url_template + L"\r\n";
-        addCtrl(3, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 340, IDC_BANGS, true);
+        addCtrl(3, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 360, IDC_BANGS, true);
 
         // ==================== TAB 4: COMMANDS ====================
         addCtrl(4, L"STATIC", L"Format: Command Name=executable or shell command", 0, cx, 68, cw, 20, 0);
         std::wstring cmdsTxt;
         for (const auto& c : cfg->custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
-        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 340, IDC_CMDS, true);
+        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 96, cw, 360, IDC_CMDS, true);
 
         // ==================== TAB 5: AI (LIVE MODEL DROPDOWN + CHAT HISTORY) ====================
         addCtrl(5, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 68, cw, 20, 0);
@@ -729,20 +796,21 @@ private:
             : L"Click 'Refresh Models' to reload currently available models.";
         addCtrl(5, L"STATIC", modStat, 0, cx, 228, cw, 44, IDC_MODEL_STATUS);
 
-        addCtrl(5, L"STATIC", L"Chat History (auto-saved to ai_history.txt beside QuickPalette.exe):", 0, cx, 286, cw, 20, 0);
+        addCtrl(5, L"STATIC", L"Chat History (saved locally & browsable inside ? mode when empty):", 0, cx, 286, cw, 20, 0);
         addCtrl(5, L"BUTTON", L"Open Chat History", BS_OWNERDRAW, cx,       312, 175, 34, IDC_OPEN_HISTORY);
         addCtrl(5, L"BUTTON", L"Clear History",     BS_OWNERDRAW, cx + 185, 312, 145, 34, IDC_CLEAR_HISTORY);
 
         addCtrl(5, L"STATIC",
-            L"How to use: Open QuickPalette, type ? then Space for the Ask chip,\r\n"
-            L"type your question, and press Enter. Press Ctrl+C to copy, Esc to close.",
-            0, cx, 370, cw, 44, 0);
+            L"How to use: Type ? then Space in QuickPalette.\r\n"
+            L"Leave empty to browse & resume Recent Chats, or type to start a new chat.\r\n"
+            L"Press Enter to send, Ctrl+C to copy last reply, Delete to remove a history item.",
+            0, cx, 368, cw, 62, 0);
 
         // ==================== PERSISTENT FOOTER ====================
-        int fy = WIN_H - FOOTER_H - 26;
-        addCtrl(-1, L"BUTTON", L"Save & Apply",    BS_OWNERDRAW, WIN_W - 175, fy, 140, 34, IDC_SAVE);
-        addCtrl(-1, L"BUTTON", L"Open config.ini", BS_OWNERDRAW, WIN_W - 320, fy, 135, 34, IDC_OPEN_INI);
-        addCtrl(-1, L"BUTTON", L"Reset Defaults",  BS_OWNERDRAW, WIN_W - 455, fy, 125, 34, IDC_RESET);
+        int fy = cliH - FOOTER_H + 12;
+        addCtrl(-1, L"BUTTON", L"Save & Apply",    BS_OWNERDRAW, cliW - 160, fy, 140, 34, IDC_SAVE);
+        addCtrl(-1, L"BUTTON", L"Open config.ini", BS_OWNERDRAW, cliW - 305, fy, 135, 34, IDC_OPEN_INI);
+        addCtrl(-1, L"BUTTON", L"Reset Defaults",  BS_OWNERDRAW, cliW - 440, fy, 125, 34, IDC_RESET);
 
         updatePreviewFromControls(h, false);
         switchTab(0);
@@ -758,7 +826,7 @@ private:
         SetWindowTextW(GetDlgItem(h, IDC_BGCOLOR), bg);
         SetWindowTextW(GetDlgItem(h, IDC_ACCENT), acc);
         updatePreviewFromControls(h, true);
-        SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
+        SetTimer(h, TIMER_PREVIEW_HIDE, 1400, nullptr);
         status_msg_ = L"Preset previewing. Click 'Save & Apply' to keep.";
         InvalidateRect(h, nullptr, TRUE);
     }
@@ -810,6 +878,8 @@ private:
         cfg->opacity = std::clamp(preview_.opacity, 140, 255);
         cfg->font_size = std::clamp(preview_.font_size, 12, 22);
         cfg->y_offset_percent = std::clamp(preview_.y_offset_percent, 5, 45);
+        cfg->launcher_style = std::clamp(preview_.launcher_style, 0, 1);
+        cfg->chat_style = std::clamp(preview_.chat_style, 0, 1);
         cfg->glass_blur = preview_.glass_blur;
         cfg->bg_color = preview_.bg_color;
         cfg->accent_color = preview_.accent_color;
@@ -880,7 +950,7 @@ private:
         g.FillRectangle(&bgBrush, 0, 0, rc.right, rc.bottom);
         g.FillRectangle(&sideBrush, 0, 0, SIDEBAR_W, rc.bottom);
 
-        Gdiplus::Pen divPen(Gdiplus::Color(35, 255, 255, 255), 1.0f);
+        Gdiplus::Pen divPen(Gdiplus::Color(30, 255, 255, 255), 1.0f);
         g.DrawLine(&divPen, SIDEBAR_W, 0, SIDEBAR_W, rc.bottom);
         g.DrawLine(&divPen, SIDEBAR_W, rc.bottom - FOOTER_H, rc.right, rc.bottom - FOOTER_H);
 
@@ -897,21 +967,36 @@ private:
         g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 20.0f), &whiteBr);
 
         static const wchar_t* tabs[6] = { L"General", L"Appearance", L"Folders", L"Bangs & Web", L"Commands", L"AI" };
+        static const LineIcons::IconKind tabIcons[6] = {
+            LineIcons::IconKind::Gear,
+            LineIcons::IconKind::Sliders,
+            LineIcons::IconKind::Folder,
+            LineIcons::IconKind::Browser,
+            LineIcons::IconKind::Command,
+            LineIcons::IconKind::Sparkles
+        };
+
         for (int i = 0; i < 6; ++i) {
             float y = 72.0f + i * 44.0f;
             nav_rects_[i] = { 12, (LONG)y, SIDEBAR_W - 12, (LONG)(y + 36) };
-            if (i == active_tab_) {
+            bool sel = (i == active_tab_);
+            if (sel) {
                 Gdiplus::GraphicsPath p;
                 addRoundedRect(p, 12.0f, y, (float)(SIDEBAR_W - 24), 36.0f, 8.0f);
                 Gdiplus::SolidBrush selBr(Gdiplus::Color(45, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
                 g.FillPath(&selBr, &p);
-                g.FillRectangle(&accBr, 14.0f, y + 8.0f, 3.0f, 20.0f);
+                Gdiplus::Pen selPen(Gdiplus::Color(85, GetRValue(acc), GetGValue(acc), GetBValue(acc)), 1.0f);
+                g.DrawPath(&selPen, &p);
             }
-            g.DrawString(tabs[i], -1, &navF, Gdiplus::PointF(28.0f, y + 8.0f),
-                (i == active_tab_) ? &whiteBr : &mutedBr);
+            LineIcons::draw(g, tabIcons[i], 22.0f, y + 10.5f, 15.0f,
+                sel ? Gdiplus::Color(255, GetRValue(acc), GetGValue(acc), GetBValue(acc))
+                    : Gdiplus::Color(190, 148, 152, 165), 1.4f);
+
+            g.DrawString(tabs[i], -1, &navF, Gdiplus::PointF(44.0f, y + 8.0f),
+                sel ? &whiteBr : &mutedBr);
         }
 
-        g.DrawString(tabs[active_tab_], -1, &headF, Gdiplus::PointF((float)(SIDEBAR_W + 26), 20.0f), &whiteBr);
+        g.DrawString(tabs[active_tab_], -1, &headF, Gdiplus::PointF((float)(SIDEBAR_W + 26), 18.0f), &whiteBr);
 
         if (active_tab_ == 1) {
             COLORREF cBg = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), bg);
@@ -919,16 +1004,24 @@ private:
             Gdiplus::SolidBrush sw1(Gdiplus::Color(255, GetRValue(cBg), GetGValue(cBg), GetBValue(cBg)));
             Gdiplus::SolidBrush sw2(Gdiplus::Color(255, GetRValue(cAc), GetGValue(cAc), GetBValue(cAc)));
             Gdiplus::Pen swPen(Gdiplus::Color(120, 255, 255, 255), 1.0f);
-            g.FillRectangle(&sw1, SIDEBAR_W + 26 + 95, 444, 85, 8);
-            g.DrawRectangle(&swPen, SIDEBAR_W + 26 + 95, 444, 85, 8);
-            g.FillRectangle(&sw2, SIDEBAR_W + 26 + 285, 444, 85, 8);
-            g.DrawRectangle(&swPen, SIDEBAR_W + 26 + 285, 444, 85, 8);
+            g.FillRectangle(&sw1, SIDEBAR_W + 26 + 95, 474, 85, 8);
+            g.DrawRectangle(&swPen, SIDEBAR_W + 26 + 95, 474, 85, 8);
+            g.FillRectangle(&sw2, SIDEBAR_W + 26 + 285, 474, 85, 8);
+            g.DrawRectangle(&swPen, SIDEBAR_W + 26 + 285, 474, 85, 8);
         }
 
         if (!status_msg_.empty()) {
             g.DrawString(status_msg_.c_str(), -1, &statF,
                 Gdiplus::PointF((float)(SIDEBAR_W + 20), (float)(rc.bottom - FOOTER_H + 20)), &accBr);
         }
+    }
+
+    bool isToggleActive(UINT ctlId) const {
+        if (ctlId == IDC_STYLE_ZEN)      return preview_.launcher_style == 0;
+        if (ctlId == IDC_STYLE_DOCK)     return preview_.launcher_style == 1;
+        if (ctlId == IDC_CHAT_PILL)      return preview_.chat_style == 0;
+        if (ctlId == IDC_CHAT_HAIRLINE)  return preview_.chat_style == 1;
+        return false;
     }
 
     void drawOwnerButton(LPDRAWITEMSTRUCT dis) {
@@ -938,23 +1031,33 @@ private:
 
         RECT r = dis->rcItem;
         bool primary = (dis->CtlID == IDC_SAVE);
+        bool activeToggle = isToggleActive(dis->CtlID);
         bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 
         COLORREF bg = ctx_->config->bg_color;
         COLORREF acc = ctx_->config->accent_color;
-        COLORREF fill = primary ? shadeColor(acc, pressed ? -25 : 0)
-                                : shadeColor(bg, pressed ? 28 : 18);
 
         Gdiplus::SolidBrush outerBr(Gdiplus::Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
         g.FillRectangle(&outerBr, r.left, r.top, r.right - r.left, r.bottom - r.top);
 
         Gdiplus::GraphicsPath path;
-        addRoundedRect(path, (float)r.left + 1, (float)r.top + 1, (float)(r.right - r.left - 2), (float)(r.bottom - r.top - 2), 7.0f);
-        Gdiplus::SolidBrush fillBr(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-        g.FillPath(&fillBr, &path);
+        addRoundedRect(path, (float)r.left + 1, (float)r.top + 1,
+            (float)(r.right - r.left - 2), (float)(r.bottom - r.top - 2), 7.0f);
 
-        if (!primary) {
-            Gdiplus::Pen borderPen(Gdiplus::Color(55, 255, 255, 255), 1.0f);
+        if (primary) {
+            COLORREF fill = shadeColor(acc, pressed ? -25 : 0);
+            Gdiplus::SolidBrush fillBr(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+            g.FillPath(&fillBr, &path);
+        } else if (activeToggle) {
+            Gdiplus::SolidBrush fillBr(Gdiplus::Color(55, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
+            g.FillPath(&fillBr, &path);
+            Gdiplus::Pen borderPen(Gdiplus::Color(150, GetRValue(acc), GetGValue(acc), GetBValue(acc)), 1.2f);
+            g.DrawPath(&borderPen, &path);
+        } else {
+            COLORREF fill = shadeColor(bg, pressed ? 28 : 16);
+            Gdiplus::SolidBrush fillBr(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+            g.FillPath(&fillBr, &path);
+            Gdiplus::Pen borderPen(Gdiplus::Color(48, 255, 255, 255), 1.0f);
             g.DrawPath(&borderPen, &path);
         }
 
@@ -962,12 +1065,16 @@ private:
         GetWindowTextW(dis->hwndItem, text, 128);
 
         Gdiplus::FontFamily fam(L"Segoe UI");
-        Gdiplus::Font f(&fam, 13.5f, primary ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font f(&fam, 13.0f, (primary || activeToggle) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::SolidBrush txtBr(primary ? Gdiplus::Color(255, 16, 18, 24) : Gdiplus::Color(255, 235, 238, 245));
-        g.DrawString(text, -1, &f, Gdiplus::RectF((float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top)), &sf, &txtBr);
+        Gdiplus::SolidBrush txtBr(primary
+            ? Gdiplus::Color(255, 16, 18, 24)
+            : (activeToggle ? Gdiplus::Color(255, 248, 250, 255) : Gdiplus::Color(255, 215, 220, 232)));
+        g.DrawString(text, -1, &f,
+            Gdiplus::RectF((float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top)),
+            &sf, &txtBr);
     }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1074,25 +1181,66 @@ private:
             }
 
             switch (id) {
+            case IDC_STYLE_ZEN:
+                self->preview_.launcher_style = 0;
+                self->updatePreviewFromControls(h, true);
+                SetTimer(h, TIMER_PREVIEW_HIDE, 1500, nullptr);
+                self->status_msg_ = L"Zen Flow selected. Click 'Save & Apply' to keep.";
+                InvalidateRect(GetDlgItem(h, IDC_STYLE_ZEN), nullptr, FALSE);
+                InvalidateRect(GetDlgItem(h, IDC_STYLE_DOCK), nullptr, FALSE);
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+
+            case IDC_STYLE_DOCK:
+                self->preview_.launcher_style = 1;
+                self->updatePreviewFromControls(h, true);
+                SetTimer(h, TIMER_PREVIEW_HIDE, 1500, nullptr);
+                self->status_msg_ = L"Hybrid Quick-Dock selected. Click 'Save & Apply' to keep.";
+                InvalidateRect(GetDlgItem(h, IDC_STYLE_ZEN), nullptr, FALSE);
+                InvalidateRect(GetDlgItem(h, IDC_STYLE_DOCK), nullptr, FALSE);
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+
+            case IDC_CHAT_PILL:
+                self->preview_.chat_style = 0;
+                self->status_msg_ = L"Right-Aligned Pills selected. Click 'Save & Apply' to keep.";
+                InvalidateRect(GetDlgItem(h, IDC_CHAT_PILL), nullptr, FALSE);
+                InvalidateRect(GetDlgItem(h, IDC_CHAT_HAIRLINE), nullptr, FALSE);
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+
+            case IDC_CHAT_HAIRLINE:
+                self->preview_.chat_style = 1;
+                self->status_msg_ = L"Editorial Hairline selected. Click 'Save & Apply' to keep.";
+                InvalidateRect(GetDlgItem(h, IDC_CHAT_PILL), nullptr, FALSE);
+                InvalidateRect(GetDlgItem(h, IDC_CHAT_HAIRLINE), nullptr, FALSE);
+                InvalidateRect(h, nullptr, TRUE);
+                break;
+
             case IDC_BLUR:
                 self->updatePreviewFromControls(h, true);
                 SetTimer(h, TIMER_PREVIEW_HIDE, 1200, nullptr);
                 break;
+
             case IDC_SAVE:
                 self->saveFromControls(h);
                 break;
+
             case IDC_OPEN_INI:
                 ShellExecuteW(nullptr, L"open", L"notepad.exe", self->ctx_->config->ini_path.c_str(), nullptr, SW_SHOWNORMAL);
                 break;
+
             case IDC_ADD_FOLDER:
                 self->browseAndAddFolder(h);
                 break;
+
             case IDC_UNHIDE:
                 self->ctx_->config->hidden_ids.clear();
                 self->ctx_->config->save();
                 self->status_msg_ = L"All hidden items restored.";
                 InvalidateRect(h, nullptr, TRUE);
                 break;
+
             case IDC_CLEAR_KEY:
                 self->ctx_->config->gemini_api_key.clear();
                 self->ctx_->config->save();
@@ -1103,9 +1251,11 @@ private:
                 self->status_msg_ = L"Saved API key cleared.";
                 InvalidateRect(h, nullptr, TRUE);
                 break;
+
             case IDC_REFRESH_MODELS:
                 self->refreshAvailableModels(h);
                 break;
+
             case IDC_OPEN_HISTORY: {
                 std::wstring histPath = getHistoryPath();
                 std::error_code ec;
@@ -1115,12 +1265,17 @@ private:
                 ShellExecuteW(nullptr, L"open", L"notepad.exe", histPath.c_str(), nullptr, SW_SHOWNORMAL);
                 break;
             }
+
             case IDC_CLEAR_HISTORY: {
                 std::ofstream clearF(std::filesystem::path(getHistoryPath()), std::ios::trunc);
-                self->status_msg_ = L"AI chat history cleared.";
+                std::error_code ec;
+                std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
+                if (self->ctx_->reload_config) self->ctx_->reload_config();
+                self->status_msg_ = L"AI chat history & recent chats cleared.";
                 InvalidateRect(h, nullptr, TRUE);
                 break;
             }
+
             case IDC_RESET:
                 self->ctx_->config->setDefaults();
                 self->ctx_->config->save();
@@ -1128,9 +1283,10 @@ private:
                 DestroyWindow(h);
                 self->openWindow();
                 break;
-            case IDC_PRESET_GLASS:   self->applyPreset(h, 680, 58, 48, 12, 240, true,  L"#16161C", L"#63B3ED"); break;
+
+            case IDC_PRESET_GLASS:   self->applyPreset(h, 680, 58, 46, 12, 240, true,  L"#16161C", L"#63B3ED"); break;
             case IDC_PRESET_OLED:    self->applyPreset(h, 680, 56, 46, 10, 252, false, L"#0A0A0D", L"#A78BFA"); break;
-            case IDC_PRESET_NORD:    self->applyPreset(h, 700, 58, 48, 14, 242, true,  L"#2E3440", L"#88C0D0"); break;
+            case IDC_PRESET_NORD:    self->applyPreset(h, 700, 58, 46, 14, 242, true,  L"#2E3440", L"#88C0D0"); break;
             case IDC_PRESET_COMPACT: self->applyPreset(h, 540, 48, 40, 8,  245, false, L"#18181F", L"#34D399"); break;
             }
             return 0;
