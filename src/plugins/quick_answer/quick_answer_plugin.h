@@ -1,6 +1,5 @@
 #pragma once
 #include <windows.h>
-#include <winhttp.h>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -12,6 +11,7 @@
 #include <ctime>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
+#include "../../core/http_utils.h"
 
 class QuickAnswerPlugin : public IPlugin {
     struct ChatTurn {
@@ -24,98 +24,6 @@ class QuickAnswerPlugin : public IPlugin {
     std::mutex session_mtx_;
     std::vector<ChatTurn> turns_;
     std::atomic<uint64_t> session_id_{ 0 };
-
-    static std::wstring sanitizeApiKey(const std::wstring& raw) {
-        std::wstring clean;
-        clean.reserve(raw.size());
-        for (wchar_t c : raw) {
-            if (c >= 33 && c <= 126 && c != L'"' && c != L'\'') {
-                clean.push_back(c);
-            }
-        }
-        return clean;
-    }
-
-    static std::wstring describeWinHttpError(DWORD err, const wchar_t* stage) {
-        if (err == 12007) return L"DNS failed (12007) - cannot resolve generativelanguage.googleapis.com.";
-        if (err == 12002) return L"Connection timed out (12002) at " + std::wstring(stage) + L".";
-        if (err == 12029) return L"Cannot connect (12029) - blocked by firewall, proxy, or offline.";
-        if (err == 12175) return L"TLS/SSL handshake failed (12175) - check system date/time or VPN.";
-        return L"WinHTTP error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
-    }
-
-    static bool runWinHttpPost(const std::wstring& host, const std::wstring& path,
-                               const std::wstring& headers, const std::string& body,
-                               std::string& outBody, DWORD& outStatus,
-                               DWORD& outErr, const wchar_t*& outStage) {
-        static constexpr DWORD kTls12 = 0x00000800;
-        static constexpr DWORD kTls13 = 0x00002000;
-        const DWORD accessModes[2] = { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY };
-
-        outBody.clear();
-        outStatus = 0;
-        outErr = 0;
-        outStage = L"Open";
-
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", accessModes[attempt],
-                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (!hSession) {
-                outErr = GetLastError();
-                outStage = L"Open";
-                continue;
-            }
-
-            DWORD prot = kTls12 | kTls13;
-            if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot))) {
-                prot = kTls12;
-                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
-            }
-            WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 60000);
-
-            bool ok = false;
-            HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-            if (!hConnect) {
-                outErr = GetLastError();
-                outStage = L"Connect";
-            } else {
-                HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
-                    nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-                if (!hRequest) {
-                    outErr = GetLastError();
-                    outStage = L"OpenRequest";
-                } else {
-                    if (!WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L,
-                            (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)) {
-                        outErr = GetLastError();
-                        outStage = L"SendRequest";
-                    } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-                        outErr = GetLastError();
-                        outStage = L"ReceiveResponse";
-                    } else {
-                        DWORD sz = sizeof(outStatus);
-                        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
-
-                        DWORD avail = 0;
-                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                            std::string chunk(avail, '\0');
-                            DWORD read = 0;
-                            if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
-                                outBody.append(chunk.data(), read);
-                            }
-                        }
-                        ok = true;
-                    }
-                    WinHttpCloseHandle(hRequest);
-                }
-                WinHttpCloseHandle(hConnect);
-            }
-            WinHttpCloseHandle(hSession);
-            if (ok) return true;
-        }
-        return false;
-    }
 
     static std::string jsonEscape(const std::string& s) {
         std::string out;
@@ -299,7 +207,7 @@ class QuickAnswerPlugin : public IPlugin {
     void fetchGeminiAnswer(const std::wstring& prompt) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
-        std::wstring apiKey = sanitizeApiKey(ctx_->config->gemini_api_key);
+        std::wstring apiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
         std::wstring model = ctx_->config->gemini_model.empty()
             ? L"gemini-3.5-flash-lite"
             : ctx_->config->gemini_model;
@@ -327,16 +235,27 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::thread([this, prompt, apiKey, model, mySession, snapshot]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
-            std::wstring headers = L"Content-Type: application/json\r\nx-goog-api-key: " + apiKey + L"\r\n";
+            std::vector<std::string> headers = {
+                "Content-Type: application/json",
+                "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+            };
             std::string body = buildRequestJson(snapshot);
 
             std::string response;
             DWORD statusCode = 0;
-            DWORD lastErr = 0;
-            const wchar_t* errStage = L"Open";
+            std::wstring netErr;
 
-            bool ok = runWinHttpPost(L"generativelanguage.googleapis.com", path, headers, body,
-                response, statusCode, lastErr, errStage);
+            bool ok = HttpUtils::httpsRequest(
+                L"POST",
+                L"generativelanguage.googleapis.com",
+                path,
+                headers,
+                body,
+                60,
+                response,
+                statusCode,
+                netErr
+            );
 
             if (session_id_.load() != mySession) return;
 
@@ -354,7 +273,7 @@ class QuickAnswerPlugin : public IPlugin {
             };
 
             if (!ok) {
-                showError(L"Connection Error", describeWinHttpError(lastErr, errStage));
+                showError(L"Connection Error", netErr);
                 return;
             }
 
