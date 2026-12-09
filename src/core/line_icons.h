@@ -8,10 +8,15 @@
 #include <vector>
 #include <array>
 #include <list>
+#include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <fstream>
 #include <filesystem>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <cwctype>
 #include <cmath>
@@ -80,7 +85,7 @@ namespace LineIcons {
     }
 
     inline std::wstring toLow(std::wstring s) {
-        for (auto& c : s) c = (wchar_t)towlower(c);
+        for (auto& c : s) c = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : static_cast<wchar_t>(towlower(c));
         return s;
     }
 
@@ -105,17 +110,16 @@ namespace LineIcons {
     }
 
     inline IconKind resolveForFilePath(const std::wstring& path, const std::wstring& title) {
-        if (!path.empty()) {
-            DWORD attrs = GetFileAttributesW(path.c_str());
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                return IconKind::Folder;
-            }
-        }
-
         std::wstring ref = !path.empty() ? toLow(path) : toLow(title);
         size_t dot = ref.find_last_of(L'.');
         size_t slash = ref.find_last_of(L"\\/");
         if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) {
+            if (!path.empty()) {
+                DWORD attrs = GetFileAttributesW(path.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    return IconKind::Folder;
+                }
+            }
             return IconKind::File;
         }
         std::wstring ext = ref.substr(dot);
@@ -745,9 +749,9 @@ namespace LineIcons {
         }
     }
 
-    // ==================== PERSISTENT LAZY AUTO LINE-ART ICON CACHE ====================
-    // Zero startup scan. Extracts UWP/Win32 icons or user-imported images ONCE,
-    // saves a tiny 1 KB 32x32 alpha mask in icon_cache/, and keeps <= 64 masks in RAM.
+    // ==================== NON-BLOCKING ASYNC AUTO LINE-ART ICON CACHE ====================
+    // UI thread ONLY does O(1) RAM LRU lookups. Disk reads, Shell COM extraction, and
+    // Sobel conversion run on a single low-priority background thread (0ms typing stalls).
     struct CachedAppInfo {
         std::wstring key;
         std::wstring title;
@@ -766,11 +770,25 @@ namespace LineIcons {
             std::array<uint8_t, kMaskSize * kMaskSize> alpha{};
         };
 
+        struct LoadJob {
+            std::wstring key;
+            std::wstring title;
+            std::wstring shell_path;
+            int preset = 0;
+        };
+
         std::mutex mtx_;
+        std::condition_variable cv_;
         std::list<std::wstring> lru_order_;
         std::unordered_map<std::wstring, std::pair<MaskEntry, std::list<std::wstring>::iterator>> ram_cache_;
         std::unordered_map<std::wstring, CachedAppInfo> index_;
+        std::unordered_set<std::wstring> custom_src_keys_;
+        std::deque<LoadJob> work_queue_;
+        std::unordered_set<std::wstring> pending_keys_;
         bool index_loaded_ = false;
+        bool worker_started_ = false;
+        HWND notify_hwnd_ = nullptr;
+        UINT notify_msg_ = 0;
 
         static std::filesystem::path getCacheDir() {
             return std::filesystem::path(AppConfig::getExeDir()) / L"icon_cache";
@@ -779,7 +797,7 @@ namespace LineIcons {
         static std::wstring hashKey(const std::wstring& s) {
             uint64_t h = 14695981039346656037ULL;
             for (wchar_t c : s) {
-                wchar_t lc = (wchar_t)towlower(c);
+                wchar_t lc = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : static_cast<wchar_t>(towlower(c));
                 h ^= static_cast<uint64_t>(lc & 0xFF);
                 h *= 1099511628211ULL;
                 h ^= static_cast<uint64_t>((lc >> 8) & 0xFF);
@@ -793,7 +811,9 @@ namespace LineIcons {
         void loadIndexLocked() {
             if (index_loaded_) return;
             index_loaded_ = true;
-            std::ifstream f(getCacheDir() / L"index.txt");
+            custom_src_keys_.clear();
+            auto dir = getCacheDir();
+            std::ifstream f(dir / L"index.txt");
             if (!f.is_open()) return;
             std::string lineUtf8;
             while (std::getline(f, lineUtf8)) {
@@ -809,7 +829,8 @@ namespace LineIcons {
                 info.title = line.substr(p2 + 1, p3 - p2 - 1);
                 info.shell_path = line.substr(p3 + 1);
                 std::error_code ec;
-                info.has_custom_image = std::filesystem::exists(getCacheDir() / (info.key + L".src"), ec);
+                info.has_custom_image = std::filesystem::exists(dir / (info.key + L".src"), ec);
+                if (info.has_custom_image) custom_src_keys_.insert(info.key);
                 if (!info.key.empty()) index_[info.key] = std::move(info);
             }
         }
@@ -879,7 +900,6 @@ namespace LineIcons {
             f.write(reinterpret_cast<const char*>(bgra.data()), bgra.size());
         }
 
-        // High-quality bilinear resample from arbitrary BGRA bitmap into 32x32 BGRA
         static void resampleTo32x32(const uint8_t* src, int sw, int sh,
                                     std::array<uint8_t, kMaskSize * kMaskSize * 4>& dst) {
             for (int y = 0; y < kMaskSize; ++y) {
@@ -913,7 +933,6 @@ namespace LineIcons {
             }
         }
 
-        // Direct 32-bit GetDIBits extraction from HBITMAP (preserves true 8-bit alpha channel)
         static bool extractFromHBitmap(HBITMAP hBmp, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (!hBmp) return false;
             BITMAP bm{};
@@ -926,7 +945,7 @@ namespace LineIcons {
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = sw;
-            bmi.bmiHeader.biHeight = -sh; // Top-down
+            bmi.bmiHeader.biHeight = -sh;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
@@ -945,7 +964,6 @@ namespace LineIcons {
             }
             if (!anyRgb && !anyAlpha) return false;
 
-            // Legacy 24/32-bit opaque HBITMAP without alpha channel
             if (!anyAlpha && anyRgb) {
                 for (size_t i = 0; i < raw.size(); i += 4) raw[i + 3] = 255;
             }
@@ -954,7 +972,6 @@ namespace LineIcons {
             return true;
         }
 
-        // Exact alpha reconstruction from HICON via dual black/white background rendering
         static bool extractFromHIcon(HICON hIcon, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (!hIcon) return false;
             constexpr int N = kMaskSize;
@@ -1011,7 +1028,6 @@ namespace LineIcons {
             return ok;
         }
 
-        // Extracts 32x32 BGRA icon reliably for both Win32 apps AND Windows prebuilt UWP apps
         static bool extract32x32Bgra(const std::wstring& shellPath, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (shellPath.empty()) return false;
 
@@ -1035,7 +1051,6 @@ namespace LineIcons {
                 return false;
             };
 
-            // 1. Primary: SHCreateItemFromParsingName (handles .exe, .lnk, and shell:AppsFolder\<AUMID>)
             IShellItemImageFactory* pFactory = nullptr;
             if (SUCCEEDED(SHCreateItemFromParsingName(shellPath.c_str(), nullptr, IID_PPV_ARGS(&pFactory))) && pFactory) {
                 bool ok = tryFactory(pFactory);
@@ -1043,7 +1058,6 @@ namespace LineIcons {
                 if (ok) return true;
             }
 
-            // 2. If bare AUMID without prefix, retry with shell:AppsFolder\ prefix
             if (shellPath.find(L'\\') == std::wstring::npos && shellPath.find(L'!') != std::wstring::npos) {
                 std::wstring prefixed = L"shell:AppsFolder\\" + shellPath;
                 if (SUCCEEDED(SHCreateItemFromParsingName(prefixed.c_str(), nullptr, IID_PPV_ARGS(&pFactory))) && pFactory) {
@@ -1053,7 +1067,6 @@ namespace LineIcons {
                 }
             }
 
-            // 3. Fallback: SHGetFileInfoW for Win32 executables & shortcuts
             SHFILEINFOW sfi{};
             if (SHGetFileInfoW(shellPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
                 bool ok = extractFromHIcon(sfi.hIcon, bgra);
@@ -1063,12 +1076,10 @@ namespace LineIcons {
             return false;
         }
 
-        // Loads any user-selected image file (.png/.jpg/.ico/.bmp/.webp) into 32x32 BGRA
         static bool loadImageFileTo32x32Bgra(const std::wstring& filePath,
                                              std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (filePath.empty()) return false;
 
-            // Try GDI+ Bitmap first (handles PNG, JPG, BMP, GIF, TIFF, ICO)
             {
                 Gdiplus::Bitmap bmp(filePath.c_str());
                 if (bmp.GetLastStatus() == Gdiplus::Ok && bmp.GetWidth() > 0 && bmp.GetHeight() > 0) {
@@ -1092,7 +1103,6 @@ namespace LineIcons {
                 }
             }
 
-            // Fallback for multi-size .ico files
             HICON hIcon = (HICON)LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
             if (hIcon) {
                 bool ok = extractFromHIcon(hIcon, bgra);
@@ -1102,7 +1112,6 @@ namespace LineIcons {
             return false;
         }
 
-        // Converts 32x32 BGRA into crisp line-art / silhouette alpha mask with automatic solid-tile keying
         static bool buildMaskFromBgra(const std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra,
                                       int preset, MaskEntry& out) {
             constexpr int N = kMaskSize;
@@ -1125,7 +1134,6 @@ namespace LineIcons {
             }
             if (nonZeroAlpha < 8) return false;
 
-            // Detect opaque solid-colored tile (common in Windows prebuilt UWP apps & solid-bg JPGs)
             float bgR = 0.0f, bgG = 0.0f, bgB = 0.0f;
             int borderOpaque = 0;
             int borderTotal = 0;
@@ -1163,7 +1171,6 @@ namespace LineIcons {
             }
 
             if (isSolidTile) {
-                // Key out the solid background tile so only the inner app symbol remains
                 for (int y = 0; y < N; ++y) {
                     for (int x = 0; x < N; ++x) {
                         float dist = std::sqrt(
@@ -1181,7 +1188,6 @@ namespace LineIcons {
             out.valid = true;
 
             if (preset == 3) {
-                // Preset 3: Clean Monochrome Silhouette
                 for (int y = 0; y < N; ++y) {
                     for (int x = 0; x < N; ++x) {
                         float v = alp[y][x] * (isSolidTile ? 1.0f : (0.68f + 0.32f * lum[y][x]));
@@ -1191,7 +1197,6 @@ namespace LineIcons {
                 return true;
             }
 
-            // Premultiply luminance by effective alpha for edge detection
             float pLum[N][N]{};
             for (int y = 0; y < N; ++y)
                 for (int x = 0; x < N; ++x)
@@ -1252,10 +1257,110 @@ namespace LineIcons {
             return true;
         }
 
+        void loadOrBuildMask(const LoadJob& job, MaskEntry& entry) {
+            if (!loadMaskFromDisk(job.key, job.preset, entry)) {
+                std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
+                bool gotPixels = loadCustomSrcFromDisk(job.key, bgra) || extract32x32Bgra(job.shell_path, bgra);
+                if (!gotPixels || !buildMaskFromBgra(bgra, job.preset, entry)) {
+                    entry.valid = false;
+                    entry.preset = job.preset;
+                } else {
+                    saveMaskToDisk(job.key, entry);
+                }
+            }
+        }
+
+        void ensureWorkerLocked() {
+            if (worker_started_) return;
+            worker_started_ = true;
+            std::thread([this]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                bool dirtyIndex = false;
+                while (true) {
+                    LoadJob job;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx_);
+                        if (work_queue_.empty()) {
+                            if (dirtyIndex) {
+                                saveIndexLocked();
+                                dirtyIndex = false;
+                            }
+                            cv_.wait(lock, [this]() { return !work_queue_.empty(); });
+                        }
+                        job = std::move(work_queue_.front());
+                        work_queue_.pop_front();
+                    }
+
+                    MaskEntry entry;
+                    loadOrBuildMask(job, entry);
+
+                    HWND targetHwnd = nullptr;
+                    UINT targetMsg = 0;
+                    bool shouldNotify = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mtx_);
+                        loadIndexLocked();
+                        putRamLocked(job.key, entry);
+                        pending_keys_.erase(job.key);
+                        if (entry.valid) {
+                            bool isCustom = (custom_src_keys_.count(job.key) > 0);
+                            auto& rec = index_[job.key];
+                            if (rec.key != job.key || rec.preset != job.preset || rec.title != job.title ||
+                                rec.shell_path != job.shell_path || rec.has_custom_image != isCustom) {
+                                rec = { job.key, job.title, job.shell_path, job.preset, isCustom };
+                                dirtyIndex = true;
+                            }
+                            if (work_queue_.empty()) {
+                                targetHwnd = notify_hwnd_;
+                                targetMsg = notify_msg_;
+                                shouldNotify = (targetHwnd != nullptr && targetMsg != 0);
+                            }
+                        }
+                    }
+
+                    if (shouldNotify) {
+                        PostMessageW(targetHwnd, targetMsg, 0, 0);
+                    }
+                }
+            }).detach();
+        }
+
+        static void blitMask(Gdiplus::Graphics& g, const MaskEntry& entry,
+                             float x, float y, float size, const Gdiplus::Color& color) {
+            alignas(4) uint8_t pixels[kMaskSize * kMaskSize * 4];
+            const uint8_t cr = color.GetR();
+            const uint8_t cg = color.GetG();
+            const uint8_t cb = color.GetB();
+            const uint8_t ca = color.GetA();
+
+            for (int i = 0; i < kMaskSize * kMaskSize; ++i) {
+                uint8_t a = static_cast<uint8_t>((entry.alpha[i] * ca) / 255);
+                pixels[i * 4 + 0] = cb;
+                pixels[i * 4 + 1] = cg;
+                pixels[i * 4 + 2] = cr;
+                pixels[i * 4 + 3] = a;
+            }
+
+            Gdiplus::Bitmap bmp(kMaskSize, kMaskSize, kMaskSize * 4, PixelFormat32bppARGB, pixels);
+            auto prevInterp = g.GetInterpolationMode();
+            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+            g.DrawImage(&bmp, Gdiplus::RectF(x, y, size, size));
+            g.SetInterpolationMode(prevInterp);
+        }
+
     public:
+        // Immortal singleton avoids static-destruction races with the detached background worker
         static AppIconCache& instance() {
-            static AppIconCache inst;
-            return inst;
+            static AppIconCache* inst = new AppIconCache();
+            return *inst;
+        }
+
+        void setNotifyWindow(HWND hwnd, UINT msg) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            notify_hwnd_ = hwnd;
+            notify_msg_ = msg;
+            loadIndexLocked();
         }
 
         static const wchar_t* presetName(int preset) {
@@ -1273,9 +1378,10 @@ namespace LineIcons {
             return hashKey(!shellPath.empty() ? shellPath : title);
         }
 
-        bool hasCustomSource(const std::wstring& key) const {
-            std::error_code ec;
-            return std::filesystem::exists(getCacheDir() / (key + L".src"), ec);
+        bool hasCustomSource(const std::wstring& key) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            loadIndexLocked();
+            return custom_src_keys_.count(key) > 0;
         }
 
         bool drawAutoIcon(Gdiplus::Graphics& g,
@@ -1283,7 +1389,8 @@ namespace LineIcons {
                           const std::wstring& shellPath,
                           int preset,
                           float x, float y, float size,
-                          const Gdiplus::Color& color) {
+                          const Gdiplus::Color& color,
+                          bool allowSync = true) {
             if (shellPath.empty() || preset == 4) return false;
             std::wstring key = makeAppKey(shellPath, title);
 
@@ -1299,25 +1406,24 @@ namespace LineIcons {
                     lru_order_.push_front(key);
                     it->second.second = lru_order_.begin();
                     found = true;
+                } else if (!allowSync) {
+                    if (pending_keys_.insert(key).second) {
+                        work_queue_.push_back({ key, title, shellPath, preset });
+                        ensureWorkerLocked();
+                        cv_.notify_one();
+                    }
+                    return false; // Instant fallback icon while worker loads in background
                 }
             }
 
             if (!found) {
-                if (!loadMaskFromDisk(key, preset, entry)) {
-                    std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
-                    bool gotPixels = loadCustomSrcFromDisk(key, bgra) || extract32x32Bgra(shellPath, bgra);
-                    if (!gotPixels || !buildMaskFromBgra(bgra, preset, entry)) {
-                        entry.valid = false;
-                        entry.preset = preset;
-                    } else {
-                        saveMaskToDisk(key, entry);
-                    }
-                }
+                LoadJob job{ key, title, shellPath, preset };
+                loadOrBuildMask(job, entry);
                 std::lock_guard<std::mutex> lock(mtx_);
                 loadIndexLocked();
                 putRamLocked(key, entry);
                 if (entry.valid) {
-                    bool isCustom = hasCustomSource(key);
+                    bool isCustom = (custom_src_keys_.count(key) > 0);
                     auto& rec = index_[key];
                     bool changed = (rec.key != key || rec.preset != preset || rec.title != title ||
                                     rec.shell_path != shellPath || rec.has_custom_image != isCustom);
@@ -1327,30 +1433,10 @@ namespace LineIcons {
             }
 
             if (!entry.valid) return false;
-
-            alignas(4) uint8_t pixels[kMaskSize * kMaskSize * 4];
-            const uint8_t cr = color.GetR();
-            const uint8_t cg = color.GetG();
-            const uint8_t cb = color.GetB();
-            const uint8_t ca = color.GetA();
-
-            for (int i = 0; i < kMaskSize * kMaskSize; ++i) {
-                uint8_t a = static_cast<uint8_t>((entry.alpha[i] * ca) / 255);
-                pixels[i * 4 + 0] = cb;
-                pixels[i * 4 + 1] = cg;
-                pixels[i * 4 + 2] = cr;
-                pixels[i * 4 + 3] = a;
-            }
-
-            Gdiplus::Bitmap bmp(kMaskSize, kMaskSize, kMaskSize * 4, PixelFormat32bppARGB, pixels);
-            auto prevInterp = g.GetInterpolationMode();
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(&bmp, Gdiplus::RectF(x, y, size, size));
-            g.SetInterpolationMode(prevInterp);
+            blitMask(g, entry, x, y, size, color);
             return true;
         }
 
-        // Imports a custom user image (.png/.jpg/.ico/.bmp) and converts it into a cached line-art mask
         bool importCustomImage(const std::wstring& title, const std::wstring& shellPath,
                                const std::wstring& imageFilePath, int preset) {
             std::array<uint8_t, kMaskSize * kMaskSize * 4> bgra{};
@@ -1366,21 +1452,24 @@ namespace LineIcons {
 
             std::lock_guard<std::mutex> lock(mtx_);
             loadIndexLocked();
+            custom_src_keys_.insert(key);
             putRamLocked(key, entry);
             index_[key] = { key, title, shellPath, effPreset, true };
             saveIndexLocked();
             return true;
         }
 
-        // Removes custom imported image and reverts to extracting the Windows Shell icon
         bool resetCustomImage(const std::wstring& title, const std::wstring& shellPath, int preset) {
             std::wstring key = makeAppKey(shellPath, title);
             std::error_code ec;
             std::filesystem::remove(getCacheDir() / (key + L".src"), ec);
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                custom_src_keys_.erase(key);
+            }
             return retryAppIcon(title, shellPath, preset);
         }
 
-        // Regenerates one specific app's cached icon (uses custom .src image if present)
         bool retryAppIcon(const std::wstring& title, const std::wstring& shellPath, int newPreset) {
             std::wstring key = makeAppKey(shellPath, title);
             std::error_code ec;
@@ -1425,12 +1514,15 @@ namespace LineIcons {
             ram_cache_.clear();
             lru_order_.clear();
             index_.clear();
+            custom_src_keys_.clear();
+            work_queue_.clear();
+            pending_keys_.clear();
             std::error_code ec;
             std::filesystem::remove_all(getCacheDir(), ec);
         }
     };
 
-    // Unified icon renderer used across Palette rows, Quick-Dock, and Settings previews
+    // Unified icon renderer (PaletteWindow passes allowSync=false for 0ms UI latency)
     inline void drawForItem(Gdiplus::Graphics& g,
                             const AppConfig& cfg,
                             const std::wstring& category,
@@ -1439,7 +1531,8 @@ namespace LineIcons {
                             const std::wstring& shellPath,
                             float x, float y, float size,
                             const Gdiplus::Color& color,
-                            float strokePx = 1.45f) {
+                            float strokePx = 1.45f,
+                            bool allowSync = true) {
         if (cfg.icon_mode == 3) return; // Hidden (Text Only)
 
         bool isApp = (toLow(category) == L"apps");
@@ -1458,7 +1551,7 @@ namespace LineIcons {
 
             if (cfg.icon_mode == 2) {
                 int preset = hasCustomPreset ? it->second : 3;
-                if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color))
+                if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color, allowSync))
                     return;
             } else {
                 if (hasCustomImg || hasCustomPreset) {
@@ -1467,13 +1560,13 @@ namespace LineIcons {
                         draw(g, resolve(category, badge, title, shellPath, false), x, y, size, color, strokePx);
                         return;
                     }
-                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color))
+                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, preset, x, y, size, color, allowSync))
                         return;
                 } else if (isBrandIcon(brandOrGen)) {
                     draw(g, brandOrGen, x, y, size, color, strokePx);
                     return;
                 } else {
-                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, 0, x, y, size, color))
+                    if (AppIconCache::instance().drawAutoIcon(g, title, shellPath, 0, x, y, size, color, allowSync))
                         return;
                 }
             }
