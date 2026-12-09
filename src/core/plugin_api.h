@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -75,8 +76,14 @@ public:
     ) { return false; }
 };
 
+inline wchar_t fastLowerChar(wchar_t c) {
+    if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + 32);
+    if (c < 128) return c;
+    return static_cast<wchar_t>(towlower(c));
+}
+
 inline std::wstring toLower(std::wstring s) {
-    for (auto& c : s) c = (wchar_t)towlower(c);
+    for (auto& c : s) c = fastLowerChar(c);
     return s;
 }
 
@@ -85,7 +92,7 @@ inline std::vector<std::wstring> splitWords(const std::wstring& s) {
     std::wstring cur;
     for (wchar_t c : s) {
         if (iswalnum(c)) {
-            cur.push_back((wchar_t)towlower(c));
+            cur.push_back(fastLowerChar(c));
         } else if (!cur.empty()) {
             out.push_back(cur);
             cur.clear();
@@ -95,63 +102,118 @@ inline std::vector<std::wstring> splitWords(const std::wstring& s) {
     return out;
 }
 
-// Fast Damerau-Levenshtein distance (handles missing, extra, wrong, or swapped letters)
-inline int editDistance(const std::wstring& a, const std::wstring& b) {
-    const size_t n = a.size(), m = b.size();
-    if (n == 0) return (int)m;
-    if (m == 0) return (int)n;
-    if (std::abs((int)n - (int)m) > 2) return 3;
-
-    std::vector<std::vector<int>> dp(n + 1, std::vector<int>(m + 1, 0));
-    for (size_t i = 0; i <= n; ++i) dp[i][0] = (int)i;
-    for (size_t j = 0; j <= m; ++j) dp[0][j] = (int)j;
-
-    for (size_t i = 1; i <= n; ++i) {
-        for (size_t j = 1; j <= m; ++j) {
-            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
-            int val = std::min({ dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost });
-            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                val = std::min(val, dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = val;
-        }
+// Zero-allocation tokenizer over an already-lowercased wstring_view
+inline size_t splitWordsView(std::wstring_view s, std::wstring_view* out, size_t maxOut) {
+    size_t count = 0;
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n && count < maxOut) {
+        while (i < n && !iswalnum(s[i])) ++i;
+        if (i >= n) break;
+        size_t start = i;
+        while (i < n && iswalnum(s[i])) ++i;
+        out[count++] = s.substr(start, i - start);
     }
-    return dp[n][m];
+    return count;
 }
 
-// Typo-tolerant fuzzy scorer
-inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& target) {
-    if (query_lower.empty()) return 10;
-    std::wstring t = toLower(target);
-    if (t == query_lower) return 1000;
-    if (t.rfind(query_lower, 0) == 0) return 820 - (int)t.size();
-    size_t pos = t.find(query_lower);
-    if (pos != std::wstring::npos) return 550 - (int)pos * 4;
+// Zero-allocation Damerau-Levenshtein distance with early cutoff (> 2 returns 3)
+inline int editDistance(std::wstring_view a, std::wstring_view b) {
+    const size_t n = a.size(), m = b.size();
+    if (n == 0) return static_cast<int>(m);
+    if (m == 0) return static_cast<int>(n);
+    if (std::abs(static_cast<int>(n) - static_cast<int>(m)) > 2) return 3;
 
-    size_t qi = 0;
-    int bonus = 0;
-    for (size_t ti = 0; ti < t.size() && qi < query_lower.size(); ++ti) {
-        if (t[ti] == query_lower[qi]) {
-            if (ti == 0 || t[ti - 1] == L' ' || t[ti - 1] == L'-' || t[ti - 1] == L'_') bonus += 18;
-            qi++;
+    constexpr size_t kMaxStack = 48;
+    if (n > kMaxStack || m > kMaxStack) return 3;
+
+    int prev2[kMaxStack + 1]{};
+    int prev1[kMaxStack + 1]{};
+    int curr[kMaxStack + 1]{};
+
+    for (size_t j = 0; j <= m; ++j) prev1[j] = static_cast<int>(j);
+
+    for (size_t i = 1; i <= n; ++i) {
+        curr[0] = static_cast<int>(i);
+        int rowMin = curr[0];
+        const wchar_t ca = a[i - 1];
+        for (size_t j = 1; j <= m; ++j) {
+            const wchar_t cb = b[j - 1];
+            int cost = (ca == cb) ? 0 : 1;
+            int val = std::min({ prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost });
+            if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
+                val = std::min(val, prev2[j - 2] + 1);
+            }
+            curr[j] = val;
+            if (val < rowMin) rowMin = val;
+        }
+        if (rowMin > 2) return 3;
+        for (size_t j = 0; j <= m; ++j) {
+            prev2[j] = prev1[j];
+            prev1[j] = curr[j];
         }
     }
-    if (qi == query_lower.size()) return 260 + bonus - (int)t.size();
+    return prev1[m];
+}
 
-    if (query_lower.size() >= 3) {
-        auto qWords = splitWords(query_lower);
-        auto tWords = splitWords(t);
-        if (!qWords.empty() && !tWords.empty()) {
+// Zero-allocation typo-tolerant fuzzy scorer
+inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& target) {
+    if (query_lower.empty()) return 10;
+    const size_t qLen = query_lower.size();
+    const size_t tLen = target.size();
+    if (tLen == 0) return 0;
+
+    wchar_t stackBuf[256];
+    std::wstring heapBuf;
+    wchar_t* tData = stackBuf;
+    if (tLen > 256) {
+        heapBuf.resize(tLen);
+        tData = heapBuf.data();
+    }
+    for (size_t i = 0; i < tLen; ++i) tData[i] = fastLowerChar(target[i]);
+
+    std::wstring_view q(query_lower);
+    std::wstring_view t(tData, tLen);
+
+    if (t == q) return 1000;
+    if (tLen >= qLen && t.compare(0, qLen, q) == 0) return 820 - static_cast<int>(tLen);
+
+    size_t pos = t.find(q);
+    if (pos != std::wstring_view::npos) return 550 - static_cast<int>(pos) * 4;
+
+    // Fast ordered subsequence check
+    if (qLen <= tLen) {
+        size_t qi = 0;
+        int bonus = 0;
+        for (size_t ti = 0; ti < tLen && qi < qLen; ++ti) {
+            if (t[ti] == q[qi]) {
+                if (ti == 0 || t[ti - 1] == L' ' || t[ti - 1] == L'-' || t[ti - 1] == L'_') bonus += 18;
+                ++qi;
+            }
+        }
+        if (qi == qLen) return 260 + bonus - static_cast<int>(tLen);
+    }
+
+    // Typo-tolerant word fallback (zero heap allocations)
+    if (qLen >= 3) {
+        std::wstring_view qWords[12];
+        std::wstring_view tWords[32];
+        size_t qCnt = splitWordsView(q, qWords, 12);
+        size_t tCnt = splitWordsView(t, tWords, 32);
+        if (qCnt > 0 && tCnt > 0) {
             int total = 0;
-            int matched = 0;
-            for (const auto& qw : qWords) {
+            size_t matched = 0;
+            for (size_t wi = 0; wi < qCnt; ++wi) {
+                std::wstring_view qw = qWords[wi];
                 int bestWordScore = 0;
                 int maxDist = (qw.size() >= 6) ? 2 : 1;
-                for (const auto& tw : tWords) {
-                    if (tw.rfind(qw, 0) == 0) {
+                for (size_t ti = 0; ti < tCnt; ++ti) {
+                    std::wstring_view tw = tWords[ti];
+                    if (tw.size() >= qw.size() && tw.compare(0, qw.size(), qw) == 0) {
                         bestWordScore = std::max(bestWordScore, 420);
+                        break;
                     } else if (qw.size() >= 3) {
-                        std::wstring cmp = (tw.size() > qw.size() + 1) ? tw.substr(0, qw.size()) : tw;
+                        std::wstring_view cmp = (tw.size() > qw.size() + 1) ? tw.substr(0, qw.size()) : tw;
                         int d = editDistance(qw, cmp);
                         if (d <= maxDist) {
                             bestWordScore = std::max(bestWordScore, (d == 1 ? 300 : 180) - d * 40);
@@ -159,49 +221,70 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
                     }
                 }
                 if (bestWordScore > 0) {
-                    matched++;
+                    ++matched;
                     total += bestWordScore;
+                } else {
+                    return 0; // Early exit as soon as one query word fails
                 }
             }
-            if (matched == (int)qWords.size()) {
-                return total / (int)qWords.size();
+            if (matched == qCnt) {
+                return total / static_cast<int>(qCnt);
             }
         }
     }
     return 0;
 }
 
-// Multi-word + typo-tolerant synonym matcher
+// Zero-allocation multi-word + typo-tolerant synonym matcher
 inline int matchWithSynonyms(const std::wstring& query_lower, const std::wstring& title, const std::wstring& synonyms) {
     int direct = fuzzyScore(query_lower, title);
     if (direct >= 500) return direct;
 
-    int synBest = 0;
-    auto qWords = splitWords(query_lower);
-    auto pool = splitWords(title + L" " + synonyms);
-    if (qWords.empty() || pool.empty()) return direct;
+    std::wstring_view qWords[12];
+    size_t qCnt = splitWordsView(query_lower, qWords, 12);
+    if (qCnt == 0) return direct;
 
-    int matched = 0;
+    const size_t combLen = title.size() + 1 + synonyms.size();
+    wchar_t stackPool[512];
+    std::wstring heapPool;
+    wchar_t* pData = stackPool;
+    if (combLen > 512) {
+        heapPool.resize(combLen);
+        pData = heapPool.data();
+    }
+    size_t idx = 0;
+    for (wchar_t c : title) pData[idx++] = fastLowerChar(c);
+    pData[idx++] = L' ';
+    for (wchar_t c : synonyms) pData[idx++] = fastLowerChar(c);
+
+    std::wstring_view poolWords[64];
+    size_t pCnt = splitWordsView(std::wstring_view(pData, combLen), poolWords, 64);
+    if (pCnt == 0) return direct;
+
+    size_t matched = 0;
     int total = 0;
-    for (const auto& qw : qWords) {
+    for (size_t wi = 0; wi < qCnt; ++wi) {
+        std::wstring_view qw = qWords[wi];
         int best = 0;
         int maxDist = (qw.size() >= 6) ? 2 : 1;
-        for (const auto& pw : pool) {
+        for (size_t pi = 0; pi < pCnt; ++pi) {
+            std::wstring_view pw = poolWords[pi];
             if (pw == qw) { best = std::max(best, 600); break; }
-            if (pw.rfind(qw, 0) == 0) { best = std::max(best, 460); }
-            else if (qw.size() >= 3) {
-                std::wstring cmp = (pw.size() > qw.size() + 1) ? pw.substr(0, qw.size()) : pw;
+            if (pw.size() >= qw.size() && pw.compare(0, qw.size(), qw) == 0) {
+                best = std::max(best, 460);
+            } else if (qw.size() >= 3) {
+                std::wstring_view cmp = (pw.size() > qw.size() + 1) ? pw.substr(0, qw.size()) : pw;
                 int d = editDistance(qw, cmp);
                 if (d <= maxDist) best = std::max(best, (d == 1 ? 320 : 200));
             }
         }
         if (best > 0) {
-            matched++;
+            ++matched;
             total += best;
+        } else {
+            return direct; // Early exit
         }
     }
-    if (matched == (int)qWords.size()) {
-        synBest = total / (int)qWords.size();
-    }
+    int synBest = (matched == qCnt) ? (total / static_cast<int>(qCnt)) : 0;
     return std::max(direct, synBest);
 }
