@@ -31,8 +31,9 @@ public:
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
     static constexpr int TIMER_QUERY = 3;
-    static constexpr UINT WM_ANSWER_READY = WM_APP + 10;
-    static constexpr UINT WM_ICON_READY   = WM_APP + 11;
+    static constexpr UINT WM_REBIND_HOTKEY = WM_APP + 2;
+    static constexpr UINT WM_ANSWER_READY  = WM_APP + 10;
+    static constexpr UINT WM_ICON_READY    = WM_APP + 11;
 
     HWND hwnd = nullptr;
     AppConfig* config = nullptr;
@@ -72,6 +73,7 @@ public:
 
     // Inline Quick Answer / Chat state
     bool answer_open = false;
+    bool preserved_chat_ = false;
     std::wstring answer_title;
     std::wstring answer_body;
     std::wstring copied_code_snippet;
@@ -236,7 +238,7 @@ public:
         ctx.config = config;
         ctx.main_hwnd = hwnd;
         ctx.plugins = plugins;
-        ctx.hide_palette = [this]() { hide(); };
+        ctx.hide_palette = [this]() { hide(false); };
         ctx.reload_config = [this]() {
             config->load();
             ShellUtils::setRunAtStartup(config->run_at_startup);
@@ -289,44 +291,59 @@ public:
     }
 
     void toggle() {
-        if (is_visible) hide();
+        if (is_visible) hide(false);
         else show();
     }
 
     void show() {
         cancelPendingQuery();
-        input_text.clear();
-        caret_pos = 0;
-        sel_anchor = 0;
-        active_chip.reset();
-        results.clear();
-        selected_idx = 0;
-        dock_selected_idx = 0;
-        dock_hover_idx = -1;
-        sel_pill_init = false;
-        current_ghost.clear();
-        copied_code_snippet.clear();
-        clearChatSelection();
-        quoted_ref_text_.clear();
         menu_open = false;
         rename_mode = false;
         rename_target_path.clear();
         dragging_scrollbar = false;
-        md_layout.invalidate();
-        chat_cache.invalidate();
-        {
-            std::lock_guard<std::mutex> lock(answer_mtx);
-            answer_open = false;
-            answer_scroll = 0.0f;
-            target_scroll = 0.0f;
-            answer_max_scroll = 0.0f;
-            answer_auto_scroll = true;
+        dock_hover_idx = -1;
+
+        bool resumeChat = preserved_chat_ && isChatMode() && isAnswerOpen();
+        preserved_chat_ = false;
+
+        if (resumeChat) {
+            // Reopen directly into the preserved AI conversation (including replies completed in background)
+            md_layout.invalidate();
+            chat_cache.invalidate();
+            recalcTargetHeight();
+            current_height = target_height;
+            if (!input_text.empty()) {
+                query_pending_ = true;
+            }
+        } else {
+            input_text.clear();
+            caret_pos = 0;
+            sel_anchor = 0;
+            active_chip.reset();
+            results.clear();
+            selected_idx = 0;
+            dock_selected_idx = 0;
+            sel_pill_init = false;
+            current_ghost.clear();
+            copied_code_snippet.clear();
+            clearChatSelection();
+            quoted_ref_text_.clear();
+            md_layout.invalidate();
+            chat_cache.invalidate();
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                answer_open = false;
+                answer_scroll = 0.0f;
+                target_scroll = 0.0f;
+                answer_max_scroll = 0.0f;
+                answer_auto_scroll = true;
+            }
+            current_header_h = config->header_height;
+            int initialH = computeCollapsedHeight();
+            current_height = (float)initialH;
+            target_height = (float)initialH;
         }
 
-        current_header_h = config->header_height;
-        int initialH = computeCollapsedHeight();
-        current_height = (float)initialH;
-        target_height = (float)initialH;
         bool useFade = config->animations && config->anim_fade;
         current_alpha = useFade ? 18.0f : (float)config->opacity;
 
@@ -353,30 +370,39 @@ public:
         }
     }
 
-    void hide() {
+    void hide(bool preserveChat = false) {
+        bool keepChat = preserveChat && isChatMode() && isAnswerOpen();
+
         is_visible = false;
         menu_open = false;
         rename_mode = false;
         dragging_scrollbar = false;
+        selecting_chat_ = false;
         sel_pill_init = false;
-        copied_code_snippet.clear();
-        clearChatSelection();
-        quoted_ref_text_.clear();
         cancelPendingQuery();
         stopAnimTimer();
         KillTimer(hwnd, TIMER_CARET);
-        md_layout.invalidate();
         chat_cache.destroy();
         ui_fonts_.destroy();
-        {
-            std::lock_guard<std::mutex> lock(answer_mtx);
-            answer_open = false;
-            answer_scroll = 0.0f;
-            target_scroll = 0.0f;
-            answer_max_scroll = 0.0f;
-        }
-        if (plugins) {
-            for (auto& p : *plugins) p->onPaletteHide();
+
+        if (keepChat) {
+            preserved_chat_ = true;
+        } else {
+            preserved_chat_ = false;
+            copied_code_snippet.clear();
+            clearChatSelection();
+            quoted_ref_text_.clear();
+            md_layout.invalidate();
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                answer_open = false;
+                answer_scroll = 0.0f;
+                target_scroll = 0.0f;
+                answer_max_scroll = 0.0f;
+            }
+            if (plugins) {
+                for (auto& p : *plugins) p->onPaletteHide();
+            }
         }
         ShowWindow(hwnd, SW_HIDE);
     }
@@ -385,6 +411,7 @@ public:
         cancelPendingQuery();
         bool keepChatActive = (active_chip.has_value() && active_chip->trigger == L"?");
         if (!keepChatActive) {
+            preserved_chat_ = false;
             clearChatSelection();
             quoted_ref_text_.clear();
             std::lock_guard<std::mutex> lock(answer_mtx);
@@ -501,6 +528,28 @@ public:
     }
 
 private:
+    bool isAnswerOpen() const {
+        std::lock_guard<std::mutex> lock(answer_mtx);
+        return answer_open;
+    }
+
+    float computeMouseWheelStep(int wheelDelta) const {
+        UINT scrollLines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scrollLines, 0);
+        if (scrollLines == 0) return 0.0f;
+
+        float notches = static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA);
+        float baseFontPx = std::max(12.0f, static_cast<float>(config->font_size) - 2.0f);
+        float lineH = baseFontPx * QpMarkdown::spacingFactor(config->chat_line_spacing);
+
+        if (scrollLines == WHEEL_PAGESCROLL) {
+            float viewH = static_cast<float>(last_chat_clip_rc.bottom - last_chat_clip_rc.top);
+            float pageStep = std::max(lineH * 3.0f, viewH - lineH);
+            return -notches * pageStep;
+        }
+        return -notches * static_cast<float>(scrollLines) * lineH;
+    }
+
     void ensureAnimTimer() {
         if (!anim_timer_active_ && hwnd && is_visible) {
             SetTimer(hwnd, TIMER_ANIM, 16, nullptr);
@@ -547,8 +596,7 @@ private:
         presentLayered();
 
         if (rename_mode) return;
-        if (isChatMode() && answer_open) {
-            // In active AI chat, no need to query 10 plugins per keystroke; flush on Enter
+        if (isChatMode() && isAnswerOpen()) {
             query_pending_ = true;
             SetTimer(hwnd, TIMER_QUERY, 80, nullptr);
             return;
@@ -713,7 +761,7 @@ private:
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -newCapH; // Top-down so rows 0..h-1 map directly for UpdateLayeredWindow
+        bmi.bmiHeader.biHeight = -newCapH;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -771,16 +819,16 @@ private:
             return;
         }
         if (low == L"internal:lock") {
-            hide();
+            hide(false);
             LockWorkStation();
             return;
         }
         if (low == L"internal:quit") {
-            hide();
+            hide(false);
             PostQuitMessage(0);
             return;
         }
-        hide();
+        hide(false);
         ShellUtils::launchActionString(actionStr);
     }
 
@@ -870,7 +918,7 @@ private:
             }
         } else if (isClip) {
             menu_items.push_back({ L"Paste Now", [this, item]() {
-                hide();
+                hide(false);
                 if (item.on_execute) item.on_execute();
             } });
             if (item.on_delete) {
@@ -881,12 +929,12 @@ private:
                 } });
             }
         } else if (isCalc) {
-            menu_items.push_back({ L"Copy Result", [this, item]() { hide(); if (item.on_execute) item.on_execute(); } });
+            menu_items.push_back({ L"Copy Result", [this, item]() { hide(false); if (item.on_execute) item.on_execute(); } });
         } else if (isWeb) {
-            menu_items.push_back({ L"Open in Browser", [this, item]() { hide(); if (item.on_execute) item.on_execute(); } });
+            menu_items.push_back({ L"Open in Browser", [this, item]() { hide(false); if (item.on_execute) item.on_execute(); } });
         } else {
             menu_items.push_back({ L"Open", [this, item]() {
-                if (!item.keep_open) hide();
+                if (!item.keep_open) hide(false);
                 if (item.on_execute) item.on_execute();
             } });
         }
@@ -913,16 +961,16 @@ private:
         if (isFile && realFile) {
             std::wstring p = item.shell_path;
             if (!isDir) {
-                menu_items.push_back({ L"Open With...", [this, p]() { hide(); ShellUtils::openWithDialog(p); } });
+                menu_items.push_back({ L"Open With...", [this, p]() { hide(false); ShellUtils::openWithDialog(p); } });
             }
-            menu_items.push_back({ L"Open File Location",   [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
+            menu_items.push_back({ L"Open File Location",   [this, p]() { hide(false); ShellUtils::openFileLocation(p); } });
             menu_items.push_back({ L"Rename",               [this, p]() { startInlineRename(p); } });
             menu_items.push_back({ L"Delete (Recycle Bin)", [this, p]() {
                 ShellUtils::deleteToRecycleBin(hwnd, p);
                 menu_open = false;
                 if (ctx.reload_config) ctx.reload_config();
             } });
-            menu_items.push_back({ L"Properties",           [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
+            menu_items.push_back({ L"Properties",           [this, p]() { hide(false); ShellUtils::showFileProperties(hwnd, p); } });
             menu_items.push_back({ L"Windows Shell Menu...", [this, p]() {
                 menu_open = false;
                 POINT pt; GetCursorPos(&pt);
@@ -931,12 +979,12 @@ private:
         } else if (isApp) {
             std::wstring p = item.shell_path;
             if (realFile) {
-                menu_items.push_back({ L"Run as Administrator", [this, p]() { hide(); ShellUtils::runAsAdmin(p); } });
-                menu_items.push_back({ L"Open File Location",   [this, p]() { hide(); ShellUtils::openFileLocation(p); } });
-                menu_items.push_back({ L"Properties",           [this, p]() { hide(); ShellUtils::showFileProperties(hwnd, p); } });
+                menu_items.push_back({ L"Run as Administrator", [this, p]() { hide(false); ShellUtils::runAsAdmin(p); } });
+                menu_items.push_back({ L"Open File Location",   [this, p]() { hide(false); ShellUtils::openFileLocation(p); } });
+                menu_items.push_back({ L"Properties",           [this, p]() { hide(false); ShellUtils::showFileProperties(hwnd, p); } });
             } else {
                 menu_items.push_back({ L"App Settings", [this]() {
-                    hide();
+                    hide(false);
                     ShellExecuteW(nullptr, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
                 } });
             }
@@ -1096,6 +1144,7 @@ private:
                 answer_auto_scroll = false;
             } else {
                 target_scroll = std::clamp(target_scroll, 0.0f, answer_max_scroll);
+                answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
                 if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
@@ -1256,12 +1305,7 @@ private:
                 }
                 return;
             }
-            bool isAns = false;
-            {
-                std::lock_guard<std::mutex> lock(answer_mtx);
-                isAns = answer_open;
-            }
-            if (!isAns && selected_idx >= 0 && selected_idx < (int)results.size() && results[selected_idx].on_execute) {
+            if (!isAnswerOpen() && selected_idx >= 0 && selected_idx < (int)results.size() && results[selected_idx].on_execute) {
                 auto fn = results[selected_idx].on_execute;
                 fn();
             }
@@ -1275,13 +1319,14 @@ private:
                 config->recordUsage(input_text, results[selected_idx].id);
                 config->save();
             }
-            if (!keepOpen) hide();
+            if (!keepOpen) hide(false);
             if (fn) fn();
         }
     }
 
     void openSettingsDirectly() {
         cancelPendingQuery();
+        preserved_chat_ = false;
         rename_mode = false;
         menu_open = false;
         clearChatSelection();
@@ -1464,7 +1509,6 @@ private:
         float fSub   = std::max(10.5f, fInput - 4.0f);
         ui_fonts_.ensure(config->font_family, fInput);
 
-        // Fast zero-clear only the active w * h slice
         memset(win_buf_bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
 
         // PASS A: Base window surface, search bar, quote bar, quick-dock, rows & context menu
@@ -1883,7 +1927,6 @@ private:
                         Gdiplus::Color icCol = (config->icon_tint == 1)
                             ? Gdiplus::Color(sel ? 255 : 210, acR, acG, acB)
                             : (sel ? QpMarkdown::toGdipColor(fgCol, 255) : QpMarkdown::toGdipColor(softMutCol, 210));
-                        // Non-blocking (allowSync = false): 0ms UI latency; icons pop in asynchronously via WM_ICON_READY
                         LineIcons::drawForItem(g, *config, item.category, item.badge, item.title, item.shell_path,
                             leftCursor, rowBox.Y + ((float)rowH - iconSz) * 0.5f, iconSz, icCol, 1.45f, false);
                         leftCursor += iconSz + 12.0f;
@@ -1982,7 +2025,6 @@ private:
                 }
             }
 
-            // Fast path: outside AI chat, finish outer border in the same single GDI+ pass
             if (!isAns) {
                 g.ResetClip();
                 drawOuterBorder(g, w, h, rad, isLight, acR, acG, acB);
@@ -2138,11 +2180,22 @@ private:
         if (!self) return DefWindowProcW(h, msg, wp, lp);
 
         switch (msg) {
+        case WM_REBIND_HOTKEY:
+            if (HWND host = FindWindowW(L"QuickPaletteHostClass", nullptr)) {
+                PostMessageW(host, WM_REBIND_HOTKEY, wp, lp);
+            }
+            return 0;
+
         case WM_ANSWER_READY:
             if (self->is_visible) {
                 self->clearChatSelection();
                 self->recalcTargetHeight();
                 self->presentLayered();
+            } else if (self->preserved_chat_) {
+                // Keep completed background response ready for immediate display on next open
+                self->clearChatSelection();
+                self->md_layout.invalidate();
+                self->chat_cache.invalidate();
             } else {
                 std::lock_guard<std::mutex> lock(self->answer_mtx);
                 self->answer_open = false;
@@ -2150,26 +2203,23 @@ private:
             return 0;
 
         case WM_ICON_READY:
-            if (self->is_visible && !self->answer_open) {
+            if (self->is_visible && !self->isAnswerOpen()) {
                 self->presentLayered();
             }
             return 0;
 
         case WM_MOUSEWHEEL: {
-            bool ansOpen = false;
-            {
-                std::lock_guard<std::mutex> lock(self->answer_mtx);
-                ansOpen = self->answer_open;
-            }
-            if (ansOpen && self->answer_max_scroll > 0.0f) {
+            if (self->isAnswerOpen() && self->answer_max_scroll > 0.0f) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                float step = (delta > 0 ? -78.0f : 78.0f);
-                self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
-                if (!self->config->animations || !self->config->anim_scroll) {
-                    self->answer_scroll = self->target_scroll;
-                    self->presentLayered();
-                } else {
-                    self->ensureAnimTimer();
+                float step = self->computeMouseWheelStep(delta);
+                if (step != 0.0f) {
+                    self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
+                    if (!self->config->animations || !self->config->anim_scroll) {
+                        self->answer_scroll = self->target_scroll;
+                        self->presentLayered();
+                    } else {
+                        self->ensureAnimTimer();
+                    }
                 }
             }
             return 0;
@@ -2245,7 +2295,7 @@ private:
                     changed = true;
                 }
 
-                if (self->sel_pill_init && !self->results.empty() && !self->answer_open) {
+                if (self->sel_pill_init && !self->results.empty() && !self->isAnswerOpen()) {
                     int idx = std::clamp(self->selected_idx, 0, (int)self->results.size() - 1);
                     int hdrTop = 0; float dY = 0.0f;
                     std::vector<float> rYs;
@@ -2283,12 +2333,7 @@ private:
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-
-            bool ansOpen = false;
-            {
-                std::lock_guard<std::mutex> lock(self->answer_mtx);
-                ansOpen = self->answer_open;
-            }
+            bool ansOpen = self->isAnswerOpen();
 
             if (self->menu_open) {
                 if (wp == VK_ESCAPE || wp == VK_LEFT) {
@@ -2348,7 +2393,8 @@ private:
                     self->caret_pos = self->sel_anchor = 0;
                     self->updateQuery();
                 } else {
-                    self->hide();
+                    // Esc explicitly closes & resets so next open starts fresh
+                    self->hide(false);
                 }
                 return 0;
             }
@@ -2494,7 +2540,12 @@ private:
             if (wp == VK_DOWN || wp == VK_NEXT || wp == VK_UP || wp == VK_PRIOR) {
                 bool isDown = (wp == VK_DOWN || wp == VK_NEXT);
                 if (ansOpen) {
-                    float mag = (wp == VK_NEXT || wp == VK_PRIOR) ? 200.0f : 56.0f;
+                    float baseFontPx = std::max(12.0f, static_cast<float>(self->config->font_size) - 2.0f);
+                    float lineH = baseFontPx * QpMarkdown::spacingFactor(self->config->chat_line_spacing);
+                    float viewH = static_cast<float>(self->last_chat_clip_rc.bottom - self->last_chat_clip_rc.top);
+                    float mag = (wp == VK_NEXT || wp == VK_PRIOR)
+                        ? std::max(lineH * 4.0f, viewH - lineH)
+                        : (lineH * 2.0f);
                     self->target_scroll = std::clamp(self->target_scroll + (isDown ? mag : -mag), 0.0f, self->answer_max_scroll);
                     if (!self->config->animations || !self->config->anim_scroll) {
                         self->answer_scroll = self->target_scroll;
@@ -2561,6 +2612,7 @@ private:
                     self->presentLayered();
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
                     self->active_chip.reset();
+                    self->preserved_chat_ = false;
                     self->copied_code_snippet.clear();
                     self->clearChatSelection();
                     self->md_layout.invalidate();
@@ -2670,12 +2722,7 @@ private:
                 return 0;
             }
 
-            bool ansOpen = false;
-            {
-                std::lock_guard<std::mutex> lock(self->answer_mtx);
-                ansOpen = self->answer_open;
-            }
-            if (ansOpen && PtInRect(&self->last_chat_clip_rc, pt)) {
+            if (self->isAnswerOpen() && PtInRect(&self->last_chat_clip_rc, pt)) {
                 float docX = (float)(pt.x - self->last_chat_clip_rc.left);
                 float docY = (float)(pt.y - self->last_chat_clip_rc.top) + self->answer_scroll;
                 size_t charIdx = self->md_layout.hitTestChar(docX, docY);
@@ -2799,7 +2846,10 @@ private:
             return 0;
         }
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE && self->is_visible) self->hide();
+            if (LOWORD(wp) == WA_INACTIVE && self->is_visible) {
+                // Losing focus preserves active AI chat so reopening resumes right where you left off
+                self->hide(self->isChatMode() && self->isAnswerOpen());
+            }
             return 0;
         }
         return DefWindowProcW(h, msg, wp, lp);
