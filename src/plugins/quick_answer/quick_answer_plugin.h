@@ -16,6 +16,7 @@
 #include "../../core/http_utils.h"
 
 class QuickAnswerPlugin : public IPlugin {
+    static constexpr wchar_t kQuoteMark = 0x1D;
     static constexpr wchar_t kTurnMark  = 0x1E;
     static constexpr wchar_t kFieldMark = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
@@ -46,6 +47,35 @@ class QuickAnswerPlugin : public IPlugin {
 
     static std::filesystem::path getHistoryTxtPath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
+    }
+
+    // Splits "\x1D<quoted>\x1D<question>" into quote + question (or returns empty quote for normal prompts)
+    static void splitQuotedPrompt(const std::wstring& raw, std::wstring& outQuote, std::wstring& outQuestion) {
+        outQuote.clear();
+        outQuestion = raw;
+        if (!raw.empty() && raw[0] == kQuoteMark) {
+            size_t endQ = raw.find(kQuoteMark, 1);
+            if (endQ != std::wstring::npos) {
+                outQuote = AppConfig::trim(raw.substr(1, endQ - 1));
+                outQuestion = AppConfig::trim(raw.substr(endQ + 1));
+            }
+        }
+    }
+
+    static std::wstring formatPromptForModel(const std::wstring& raw) {
+        std::wstring quote, question;
+        splitQuotedPrompt(raw, quote, question);
+        if (quote.empty()) return raw;
+
+        std::wstring out = L"Regarding the following excerpt from our conversation:\n> ";
+        for (wchar_t c : quote) {
+            if (c == L'\r') continue;
+            if (c == L'\n') out += L"\n> ";
+            else out.push_back(c);
+        }
+        out += L"\n\n";
+        out += question;
+        return out;
     }
 
     static std::string jsonEscape(const std::string& s) {
@@ -203,10 +233,14 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static std::wstring makeSingleLineTitle(const std::wstring& raw) {
+        std::wstring quote, question;
+        splitQuotedPrompt(raw, quote, question);
+        const std::wstring& src = !question.empty() ? question : quote;
+
         std::wstring clean;
-        clean.reserve(std::min<size_t>(raw.size(), 80));
+        clean.reserve(std::min<size_t>(src.size(), 80));
         bool lastSp = false;
-        for (wchar_t c : raw) {
+        for (wchar_t c : src) {
             if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
             if (c == L' ') {
                 if (!clean.empty() && !lastSp) clean.push_back(L' ');
@@ -370,9 +404,15 @@ class QuickAnswerPlugin : public IPlugin {
         std::ofstream f(getHistoryTxtPath(), std::ios::app | std::ios::binary);
         if (!f.is_open()) return;
 
+        std::wstring quote, question;
+        splitQuotedPrompt(prompt, quote, question);
+
         f << "============================================================\r\n";
         f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
-        f << "Q: " << AppConfig::toUtf8(prompt) << "\r\n";
+        if (!quote.empty()) {
+            f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
+        }
+        f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
         f << "A: " << answerUtf8 << "\r\n\r\n";
     }
 
@@ -421,7 +461,6 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
-        // Completely neutral system instruction: no persona, no length cap, text/Markdown only
         const std::string sysPrompt =
             "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
 
@@ -429,7 +468,8 @@ class QuickAnswerPlugin : public IPlugin {
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) body += ",";
             std::string role = list[i].is_user ? "user" : "model";
-            std::string txt = AppConfig::toUtf8(list[i].text);
+            std::wstring contentW = list[i].is_user ? formatPromptForModel(list[i].text) : list[i].text;
+            std::string txt = AppConfig::toUtf8(contentW);
             body += "{\"role\":\"" + role + "\",\"parts\":[{\"text\":\"" + jsonEscape(txt) + "\"}]}";
         }
         body += "]}";
@@ -447,7 +487,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (apiKey.empty()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"Open QuickPalette Settings (click the gear icon) -> AI tab -> paste your Gemini API key and click Save & Apply.");
+                L"Open QuickPalette Settings (click the gear icon or press Ctrl+,) -> AI & Clipboard -> paste your Gemini API key and click Save & Apply.");
             ctx_->show_answer_card(L"API Key Needed", msg);
             return;
         }
@@ -466,7 +506,7 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         ctx_->show_answer_card(
-            shortModelTag(model) + L" · Thinking...",
+            shortModelTag(model) + L" \u00B7 Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
@@ -573,18 +613,22 @@ public:
                std::vector<SearchResult>& out) override {
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
 
-        std::wstring q = AppConfig::trim(text);
+        std::wstring quote, question;
+        splitQuotedPrompt(text, quote, question);
+        std::wstring q = AppConfig::trim(question);
+
         if (!q.empty()) {
             SearchResult r;
             r.id = L"qa:ask";
-            r.title = L"Ask: \"" + q + L"\"";
+            r.title = quote.empty() ? (L"Ask: \"" + q + L"\"") : (L"Reply: \"" + q + L"\"");
             r.subtitle = L"";
             r.category = L"Quick Answer";
             r.badge = L"?";
             r.score = 3000;
             r.keep_open = true;
             r.accent = RGB(167, 139, 250);
-            r.on_execute = [this, q]() { fetchGeminiAnswer(q); };
+            std::wstring fullPayload = text;
+            r.on_execute = [this, fullPayload]() { fetchGeminiAnswer(fullPayload); };
             out.push_back(std::move(r));
             return;
         }
