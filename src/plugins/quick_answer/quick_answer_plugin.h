@@ -39,7 +39,6 @@ class QuickAnswerPlugin : public IPlugin {
     std::vector<ChatTurn> turns_;
     uint64_t active_chat_id_ = 0;
     std::vector<SavedSession> saved_sessions_;
-    std::atomic<uint64_t> session_id_{ 0 };
 
     static std::filesystem::path getSessionsFilePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat";
@@ -49,7 +48,6 @@ class QuickAnswerPlugin : public IPlugin {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
     }
 
-    // Splits "\x1D<quoted>\x1D<question>" into quote + question (or returns empty quote for normal prompts)
     static void splitQuotedPrompt(const std::wstring& raw, std::wstring& outQuote, std::wstring& outQuestion) {
         outQuote.clear();
         outQuestion = raw;
@@ -435,7 +433,6 @@ class QuickAnswerPlugin : public IPlugin {
 
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
-            session_id_.fetch_add(1);
             active_chat_id_ = found.id;
             turns_ = found.turns;
         }
@@ -492,7 +489,6 @@ class QuickAnswerPlugin : public IPlugin {
             return;
         }
 
-        uint64_t mySession = session_id_.load();
         uint64_t chatId = 0;
         std::vector<ChatTurn> snapshot;
         {
@@ -505,12 +501,15 @@ class QuickAnswerPlugin : public IPlugin {
             snapshot = turns_;
         }
 
+        // Persist the query right away so it is never lost even if the palette closes mid-request
+        upsertSavedSession(chatId, model, snapshot);
+
         ctx_->show_answer_card(
             shortModelTag(model) + L" \u00B7 Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, prompt, apiKey, model, mySession, chatId, snapshot]() {
+        std::thread([this, prompt, apiKey, model, chatId, snapshot]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::vector<std::string> headers = {
                 "Content-Type: application/json",
@@ -534,19 +533,22 @@ class QuickAnswerPlugin : public IPlugin {
                 netErr
             );
 
-            if (session_id_.load() != mySession) return;
-
             auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
+                bool stillActive = false;
                 std::vector<ChatTurn> cur;
                 {
                     std::lock_guard<std::mutex> lock(session_mtx_);
-                    if (session_id_.load() != mySession) return;
-                    if (!turns_.empty() && turns_.back().is_user && turns_.back().text == prompt) {
-                        turns_.pop_back();
+                    if (active_chat_id_ == chatId) {
+                        stillActive = true;
+                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == prompt) {
+                            turns_.pop_back();
+                        }
+                        cur = turns_;
                     }
-                    cur = turns_;
                 }
-                ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+                if (stillActive && ctx_ && ctx_->show_answer_card) {
+                    ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+                }
             };
 
             if (!ok) {
@@ -567,18 +569,32 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
+            // Always log & save in the background — even if the user closed the palette while thinking
             appendChatHistoryTxt(model, prompt, ans);
+            std::wstring ansW = AppConfig::fromUtf8(ans);
 
+            bool stillActive = false;
             std::vector<ChatTurn> updated;
             {
                 std::lock_guard<std::mutex> lock(session_mtx_);
-                if (session_id_.load() != mySession) return;
-                turns_.push_back({ false, AppConfig::fromUtf8(ans) });
-                updated = turns_;
+                if (active_chat_id_ == chatId) {
+                    stillActive = true;
+                    turns_.push_back({ false, ansW });
+                    updated = turns_;
+                }
             }
 
-            upsertSavedSession(chatId, model, updated);
-            ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
+            if (stillActive) {
+                upsertSavedSession(chatId, model, updated);
+                if (ctx_ && ctx_->show_answer_card) {
+                    ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
+                }
+            } else {
+                // Palette was reset or switched to another chat while thinking: still store full reply in saved session
+                std::vector<ChatTurn> bgCompleted = snapshot;
+                bgCompleted.push_back({ false, ansW });
+                upsertSavedSession(chatId, model, bgCompleted);
+            }
         }).detach();
     }
 
@@ -595,8 +611,8 @@ public:
         loadSessions();
     }
 
+    // Only resets the active foreground pointer; in-flight requests still finish & save in background
     void onPaletteHide() override {
-        session_id_.fetch_add(1);
         std::lock_guard<std::mutex> lock(session_mtx_);
         turns_.clear();
         active_chat_id_ = 0;
