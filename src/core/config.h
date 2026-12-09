@@ -49,6 +49,7 @@ struct AppConfig {
 
     // [General]
     std::wstring hotkey = L"Ctrl+Space";
+    bool open_with_win_key = true;
     bool run_at_startup = false;
     bool animations = true;
     int anim_speed = 6;        // 1 (Relaxed) .. 10 (Ultra-Snappy)
@@ -221,7 +222,6 @@ struct AppConfig {
         return false;
     }
 
-    // Returns true if added, false if removed
     bool toggleDockItem(const std::wstring& label, const std::wstring& action) {
         std::wstring target = trim(action);
         std::wstring targetLow = target;
@@ -372,6 +372,7 @@ struct AppConfig {
 
     void setDefaults() {
         hotkey = L"Ctrl+Space";
+        open_with_win_key = true;
         run_at_startup = false;
         animations = true;
         anim_speed = 6;
@@ -503,6 +504,7 @@ struct AppConfig {
 
             if (section == L"General") {
                 if (key == L"hotkey") hotkey = val;
+                else if (key == L"open_with_win_key") open_with_win_key = parseBool(val);
                 else if (key == L"run_at_startup") run_at_startup = parseBool(val);
                 else if (key == L"animations") animations = parseBool(val);
                 else if (key == L"anim_speed") anim_speed = std::clamp(_wtoi(val.c_str()), 1, 10);
@@ -619,6 +621,7 @@ struct AppConfig {
 
         f << "[General]\n";
         f << "hotkey=" << toUtf8(hotkey) << "\n";
+        f << "open_with_win_key=" << bStr(open_with_win_key) << "\n";
         f << "run_at_startup=" << bStr(run_at_startup) << "\n";
         f << "animations=" << bStr(animations) << "\n";
         f << "anim_speed=" << anim_speed << "\n";
