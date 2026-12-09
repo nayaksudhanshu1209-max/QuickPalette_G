@@ -315,7 +315,7 @@ private:
         path.AddArc(x + w - d, y, d, d, 270, 90);
         path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
         path.AddArc(x, y + h - d, d, d, 90, 90);
-        p.CloseFigure();
+        path.CloseFigure();
     }
 
     void addTooltip(HWND parent, HWND target, const wchar_t* hint) {
@@ -1110,7 +1110,7 @@ private:
         return DefWindowProcW(h, msg, wp, lp);
     }
 
-    // ==================== MAIN SETTINGS WINDOW ====================
+// ==================== MAIN SETTINGS WINDOW ====================
     void openWindow() {
         if (dlg_ && IsWindow(dlg_)) {
             SetForegroundWindow(dlg_);
