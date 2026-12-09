@@ -80,6 +80,7 @@ class SettingsGuiPlugin : public IPlugin {
     enum {
         // Tab 0: General & Motion
         IDC_HOTKEY = 401,
+        IDC_WIN_KEY,
         IDC_MAXRES,
         IDC_STARTUP,
         IDC_UNHIDE,
@@ -314,7 +315,7 @@ private:
         path.AddArc(x + w - d, y, d, d, 270, 90);
         path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
         path.AddArc(x, y + h - d, d, d, 90, 90);
-        path.CloseFigure();
+        p.CloseFigure();
     }
 
     void addTooltip(HWND parent, HWND target, const wchar_t* hint) {
@@ -503,7 +504,7 @@ private:
     // ==================== APP ICON STUDIO HELPERS ====================
     static std::wstring formatStudioRow(const LineIcons::CachedAppInfo& app) {
         std::wstring row = app.title + L"  [" + LineIcons::AppIconCache::presetName(app.preset);
-        if (app.has_custom_image) row += L" · Custom";
+        if (app.has_custom_image) row += L" \u00B7 Custom";
         row += L"]";
         return row;
     }
@@ -909,7 +910,6 @@ private:
         }
 
         if (draft_.caret_style == 4) {
-            // Show Focus Char preview in the header
             std::wstring sample = L"Live Previe";
             Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
             Gdiplus::RectF box;
@@ -1126,7 +1126,7 @@ private:
         wc.lpfnWndProc = wndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr; // Prevents background erase blink
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = L"QuickPaletteModernSettingsClass";
         RegisterClassExW(&wc);
 
@@ -1173,7 +1173,6 @@ private:
         tab_controls_.clear();
         initThemeResources();
 
-        // Create hover hint tooltip window
         tooltip_hwnd_ = CreateWindowExW(
             WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -1227,35 +1226,38 @@ private:
         addCtrl(0, L"EDIT", std::to_wstring(draft_.max_results).c_str(), WS_BORDER | ES_NUMBER, cx + 310, 86, 80, 26, IDC_MAXRES,
             L"Maximum number of matching suggestions shown at once.");
 
-        setChk(addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (0 boot lag)", BS_AUTOCHECKBOX, cx, 128, 360, 24, IDC_STARTUP,
+        setChk(addCtrl(0, L"BUTTON", L"Open with Windows key (replaces Start Menu; Win+shortcuts still work)", BS_AUTOCHECKBOX, cx, 124, 520, 24, IDC_WIN_KEY,
+            L"Tapping the Windows key opens QuickPalette instead of the Start Menu. All Win+key shortcuts (Win+D, Win+E, Win+L, Win+Shift+S, etc.) keep working normally, and Ctrl+Esc still opens the Start Menu."), draft_.open_with_win_key);
+
+        setChk(addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (0 boot lag)", BS_AUTOCHECKBOX, cx, 154, 360, 24, IDC_STARTUP,
             L"Starts QuickPalette hidden in the system tray when you sign in to Windows."), draft_.run_at_startup);
-        addCtrl(0, L"BUTTON", L"Unhide All Hidden Items", BS_OWNERDRAW, cx, 162, 195, 32, IDC_UNHIDE,
+        addCtrl(0, L"BUTTON", L"Unhide All Hidden Items", BS_OWNERDRAW, cx, 188, 195, 32, IDC_UNHIDE,
             L"Restores all apps, files, or commands you previously hid via the context menu.");
 
-        addCtrl(0, L"STATIC", L"Motion & Animation Controls:", 0, cx, 214, 300, 20, 0);
-        setChk(addCtrl(0, L"BUTTON", L"Enable smooth animations (master toggle)", BS_AUTOCHECKBOX, cx, 240, 340, 24, IDC_ANIM,
+        addCtrl(0, L"STATIC", L"Motion & Animation Controls:", 0, cx, 238, 300, 20, 0);
+        setChk(addCtrl(0, L"BUTTON", L"Enable smooth animations (master toggle)", BS_AUTOCHECKBOX, cx, 264, 340, 24, IDC_ANIM,
             L"Master switch for all motion effects. Turn off for instant zero-animation transitions."), draft_.animations);
 
-        addCtrl(0, L"STATIC", L"Animation Speed:", 0, cx, 276, 130, 20, 0);
-        HWND sldSpd = addCtrl(0, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, cx + 135, 272, 250, 24, IDC_SLD_ANIMSPEED,
+        addCtrl(0, L"STATIC", L"Animation Speed:", 0, cx, 300, 130, 20, 0);
+        HWND sldSpd = addCtrl(0, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS, cx + 135, 296, 250, 24, IDC_SLD_ANIMSPEED,
             L"Controls how fast fade-in, height expansion, pill gliding, and chat scrolling animate (1 = relaxed, 10 = ultra-snappy).");
         SendMessageW(sldSpd, TBM_SETRANGE, TRUE, MAKELONG(1, 10));
         SendMessageW(sldSpd, TBM_SETPOS, TRUE, draft_.anim_speed);
-        addCtrl(0, L"STATIC", L"6 / 10", SS_RIGHT, cx + 392, 276, 65, 20, IDC_VAL_ANIMSPEED, nullptr, true);
+        addCtrl(0, L"STATIC", L"6 / 10", SS_RIGHT, cx + 392, 300, 65, 20, IDC_VAL_ANIMSPEED, nullptr, true);
 
-        setChk(addCtrl(0, L"BUTTON", L"Window Fade-In", BS_AUTOCHECKBOX, cx, 312, 220, 24, IDC_ANIM_FADE,
+        setChk(addCtrl(0, L"BUTTON", L"Window Fade-In", BS_AUTOCHECKBOX, cx, 336, 220, 24, IDC_ANIM_FADE,
             L"Smoothly fades the palette in when summoned."), draft_.anim_fade);
-        setChk(addCtrl(0, L"BUTTON", L"Smooth Height Rollout", BS_AUTOCHECKBOX, cx + 260, 312, 240, 24, IDC_ANIM_HEIGHT,
+        setChk(addCtrl(0, L"BUTTON", L"Smooth Height Rollout", BS_AUTOCHECKBOX, cx + 260, 336, 240, 24, IDC_ANIM_HEIGHT,
             L"Smoothly expands and shrinks the palette height as results appear."), draft_.anim_height);
-        setChk(addCtrl(0, L"BUTTON", L"Sliding Selection Pill", BS_AUTOCHECKBOX, cx, 342, 220, 24, IDC_ANIM_SEL,
+        setChk(addCtrl(0, L"BUTTON", L"Sliding Selection Pill", BS_AUTOCHECKBOX, cx, 366, 220, 24, IDC_ANIM_SEL,
             L"Glides the selection highlight smoothly between rows when navigating."), draft_.anim_selection);
-        setChk(addCtrl(0, L"BUTTON", L"Smooth Eased Chat Scroll", BS_AUTOCHECKBOX, cx + 260, 342, 240, 24, IDC_ANIM_SCROLL,
+        setChk(addCtrl(0, L"BUTTON", L"Smooth Eased Chat Scroll", BS_AUTOCHECKBOX, cx + 260, 366, 240, 24, IDC_ANIM_SCROLL,
             L"Applies smooth inertia when scrolling long AI conversations."), draft_.anim_scroll);
 
         addCtrl(0, L"STATIC",
             L"Tip: Hover over any option in Settings to see a quick hint.\r\n"
             L"Press Ctrl+, (Comma) inside QuickPalette to open Settings even if the gear icon is hidden.",
-            0, cx, 396, cw, 40, 0);
+            0, cx, 416, cw, 44, 0);
 
         // ==================== TAB 1: THEMES & LOOK ====================
         addCtrl(1, L"STATIC", L"Built-in Minimalist Themes (click any card to preview):", 0, cx, 54, cw, 18, 0);
@@ -1393,7 +1395,7 @@ private:
         setChk(addCtrl(2, L"BUTTON", L"Highlight Typed Letters in Matches", BS_AUTOCHECKBOX, cx, 424, 325, 24, IDC_HIGHLIGHT_MATCHES,
             L"Tints the exact letters you typed inside each matching result title."), draft_.highlight_matches);
         setChk(addCtrl(2, L"BUTTON", L"Show Quick-Launch Numbers (Alt+1..9)", BS_AUTOCHECKBOX, cx + 340, 424, 300, 24, IDC_SHOW_QUICKNUMS,
-            L"Shows 1–9 index numbers on rows so pressing Alt+1..9 launches them immediately."), draft_.show_quick_numbers);
+            L"Shows 1\u20139 index numbers on rows so pressing Alt+1..9 launches them immediately."), draft_.show_quick_numbers);
 
         addCtrl(2, L"BUTTON", L"Preview Layout Now", BS_OWNERDRAW, cx, 470, 170, 32, IDC_SHOW_PREVIEW_2,
             L"Opens a floating live preview showing your exact search bar position, caret, and row layout.");
@@ -1420,7 +1422,7 @@ private:
         addCtrl(3, L"BUTTON", L"+ Terminal",  BS_OWNERDRAW, cx + 468, 200, 92, 28, IDC_DOCK_ADD_TERM, L"Adds Windows Terminal to your dock.");
         addCtrl(3, L"BUTTON", L"+ Edge",      BS_OWNERDRAW, cx + 566, 200, 78, 28, IDC_DOCK_ADD_EDGE, L"Adds Microsoft Edge to your dock.");
 
-        addCtrl(3, L"STATIC", L"Custom Dock Buttons (Format: Label|Action — delete or reorder lines freely):", 0, cx, 242, cw, 20, 0);
+        addCtrl(3, L"STATIC", L"Custom Dock Buttons (Format: Label|Action \u2014 delete or reorder lines freely):", 0, cx, 242, cw, 20, 0);
         std::wstring dockTxt;
         for (const auto& d : draft_.dock_items) dockTxt += d.label + L"|" + d.action + L"\r\n";
         addCtrl(3, L"EDIT", dockTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 266, cw, 215, IDC_DOCK_EDIT,
@@ -1446,9 +1448,9 @@ private:
             L"Tints all icons with your chosen UI accent color.");
 
         addColSlider(4, cx + 355, 96, L"Icon Size:", 12, 22, draft_.icon_size, IDC_SLD_ICONSZ, IDC_VAL_ICONSZ,
-            L"Size of icons shown beside each suggestion row (12–22 px).");
+            L"Size of icons shown beside each suggestion row (12\u201322 px).");
 
-        addCtrl(4, L"STATIC", L"App Icon Studio — Retry Auto Line-Art or Import a Custom Image (1 KB persistent disk cache):", 0, cx, 142, cw, 20, 0);
+        addCtrl(4, L"STATIC", L"App Icon Studio \u2014 Retry Auto Line-Art or Import a Custom Image (1 KB persistent disk cache):", 0, cx, 142, cw, 20, 0);
         addCtrl(4, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, cx, 168, 275, 26, IDC_ICON_SEARCH,
             L"Type any installed app name (including Windows prebuilt apps) and click Find App.");
         addCtrl(4, L"BUTTON", L"Find App",    BS_OWNERDRAW, cx + 283, 167, 92, 28, IDC_ICON_FIND_BTN,   L"Searches all indexed apps to inspect or customize their line-art icon.");
@@ -1556,7 +1558,7 @@ private:
         addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 340, 124, 28, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
         addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 340, 124, 28, IDC_CLEAR_HISTORY, L"Clears both ai_history.txt and in-palette Recent Chats.");
 
-        addCtrl(6, L"STATIC", L"Clipboard History (type cb + Space — 0% idle CPU native listener):", 0, cx, 392, cw, 20, 0);
+        addCtrl(6, L"STATIC", L"Clipboard History (type cb + Space \u2014 0% idle CPU native listener):", 0, cx, 392, cw, 20, 0);
         setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 420, 205, 24, IDC_CB_ENABLE,
             L"Records copied text automatically via Windows WM_CLIPBOARDUPDATE (0% CPU when idle)."), draft_.clipboard_enabled);
         setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 420, 200, 24, IDC_CB_PERSIST,
@@ -1645,6 +1647,7 @@ private:
 
         // Tab 0
         draft_.hotkey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_HOTKEY)));
+        draft_.open_with_win_key = (SendMessageW(GetDlgItem(h, IDC_WIN_KEY), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.max_results = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_MAXRES)).c_str()), 3, 15);
         draft_.run_at_startup = (SendMessageW(GetDlgItem(h, IDC_STARTUP), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.animations = (SendMessageW(GetDlgItem(h, IDC_ANIM), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2073,7 +2076,7 @@ private:
             return 0;
 
         case WM_ERASEBKGND:
-            return 1; // Double-buffered WM_PAINT handles the entire surface -> zero blink
+            return 1;
 
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -2380,6 +2383,7 @@ private:
                 self->ctx_->config->setDefaults();
                 self->ctx_->config->save();
                 if (self->ctx_->reload_config) self->ctx_->reload_config();
+                PostMessageW(self->ctx_->main_hwnd, WM_APP + 2, 0, 0);
                 DestroyWindow(h);
                 self->openWindow();
                 break;
