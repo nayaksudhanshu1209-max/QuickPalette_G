@@ -1110,7 +1110,10 @@ private:
         BLENDFUNCTION bf{};
         bf.BlendOp = AC_SRC_OVER;
         bf.BlendFlags = 0;
-        bf.SourceConstantAlpha = static_cast<BYTE>(std::clamp((int)std::round(current_alpha), 0, 255));
+        bool hasOpaqueMenu = (menu_open && !menu_items.empty() && !isAnswerOpen());
+        bf.SourceConstantAlpha = hasOpaqueMenu
+            ? 255
+            : static_cast<BYTE>(std::clamp((int)std::round(current_alpha), 0, 255));
         bf.AlphaFormat = AC_SRC_ALPHA;
 
         HDC screenDC = GetDC(nullptr);
@@ -2375,33 +2378,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
             }
 
-            // Context menu surface & highlight box (text drawn crisp in PASS B)
-            if (menu_open && !menu_items.empty()) {
-                Gdiplus::SolidBrush dimBr(Gdiplus::Color(60, 0, 0, 0));
-                g.FillRectangle(&dimBr, 0, 0, w, h);
-
-                float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
-                Gdiplus::GraphicsPath mPath;
-                addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
-
-                COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 18)
-                                        : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 18);
-                Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 254));
-                g.FillPath(&mBg, &mPath);
-
-                Gdiplus::Pen mBorder(Gdiplus::Color(95, acR, acG, acB), 1.0f);
-                g.DrawPath(&mBorder, &mPath);
-
-                for (int i = 0; i < (int)menu_items.size(); ++i) {
-                    if (i == menu_idx) {
-                        float iy = (float)(mY + 6 + i * MENU_ITEM_H);
-                        Gdiplus::GraphicsPath hPath;
-                        addRoundedRect(hPath, (float)(mX + 6), iy, (float)(MENU_W - 12), (float)(MENU_ITEM_H - 2), 7.0f);
-                        Gdiplus::SolidBrush hBg(Gdiplus::Color(68, acR, acG, acB));
-                        g.FillPath(&hBg, &hPath);
-                    }
-                }
-            }
+           
         }
 
         // Snapshot rounded-corner alpha mask BEFORE Win32 GDI ClearType text pass
@@ -2570,14 +2547,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
             }
 
-            // Context Menu item labels
-            if (menu_open && !menu_items.empty()) {
-                for (int i = 0; i < (int)menu_items.size(); ++i) {
-                    float iy = (float)(mY + 6 + i * MENU_ITEM_H);
-                    drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, fgCol, menu_items[i].label,
-                        (float)(mX + 16), iy, (float)(MENU_W - 28), (float)(MENU_ITEM_H - 2), 0, true, true);
-                }
-            }
+           
 
             RestoreDC(win_buf_dc, savedDC);
         }
@@ -2587,6 +2557,126 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
         if (!isAns) {
             float_bar_visible_ = false;
+            if (menu_open && !menu_items.empty()) {
+                // 1. Dim the palette surface & underlying text
+                {
+                    Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+                    Gdiplus::Graphics g(&canvas);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::GraphicsPath bgPath;
+                    addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
+                    g.SetClip(&bgPath);
+                    Gdiplus::SolidBrush dimBr(Gdiplus::Color(95, 0, 0, 0));
+                    g.FillRectangle(&dimBr, 0, 0, w, h);
+                }
+
+                // 2. Apply user palette opacity behind the menu so the menu card stays 100% solid opaque
+                GdiFlush();
+                uint32_t winAlpha = static_cast<uint32_t>(std::clamp((int)std::round(current_alpha), 0, 255));
+                if (winAlpha < 255) {
+                    uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+                    for (size_t i = 0; i < totalPx; ++i) {
+                        uint32_t p = px[i];
+                        if (p == 0) continue;
+                        uint32_t a = ((p >> 24) & 0xFF) * winAlpha;
+                        uint32_t r = ((p >> 16) & 0xFF) * winAlpha;
+                        uint32_t g = ((p >> 8)  & 0xFF) * winAlpha;
+                        uint32_t b = ( p        & 0xFF) * winAlpha;
+                        px[i] = (((a + 127) / 255) << 24) |
+                                (((r + 127) / 255) << 16) |
+                                (((g + 127) / 255) << 8)  |
+                                 ((b + 127) / 255);
+                    }
+                }
+
+                // 3. Draw 100% solid opaque context menu card, shadow, active highlight & border on top
+                {
+                    Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+                    Gdiplus::Graphics g(&canvas);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+                    Gdiplus::GraphicsPath bgPath;
+                    addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
+                    g.SetClip(&bgPath);
+
+                    float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
+
+                    Gdiplus::GraphicsPath shPath;
+                    addRoundedRect(shPath, (float)mX - 1.0f, (float)mY + 2.0f, (float)MENU_W + 2.0f, (float)mH + 2.0f, mRad + 1.0f);
+                    Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
+                    g.FillPath(&shBr, &shPath);
+
+                    Gdiplus::GraphicsPath mPath;
+                    addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
+                    COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
+                                            : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 16);
+                    Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
+                    g.FillPath(&mBg, &mPath);
+
+                    if (menu_idx >= 0 && menu_idx < (int)menu_items.size()) {
+                        float iy = (float)(mY + 6 + menu_idx * MENU_ITEM_H);
+                        Gdiplus::GraphicsPath hPath;
+                        addRoundedRect(hPath, (float)(mX + 6), iy, (float)(MENU_W - 12), (float)(MENU_ITEM_H - 2), 7.0f);
+                        COLORREF hiRowCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
+                        Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiRowCol, 255));
+                        g.FillPath(&hBg, &hPath);
+                    }
+
+                    Gdiplus::Pen mBorder(Gdiplus::Color(150, acR, acG, acB), 1.0f);
+                    g.DrawPath(&mBorder, &mPath);
+                }
+
+                // 4. Render ClearType menu text and restore opaque menu alpha
+                GdiFlush();
+                int rx0 = std::clamp(mX, 0, w);
+                int ry0 = std::clamp(mY, 0, h);
+                int rx1 = std::clamp(mX + MENU_W, 0, w);
+                int ry1 = std::clamp(mY + mH, 0, h);
+                int rw = std::max(0, rx1 - rx0);
+                int rh = std::max(0, ry1 - ry0);
+                std::vector<uint8_t> menuAlpha(static_cast<size_t>(rw) * static_cast<size_t>(rh), 255);
+                {
+                    const uint32_t* px = static_cast<const uint32_t*>(win_buf_bits);
+                    for (int row = 0; row < rh; ++row) {
+                        for (int col = 0; col < rw; ++col) {
+                            menuAlpha[static_cast<size_t>(row) * rw + col] =
+                                static_cast<uint8_t>(px[(ry0 + row) * w + (rx0 + col)] >> 24);
+                        }
+                    }
+                }
+
+                {
+                    int savedDC = SaveDC(win_buf_dc);
+                    SetBkMode(win_buf_dc, TRANSPARENT);
+                    for (int i = 0; i < (int)menu_items.size(); ++i) {
+                        float iy = (float)(mY + 6 + i * MENU_ITEM_H);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, fgCol, menu_items[i].label,
+                            (float)(mX + 16), iy, (float)(MENU_W - 28), (float)(MENU_ITEM_H - 2), 0, true, true);
+                    }
+                    RestoreDC(win_buf_dc, savedDC);
+                }
+
+                GdiFlush();
+                {
+                    uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+                    for (int row = 0; row < rh; ++row) {
+                        for (int col = 0; col < rw; ++col) {
+                            uint8_t a = menuAlpha[static_cast<size_t>(row) * rw + col];
+                            uint32_t& dst = px[(ry0 + row) * w + (rx0 + col)];
+                            if (a == 255) dst |= 0xFF000000u;
+                            else if (a == 0) dst = 0;
+                            else if ((dst >> 24) == 0) {
+                                uint32_t sr = (((dst >> 16) & 0xFF) * a + 127) / 255;
+                                uint32_t sg = (((dst >> 8)  & 0xFF) * a + 127) / 255;
+                                uint32_t sb = (( dst        & 0xFF) * a + 127) / 255;
+                                dst = (static_cast<uint32_t>(a) << 24) | (sr << 16) | (sg << 8) | sb;
+                            }
+                        }
+                    }
+                }
+            }
+
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
             Gdiplus::Graphics g(&canvas);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
