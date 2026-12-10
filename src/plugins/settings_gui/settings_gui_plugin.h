@@ -214,6 +214,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_API_STATUS,
         IDC_CLEAR_KEY,
         IDC_AI_MODEL,
+        IDC_AI_IMG_MODEL,
         IDC_REFRESH_MODELS,
         IDC_MODEL_STATUS,
         IDC_AI_POS_BOT,
@@ -293,8 +294,16 @@ private:
         return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat").wstring();
     }
 
+    static std::wstring getAiImagesDirPath() {
+        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_images").wstring();
+    }
+
     static std::wstring getClipboardPath() {
         return (std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_history.dat").wstring();
+    }
+
+    static std::wstring getClipboardImagesDirPath() {
+        return (std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_images").wstring();
     }
 
     static COLORREF shadeColor(COLORREF c, int delta) {
@@ -1109,7 +1118,6 @@ private:
         }
         return DefWindowProcW(h, msg, wp, lp);
     }
-
 // ==================== MAIN SETTINGS WINDOW ====================
     void openWindow() {
         if (dlg_ && IsWindow(dlg_)) {
@@ -1502,74 +1510,79 @@ private:
             L"Define custom launch commands searchable by name.", true);
 
         // ==================== TAB 6: AI & CLIPBOARD ====================
-        addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 54, cw, 18, 0);
-        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 76, 480, 26, IDC_API_KEY,
+        addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 52, cw, 18, 0);
+        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 72, 480, 26, IDC_API_KEY,
             L"Paste your Google AI Studio Gemini API key. Encrypted securely per Windows user.");
-        addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 75, 135, 28, IDC_CLEAR_KEY,
+        addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 71, 135, 28, IDC_CLEAR_KEY,
             L"Erases your saved API key from config.ini.");
 
         const wchar_t* keyStat = ctx_->config->gemini_api_key.empty()
             ? L"Status: No API key saved yet"
             : L"Status: API key saved (leave box blank to keep current key)";
-        addCtrl(6, L"STATIC", keyStat, 0, cx, 108, cw, 18, IDC_API_STATUS);
+        addCtrl(6, L"STATIC", keyStat, 0, cx, 102, cw, 18, IDC_API_STATUS);
 
-        addCtrl(6, L"STATIC", L"Model (live dropdown of models available for your API key):", 0, cx, 132, cw, 18, 0);
-        HWND combo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 154, 480, 210, IDC_AI_MODEL,
-            L"Select or type the Gemini model ID used when chatting via ? + Space.", true);
+        addCtrl(6, L"STATIC", L"Chat & Vision Model:", 0, cx, 124, 245, 18, 0);
+        HWND combo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 144, 255, 210, IDC_AI_MODEL,
+            L"Gemini model used for text Q&A and analyzing up to 5 attached images in ? mode.", true);
         if (!draft_.gemini_model.empty()) {
             SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str());
             SendMessageW(combo, CB_SETCURSEL, 0, 0);
         }
-        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 153, 135, 28, IDC_REFRESH_MODELS,
+
+        addCtrl(6, L"STATIC", L"Image Gen Model (/img):", 0, cx + 265, 124, 215, 18, 0);
+        addCtrl(6, L"EDIT", draft_.gemini_image_model.c_str(), WS_BORDER | ES_AUTOHSCROLL, cx + 265, 144, 215, 26, IDC_AI_IMG_MODEL,
+            L"Gemini model used ONLY when you start a prompt with /img to generate or edit an image (e.g. gemini-2.5-flash-image).", true);
+
+        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 143, 135, 28, IDC_REFRESH_MODELS,
             L"Queries Gemini API for the live list of models supported by your key.");
 
         const wchar_t* modStat = ctx_->config->gemini_api_key.empty()
             ? L"Enter your API key and click 'Refresh Models' to load available models."
             : L"Click 'Refresh Models' to reload currently available models.";
-        addCtrl(6, L"STATIC", modStat, 0, cx, 188, cw, 30, IDC_MODEL_STATUS);
+        addCtrl(6, L"STATIC", modStat, 0, cx, 178, cw, 22, IDC_MODEL_STATUS);
 
-        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 228, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  224, 88, 28, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
-        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 224, 88, 28, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
+        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 212, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  208, 88, 28, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
+        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 208, 88, 28, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
 
-        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 228, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 224, 86, 28, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
-        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 224, 82, 28, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
-        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 224, 82, 28, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
+        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 212, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 208, 86, 28, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
+        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 208, 82, 28, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
+        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 208, 82, 28, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
 
-        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 266, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  262, 88, 28, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
-        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 262, 88, 28, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
+        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 250, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  246, 88, 28, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
+        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 246, 88, 28, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
 
-        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 266, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 262, 86, 28, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
-        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 262, 82, 28, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
-        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 262, 82, 28, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
+        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 250, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 246, 86, 28, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
+        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 246, 82, 28, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
+        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 246, 82, 28, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
 
-        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 304, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  300, 80, 28, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
-        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 300, 80, 28, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
-        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 300, 80, 28, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
-        setChk(addCtrl(6, L"BUTTON", L"Show Model Badge in Chat", BS_AUTOCHECKBOX, cx + 376, 302, 220, 24, IDC_CHAT_SHOW_MODEL,
+        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 288, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  284, 80, 28, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
+        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 284, 80, 28, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
+        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 284, 80, 28, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
+        setChk(addCtrl(6, L"BUTTON", L"Show Model Badge in Chat", BS_AUTOCHECKBOX, cx + 376, 286, 220, 24, IDC_CHAT_SHOW_MODEL,
             L"Shows the small active model tag inside the chat header."), draft_.chat_show_model);
 
-        addColSlider(6, cx, 342, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
+        addColSlider(6, cx, 326, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
             L"Maximum chat viewport height as a percentage of your monitor height.");
-        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 340, 124, 28, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
-        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 340, 124, 28, IDC_CLEAR_HISTORY, L"Clears both ai_history.txt and in-palette Recent Chats.");
+        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 324, 124, 28, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
+        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 324, 124, 28, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and saved AI images.");
 
-        addCtrl(6, L"STATIC", L"Clipboard History (type cb + Space \u2014 0% idle CPU native listener):", 0, cx, 392, cw, 20, 0);
-        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 420, 205, 24, IDC_CB_ENABLE,
-            L"Records copied text automatically via Windows WM_CLIPBOARDUPDATE (0% CPU when idle)."), draft_.clipboard_enabled);
-        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 420, 200, 24, IDC_CB_PERSIST,
-            L"Saves your clipboard history locally so clips remain available after restarting Windows."), draft_.clipboard_persist);
-        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 418, 135, 28, IDC_CB_CLEAR,
-            L"Deletes all saved clipboard entries immediately.");
+        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 376, cw, 20, 0);
+        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 404, 205, 24, IDC_CB_ENABLE,
+            L"Records copied text and full-resolution screenshots via Windows WM_CLIPBOARDUPDATE (0% idle CPU)."), draft_.clipboard_enabled);
+        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 404, 200, 24, IDC_CB_PERSIST,
+            L"Saves your clipboard history locally so clips and screenshots remain available after restarting Windows."), draft_.clipboard_persist);
+        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 402, 135, 28, IDC_CB_CLEAR,
+            L"Deletes all saved clipboard text entries and PNG image files immediately.");
 
-        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 460, 135, 20, 0);
-        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 456, 65, 26, IDC_CB_MAX,
-            L"Maximum number of recent copied text items kept in memory/disk.");
-        addCtrl(6, L"STATIC", L"Shortcuts: Enter pastes clip, Delete removes item, Ctrl+Shift+C copies latest AI code block.", 0, cx + 220, 456, 420, 36, 0);
+        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 446, 135, 20, 0);
+        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 442, 65, 26, IDC_CB_MAX,
+            L"Maximum number of recent copied text & image items kept in memory/disk.");
+        addCtrl(6, L"STATIC", L"AI Tips: Ctrl+V / Ctrl+O attach up to 5 images, type /img <prompt> to generate an image, Ctrl+Shift+C copies code.", 0, cx + 220, 442, 420, 36, 0);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
@@ -1720,6 +1733,9 @@ private:
         }
         std::wstring newModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
         if (!newModel.empty()) draft_.gemini_model = newModel;
+
+        std::wstring newImgModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_IMG_MODEL)));
+        if (!newImgModel.empty()) draft_.gemini_image_model = newImgModel;
 
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.clipboard_enabled = (SendMessageW(GetDlgItem(h, IDC_CB_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2346,16 +2362,18 @@ private:
                 std::ofstream clearF(std::filesystem::path(getHistoryPath()), std::ios::trunc);
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
+                std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
                 if (self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"AI chat history & recent chats cleared.");
+                self->setStatus(h, L"AI chat history, recent chats & AI images cleared.");
                 break;
             }
 
             case IDC_CB_CLEAR: {
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::path(getClipboardPath()), ec);
+                std::filesystem::remove_all(std::filesystem::path(getClipboardImagesDirPath()), ec);
                 if (self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"Clipboard history cleared.");
+                self->setStatus(h, L"Clipboard history & saved images cleared.");
                 break;
             }
 
