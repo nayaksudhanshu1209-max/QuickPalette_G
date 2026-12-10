@@ -25,12 +25,12 @@ struct CustomCmdDef {
 
 struct DockItemDef {
     std::wstring label;
-    std::wstring action; // e.g. "internal:ask", "shell:AppsFolder\...", "https://...", "calc.exe"
+    std::wstring action;
 };
 
 struct FrecencyEntry {
     int count = 0;
-    long long last_used = 0; // Unix epoch seconds
+    long long last_used = 0;
 };
 
 struct ThemePreset {
@@ -52,7 +52,7 @@ struct AppConfig {
     bool open_with_win_key = true;
     bool run_at_startup = false;
     bool animations = true;
-    int anim_speed = 6;        // 1 (Relaxed) .. 10 (Ultra-Snappy)
+    int anim_speed = 6;
     bool anim_fade = true;
     bool anim_height = true;
     bool anim_selection = true;
@@ -60,19 +60,20 @@ struct AppConfig {
     int max_results = 8;
 
     // [AI]
-    std::wstring gemini_api_key; // Decrypted in memory only
+    std::wstring gemini_api_key;
     std::wstring gemini_model = L"gemini-3.5-flash-lite";
-    int ai_input_pos = 1;           // 0: Top, 1: Bottom (default Bottom)
-    int chat_style = 0;             // 0: Right-Aligned Pills, 1: Editorial Hairline, 2: Minimal Indented
+    std::wstring gemini_image_model = L"gemini-2.5-flash-image";
+    int ai_input_pos = 1;
+    int chat_style = 0;
     bool chat_show_model = true;
-    int chat_max_height_pct = 62;   // 35 .. 80 (% of screen height)
-    int chat_line_spacing = 1;      // 0: Compact, 1: Comfortable, 2: Airy
-    int chat_code_style = 0;        // 0: Recessed Box, 1: Minimal Outline
-    int chat_scrollbar_style = 0;   // 0: Thin Pill, 1: Auto-Hide, 2: Hidden
+    int chat_max_height_pct = 62;
+    int chat_line_spacing = 1;
+    int chat_code_style = 0;
+    int chat_scrollbar_style = 0;
 
     // [Clipboard]
     bool clipboard_enabled = true;
-    int clipboard_max_items = 30;   // 5 .. 100
+    int clipboard_max_items = 30;
     bool clipboard_persist = true;
 
     // [Appearance] — Surface, Geometry & Typography
@@ -83,50 +84,50 @@ struct AppConfig {
     int item_radius = 10;
     int opacity = 242;
     bool glass_blur = true;
-    int border_style = 1;           // 0: Off, 1: Subtle 1px, 2: Accent 1px
-    int padding_mode = 1;           // 0: Compact, 1: Balanced, 2: Spacious
-    int row_gap = 2;                // 0 .. 8 px
+    int border_style = 1;
+    int padding_mode = 1;
+    int row_gap = 2;
     std::wstring font_family = L"Segoe UI";
     int font_size = 16;
-    int y_offset_percent = 20;      // 0 .. 45% (0% = flush at top edge or bottom edge)
+    int y_offset_percent = 20;
     COLORREF bg_color = RGB(22, 22, 28);
     COLORREF accent_color = RGB(99, 179, 237);
     bool custom_text_color_enabled = false;
     COLORREF text_color = RGB(242, 244, 250);
 
     // [Appearance] — Search Bar & Input Controls
-    int search_box_pos = 0;         // 0: Top, 1: Bottom
+    int search_box_pos = 0;
     bool show_settings_icon = true;
     bool show_search_icon = true;
     bool chip_replaces_search_icon = true;
-    int chip_style = 0;             // 0: Solid Pill, 1: Soft Tinted, 2: Outline, 3: Accent Text
+    int chip_style = 0;
     bool show_placeholder = true;
     std::wstring placeholder_text = L"Search or type ? to ask...";
-    int caret_style = 0;            // 0: Thin Bar, 1: Medium Bar, 2: Underline, 3: Block, 4: Focus Char
+    int caret_style = 0;
     bool caret_blink = true;
-    int header_divider = 1;         // 0: None, 1: Subtle Hairline, 2: Full-Width
+    int header_divider = 1;
 
     // [Appearance] — Launcher, Suggestions & Quick-Dock
-    int launcher_style = 0;         // 0: Zen Flow, 1: Hybrid Quick-Dock + Flow
-    int dock_style = 0;             // 0: Rounded Pills, 1: Borderless Ghost, 2: Icon-Only
-    int dock_position = 0;          // 0: Below Search Bar, 1: Above Search Bar
-    bool categorize_results = false;// false: Unified Flat Stream, true: Grouped with Headers
-    int selection_style = 0;        // 0: Floating Pill, 1: Soft Tinted Row, 2: Thin Outline, 3: Left Accent Stripe, 4: Minimal Text Glow
+    int launcher_style = 0;
+    int dock_style = 0;
+    int dock_position = 0;
+    bool categorize_results = false;
+    int selection_style = 0;
     bool show_subtitles = true;
     bool show_type_labels = true;
     bool show_selection_arrow = true;
     bool highlight_matches = true;
-    bool show_quick_numbers = false;// Subtle 1..9 shortcut hints (Alt+1..9)
+    bool show_quick_numbers = false;
 
     // [Appearance] — Icons
-    int icon_mode = 0;              // 0: Brand Pack + Auto Line-Art, 1: Generic Vector Line Icons, 2: Monochrome Silhouette, 3: Hidden
-    int icon_tint = 0;              // 0: Adaptive Monochrome, 1: Accent Colored
-    int icon_size = 16;             // 12 .. 22 px
+    int icon_mode = 0;
+    int icon_tint = 0;
+    int icon_size = 16;
 
     // [QuickDock]
     std::vector<DockItemDef> dock_items;
 
-    // [IconPresets] (Per-app Retry Line-Art preset: 0=Crisp, 1=Bold, 2=Fine, 3=Silhouette, 4=Generic)
+    // [IconPresets]
     std::map<std::wstring, int> icon_presets;
 
     // [Folders]
@@ -383,6 +384,7 @@ struct AppConfig {
         max_results = 8;
 
         gemini_model = L"gemini-3.5-flash-lite";
+        gemini_image_model = L"gemini-2.5-flash-image";
         ai_input_pos = 1;
         chat_style = 0;
         chat_show_model = true;
@@ -516,6 +518,7 @@ struct AppConfig {
             } else if (section == L"AI") {
                 if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
                 else if (key == L"model" && !val.empty()) gemini_model = val;
+                else if (key == L"image_model" && !val.empty()) gemini_image_model = val;
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -633,6 +636,7 @@ struct AppConfig {
 
         f << "[AI]\n";
         f << "model=" << toUtf8(gemini_model) << "\n";
+        f << "image_model=" << toUtf8(gemini_image_model) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
