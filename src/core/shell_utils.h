@@ -454,10 +454,10 @@ namespace ShellUtils {
 
         // Fast path (~5 us): native Win32 caret check (Notepad, Explorer address bar, Win32 Edit/RichEdit)
         DWORD tid = GetWindowThreadProcessId(targetHwnd, nullptr);
-        GUITHREADINFO gti{};
-        gti.cbSize = sizeof(gti);
-        if (tid != 0 && GetGUIThreadInfo(tid, >i)) {
-            if (gti.hwndCaret != nullptr || (gti.flags & GUI_CARETBLINKING)) {
+        GUITHREADINFO guiInfo{};
+        guiInfo.cbSize = sizeof(guiInfo);
+        if (tid != 0 && GetGUIThreadInfo(tid, &guiInfo)) {
+            if (guiInfo.hwndCaret != nullptr || (guiInfo.flags & GUI_CARETBLINKING)) {
                 return true;
             }
         }
