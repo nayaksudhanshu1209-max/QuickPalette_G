@@ -22,16 +22,17 @@ struct ChipInfo {
 };
 
 struct SearchResult {
-    std::wstring id;            // Unique ID (used for hiding & frecency tracking)
-    std::wstring title;         // Main display text
-    std::wstring subtitle;      // Secondary description or right-aligned metadata
-    std::wstring category;      // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats", "Clipboard"
-    std::wstring badge;         // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=", "CB")
-    std::wstring shell_path;    // File path or shell:AppsFolder\... for Context Menu, Drag-Drop & Auto Line-Art Icons
-    std::wstring dock_action;   // Launch target for "Add to Quick-Dock" (falls back to shell_path if empty)
-    std::wstring ghost_text;    // Optional full completion string for Tab ghost-text
-    int score = 0;              // Higher = shown first
-    bool keep_open = false;     // If true, pressing Enter keeps the palette open
+    std::wstring id;                 // Unique ID (used for hiding & frecency tracking)
+    std::wstring title;              // Main display text
+    std::wstring subtitle;           // Secondary description or right-aligned metadata
+    std::wstring category;           // e.g. "Apps", "Files", "Settings", "Commands", "Web", "Recent Chats", "Clipboard"
+    std::wstring badge;              // Short text icon (e.g. "APP", "FILE", "SET", "WEB", "=", "CB")
+    std::wstring shell_path;         // File path or shell:AppsFolder\... for Context Menu, Drag-Drop & Auto Line-Art Icons
+    std::wstring dock_action;        // Launch target for "Add to Quick-Dock" (falls back to shell_path if empty)
+    std::wstring preview_image_path; // Optional image file path for row thumbnail preview (e.g. Clipboard images)
+    std::wstring ghost_text;         // Optional full completion string for Tab ghost-text
+    int score = 0;                   // Higher = shown first
+    bool keep_open = false;          // If true, pressing Enter keeps the palette open
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
     std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat or clipboard item)
@@ -45,6 +46,7 @@ struct AppContext {
     std::function<void()> reload_config;
     std::function<void()> refresh_results;
     std::function<void(const std::wstring& trigger)> activate_chip;
+    std::function<void(const std::wstring& imagePath)> attach_ai_image;
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
 };
 
@@ -57,6 +59,12 @@ public:
     virtual void onConfigReload(AppContext& ctx) {}
     virtual void onPaletteHide() {}
     virtual void onClipboardUpdate(HWND hwnd) {}
+
+    // Returns a smart paste suggestion if a recent clipboard item exists within maxAgeSeconds
+    virtual std::optional<SearchResult> getRecentClip(int maxAgeSeconds) {
+        (void)maxAgeSeconds;
+        return std::nullopt;
+    }
 
     virtual std::optional<ChipInfo> matchChip(const std::wstring& trigger) const {
         return std::nullopt;
@@ -102,7 +110,6 @@ inline std::vector<std::wstring> splitWords(const std::wstring& s) {
     return out;
 }
 
-// Zero-allocation tokenizer over an already-lowercased wstring_view
 inline size_t splitWordsView(std::wstring_view s, std::wstring_view* out, size_t maxOut) {
     size_t count = 0;
     size_t i = 0;
@@ -117,7 +124,6 @@ inline size_t splitWordsView(std::wstring_view s, std::wstring_view* out, size_t
     return count;
 }
 
-// Zero-allocation Damerau-Levenshtein distance with early cutoff (> 2 returns 3)
 inline int editDistance(std::wstring_view a, std::wstring_view b) {
     const size_t n = a.size(), m = b.size();
     if (n == 0) return static_cast<int>(m);
@@ -156,7 +162,6 @@ inline int editDistance(std::wstring_view a, std::wstring_view b) {
     return prev1[m];
 }
 
-// Zero-allocation typo-tolerant fuzzy scorer
 inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& target) {
     if (query_lower.empty()) return 10;
     const size_t qLen = query_lower.size();
@@ -181,7 +186,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     size_t pos = t.find(q);
     if (pos != std::wstring_view::npos) return 550 - static_cast<int>(pos) * 4;
 
-    // Fast ordered subsequence check
     if (qLen <= tLen) {
         size_t qi = 0;
         int bonus = 0;
@@ -194,7 +198,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
         if (qi == qLen) return 260 + bonus - static_cast<int>(tLen);
     }
 
-    // Typo-tolerant word fallback (zero heap allocations)
     if (qLen >= 3) {
         std::wstring_view qWords[12];
         std::wstring_view tWords[32];
@@ -224,7 +227,7 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
                     ++matched;
                     total += bestWordScore;
                 } else {
-                    return 0; // Early exit as soon as one query word fails
+                    return 0;
                 }
             }
             if (matched == qCnt) {
@@ -235,7 +238,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     return 0;
 }
 
-// Zero-allocation multi-word + typo-tolerant synonym matcher
 inline int matchWithSynonyms(const std::wstring& query_lower, const std::wstring& title, const std::wstring& synonyms) {
     int direct = fuzzyScore(query_lower, title);
     if (direct >= 500) return direct;
@@ -282,7 +284,7 @@ inline int matchWithSynonyms(const std::wstring& query_lower, const std::wstring
             ++matched;
             total += best;
         } else {
-            return direct; // Early exit
+            return direct;
         }
     }
     int synBest = (matched == qCnt) ? (total / static_cast<int>(qCnt)) : 0;
