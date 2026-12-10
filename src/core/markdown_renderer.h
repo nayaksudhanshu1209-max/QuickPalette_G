@@ -3,16 +3,20 @@
 #include <gdiplus.h>
 #include <string>
 #include <vector>
+#include <list>
 #include <unordered_map>
+#include <mutex>
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
 #include <cstdint>
+#include <cstring>
 #include "config.h"
 #include "line_icons.h"
 
 namespace QpMarkdown {
 
+    static constexpr wchar_t kImgMark   = 0x1C;
     static constexpr wchar_t kQuoteMark = 0x1D;
     static constexpr wchar_t kTurnMark  = 0x1E;
     static constexpr wchar_t kFieldMark = 0x1F;
@@ -83,7 +87,8 @@ namespace QpMarkdown {
         CodeBlock,
         MathBlock,
         Table,
-        Divider
+        Divider,
+        ImageCard
     };
 
     struct LayoutBlock {
@@ -92,13 +97,17 @@ namespace QpMarkdown {
         float h = 0.0f;
         float indent = 0.0f;
         float pill_w = 0.0f;
-        int level = 0;        // Heading level 1..6, list nest px, or callout type (0=normal,1=NOTE,2=TIP,3=WARNING)
-        int checkbox = 0;     // 0 = none, 1 = unchecked [ ], 2 = checked [x]
+        int level = 0;              // Heading level 1..6, list nest px, or callout type (0=normal,1=NOTE,2=TIP,3=WARNING)
+        int checkbox = 0;           // 0 = none, 1 = unchecked [ ], 2 = checked [x]
         std::wstring label;
-        std::wstring raw_code; // Code or LaTeX snippet for Copy button
+        std::wstring raw_code;      // Code, LaTeX snippet, or ImageCard file path
         std::wstring quote_excerpt; // Optional quoted reference inside UserTurn
         std::vector<LayoutLine> quote_lines;
         float quote_h = 0.0f;
+        std::vector<std::wstring> images; // Attached thumbnails inside UserTurn
+        float img_strip_h = 0.0f;
+        float img_w = 0.0f;         // Fitted width for ImageCard
+        float img_h = 0.0f;         // Fitted height for ImageCard
         std::vector<LayoutLine> lines;
         std::vector<MathRow> math_rows;
         std::vector<float> col_widths;
@@ -113,6 +122,12 @@ namespace QpMarkdown {
     struct LinkHit {
         std::wstring url;
         RECT rc{}; // Relative to chat viewport
+    };
+
+    struct ImageActionHit {
+        std::wstring path;
+        bool is_open = false; // false = Copy Image, true = Open Image
+        RECT rc{};            // Relative to chat viewport
     };
 
     struct SelLine {
@@ -160,6 +175,145 @@ namespace QpMarkdown {
             | Gdiplus::StringFormatFlagsMeasureTrailingSpaces
             | Gdiplus::StringFormatFlagsNoWrap
         );
+    }
+
+    // ==================== LOW-RAM SCALED IMAGE THUMBNAIL LRU CACHE ====================
+    // Stores only scaled 32bpp BGRA pixel bytes (zero GDI+ objects kept alive across GdiplusShutdown)
+    class ImageCache {
+        static constexpr size_t kMaxEntries = 36;
+
+    public:
+        struct Entry {
+            bool valid = false;
+            int w = 0;
+            int h = 0;
+            int orig_w = 0;
+            int orig_h = 0;
+            std::vector<uint8_t> bgra;
+        };
+
+    private:
+        std::mutex mtx_;
+        std::list<std::wstring> lru_;
+        std::unordered_map<std::wstring, std::pair<Entry, std::list<std::wstring>::iterator>> map_;
+
+        void putLocked(const std::wstring& key, Entry&& e) {
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                lru_.erase(it->second.second);
+                lru_.push_front(key);
+                it->second = { std::move(e), lru_.begin() };
+                return;
+            }
+            if (map_.size() >= kMaxEntries && !lru_.empty()) {
+                map_.erase(lru_.back());
+                lru_.pop_back();
+            }
+            lru_.push_front(key);
+            map_[key] = { std::move(e), lru_.begin() };
+        }
+
+    public:
+        static ImageCache& instance() {
+            static ImageCache* inst = new ImageCache();
+            return *inst;
+        }
+
+        bool getScaled(const std::wstring& path, int maxW, int maxH, Entry& out) {
+            if (path.empty() || maxW <= 0 || maxH <= 0) return false;
+            std::wstring key = path + L"|" + std::to_wstring(maxW) + L"x" + std::to_wstring(maxH);
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                auto it = map_.find(key);
+                if (it != map_.end()) {
+                    lru_.erase(it->second.second);
+                    lru_.push_front(key);
+                    it->second.second = lru_.begin();
+                    if (!it->second.first.valid) return false;
+                    out = it->second.first;
+                    return true;
+                }
+            }
+
+            Entry built;
+            Gdiplus::Bitmap src(path.c_str());
+            if (src.GetLastStatus() == Gdiplus::Ok && src.GetWidth() > 0 && src.GetHeight() > 0) {
+                int sw = static_cast<int>(src.GetWidth());
+                int sh = static_cast<int>(src.GetHeight());
+                built.orig_w = sw;
+                built.orig_h = sh;
+
+                double scale = std::min(1.0, std::min(static_cast<double>(maxW) / sw, static_cast<double>(maxH) / sh));
+                int dw = std::max(1, static_cast<int>(std::round(sw * scale)));
+                int dh = std::max(1, static_cast<int>(std::round(sh * scale)));
+
+                Gdiplus::Bitmap scaled(dw, dh, PixelFormat32bppARGB);
+                {
+                    Gdiplus::Graphics g(&scaled);
+                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+                    g.DrawImage(&src, 0, 0, dw, dh);
+                }
+
+                Gdiplus::Rect lockRc(0, 0, dw, dh);
+                Gdiplus::BitmapData bd{};
+                if (scaled.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+                    built.w = dw;
+                    built.h = dh;
+                    built.bgra.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4);
+                    const uint8_t* srcBase = static_cast<const uint8_t*>(bd.Scan0);
+                    for (int y = 0; y < dh; ++y) {
+                        const uint8_t* rowPtr = (bd.Stride >= 0)
+                            ? (srcBase + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride))
+                            : (srcBase + static_cast<size_t>(dh - 1 - y) * static_cast<size_t>(-bd.Stride));
+                        memcpy(built.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4,
+                               rowPtr, static_cast<size_t>(dw) * 4);
+                    }
+                    scaled.UnlockBits(&bd);
+                    built.valid = true;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                out = built;
+                putLocked(key, std::move(built));
+            }
+            return out.valid;
+        }
+
+        bool getDimensions(const std::wstring& path, int maxW, int maxH, int& outOrigW, int& outOrigH) {
+            Entry e;
+            if (!getScaled(path, maxW, maxH, e)) return false;
+            outOrigW = e.orig_w;
+            outOrigH = e.orig_h;
+            return true;
+        }
+    };
+
+    inline bool drawRoundedImage(Gdiplus::Graphics& g, const std::wstring& path,
+                                 float x, float y, float w, float h, float radius,
+                                 bool cover = true, int cacheMaxW = 384, int cacheMaxH = 256) {
+        ImageCache::Entry e;
+        if (!ImageCache::instance().getScaled(path, cacheMaxW, cacheMaxH, e) || e.bgra.empty())
+            return false;
+
+        Gdiplus::Bitmap bmp(e.w, e.h, e.w * 4, PixelFormat32bppARGB, e.bgra.data());
+        float sx = w / static_cast<float>(e.w);
+        float sy = h / static_cast<float>(e.h);
+        float sc = cover ? std::max(sx, sy) : std::min(sx, sy);
+        float dw = static_cast<float>(e.w) * sc;
+        float dh = static_cast<float>(e.h) * sc;
+        float dx = x + (w - dw) * 0.5f;
+        float dy = y + (h - dh) * 0.5f;
+
+        Gdiplus::GraphicsState st = g.Save();
+        Gdiplus::GraphicsPath clip;
+        addRoundedPath(clip, x, y, w, h, radius);
+        g.SetClip(&clip, Gdiplus::CombineModeIntersect);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        g.DrawImage(&bmp, Gdiplus::RectF(dx, dy, dw, dh));
+        g.Restore(st);
+        return true;
     }
 
     struct GdiFontSet {
@@ -274,7 +428,6 @@ namespace QpMarkdown {
     // ==================== LATEX MATH & CHEMISTRY PARSER ====================
     inline const std::unordered_map<std::wstring, std::wstring>& latexSymbolTable() {
         static const std::unordered_map<std::wstring, std::wstring> tbl = {
-            // Lowercase Greek
             {L"alpha", L"\u03B1"}, {L"beta", L"\u03B2"}, {L"gamma", L"\u03B3"}, {L"delta", L"\u03B4"},
             {L"epsilon", L"\u03B5"}, {L"varepsilon", L"\u03B5"}, {L"zeta", L"\u03B6"}, {L"eta", L"\u03B7"},
             {L"theta", L"\u03B8"}, {L"vartheta", L"\u03D1"}, {L"iota", L"\u03B9"}, {L"kappa", L"\u03BA"},
@@ -282,11 +435,9 @@ namespace QpMarkdown {
             {L"pi", L"\u03C0"}, {L"varpi", L"\u03D6"}, {L"rho", L"\u03C1"}, {L"varrho", L"\u03F1"},
             {L"sigma", L"\u03C3"}, {L"varsigma", L"\u03C2"}, {L"tau", L"\u03C4"}, {L"upsilon", L"\u03C5"},
             {L"phi", L"\u03C6"}, {L"varphi", L"\u03C6"}, {L"chi", L"\u03C7"}, {L"psi", L"\u03C8"}, {L"omega", L"\u03C9"},
-            // Uppercase Greek
             {L"Gamma", L"\u0393"}, {L"Delta", L"\u0394"}, {L"Theta", L"\u0398"}, {L"Lambda", L"\u039B"},
             {L"Xi", L"\u039E"}, {L"Pi", L"\u03A0"}, {L"Sigma", L"\u03A3"}, {L"Upsilon", L"\u03A5"},
             {L"Phi", L"\u03A6"}, {L"Psi", L"\u03A8"}, {L"Omega", L"\u03A9"},
-            // Operators & Relations
             {L"times", L"\u00D7"}, {L"cdot", L"\u00B7"}, {L"div", L"\u00F7"}, {L"pm", L"\u00B1"}, {L"mp", L"\u2213"},
             {L"neq", L"\u2260"}, {L"ne", L"\u2260"}, {L"leq", L"\u2264"}, {L"le", L"\u2264"},
             {L"geq", L"\u2265"}, {L"ge", L"\u2265"}, {L"approx", L"\u2248"}, {L"equiv", L"\u2261"},
@@ -302,14 +453,12 @@ namespace QpMarkdown {
             {L"dots", L"\u2026"}, {L"ldots", L"\u2026"}, {L"cdots", L"\u22EF"}, {L"vdots", L"\u22EE"},
             {L"hbar", L"\u210F"}, {L"ell", L"\u2113"}, {L"Re", L"\u211C"}, {L"Im", L"\u2111"}, {L"aleph", L"\u2135"},
             {L"star", L"\u2605"}, {L"bullet", L"\u2022"}, {L"oplus", L"\u2295"}, {L"otimes", L"\u2297"},
-            // Arrows & Chemistry
             {L"rightarrow", L"\u2192"}, {L"to", L"\u2192"}, {L"longrightarrow", L"\u27F6"},
             {L"leftarrow", L"\u2190"}, {L"gets", L"\u2190"}, {L"leftrightarrow", L"\u2194"},
             {L"Rightarrow", L"\u21D2"}, {L"implies", L"\u21D2"}, {L"Leftarrow", L"\u21D0"},
             {L"Leftrightarrow", L"\u21D4"}, {L"iff", L"\u21D4"}, {L"mapsto", L"\u21A6"},
             {L"rightleftharpoons", L"\u21CC"}, {L"leftrightharpoons", L"\u21CB"},
             {L"uparrow", L"\u2191"}, {L"downarrow", L"\u2193"},
-            // Standard math function names (upright)
             {L"sin", L"sin"}, {L"cos", L"cos"}, {L"tan", L"tan"}, {L"cot", L"cot"}, {L"sec", L"sec"}, {L"csc", L"csc"},
             {L"arcsin", L"arcsin"}, {L"arccos", L"arccos"}, {L"arctan", L"arctan"},
             {L"sinh", L"sinh"}, {L"cosh", L"cosh"}, {L"tanh", L"tanh"},
@@ -409,7 +558,6 @@ namespace QpMarkdown {
                     if (esc == L',' || esc == L':' || esc == L';' || esc == L' ') {
                         pushSpanMerged(out, L" ", bold, false, false, false, false, script);
                     } else if (esc == L'!') {
-                        // negative thin space -> skip
                     } else if (esc == L'\\') {
                         pushSpanMerged(out, L"  ", bold, false, false, false, false, script);
                     } else {
@@ -485,7 +633,7 @@ namespace QpMarkdown {
                 } else if (cmd == L"qquad") {
                     pushSpanMerged(out, L"    ", bold, false, false, false, false, script);
                 } else if (cmd == L"begin" || cmd == L"end") {
-                    readLatexGroup(s, i); // Consume environment name cleanly
+                    readLatexGroup(s, i);
                 } else {
                     const auto& tbl = latexSymbolTable();
                     auto it = tbl.find(cmd);
@@ -523,7 +671,6 @@ namespace QpMarkdown {
                 continue;
             }
 
-            // Single ASCII math variable -> italic; digits/punctuation -> upright
             bool isVar = ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'));
             pushSpanMerged(out, std::wstring(1, c), bold, (isVar && script == 0) ? true : italic, false, false, false, script);
             i++;
@@ -551,7 +698,6 @@ namespace QpMarkdown {
                 pushSpanMerged(out, arg, bold, false, false, false, false, sc);
                 continue;
             }
-            // Digits right after an element letter or ')' become subscripts automatically
             if (iswdigit(ce[i]) && i > 0 && (iswalpha(ce[i - 1]) || ce[i - 1] == L')' || ce[i - 1] == L']')) {
                 std::wstring digs;
                 while (i < n && iswdigit(ce[i])) digs.push_back(ce[i++]);
@@ -569,14 +715,12 @@ namespace QpMarkdown {
         return false;
     }
 
-    // Recursive inline Markdown + LaTeX + HTML parser
     inline void parseInlineImpl(const std::wstring& s, bool bold, bool italic, bool strike,
                                 int script, std::vector<InlineSpan>& out) {
         size_t i = 0;
         const size_t n = s.size();
 
         while (i < n) {
-            // 1. Inline LaTeX \( ... \)
             if (s[i] == L'\\' && i + 1 < n && s[i + 1] == L'(') {
                 size_t end = s.find(L"\\)", i + 2);
                 if (end != std::wstring::npos) {
@@ -586,7 +730,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 2. Inline LaTeX $ ... $ (and single-line $$ ... $$)
             if (s[i] == L'$') {
                 bool isDouble = (i + 1 < n && s[i + 1] == L'$');
                 if (isDouble) {
@@ -614,7 +757,7 @@ namespace QpMarkdown {
                 }
             }
 
-            // 3. Markdown punctuation escape ONLY (never strip LaTeX backslashes!)
+            // Markdown punctuation escape ONLY (never strip LaTeX backslashes)
             if (s[i] == L'\\' && i + 1 < n) {
                 wchar_t nxt = s[i + 1];
                 if (nxt == L'*' || nxt == L'_' || nxt == L'`' || nxt == L'$' || nxt == L'\\' ||
@@ -625,7 +768,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 4. Inline code `...`
             if (s[i] == L'`') {
                 size_t end = s.find(L'`', i + 1);
                 if (end != std::wstring::npos && end > i + 1) {
@@ -635,7 +777,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 5. Simple HTML tags Gemini sometimes emits: <sub>, <sup>, <b>, <i>, <code>
             if (s[i] == L'<') {
                 auto matchTag = [&](const wchar_t* openTag, const wchar_t* closeTag,
                                     bool nb, bool ni, bool nc, int ns) -> bool {
@@ -658,7 +799,6 @@ namespace QpMarkdown {
                 if (matchTag(L"<code>", L"</code>", false, false, true, 0)) continue;
             }
 
-            // 6. Bold + Italic ***...***
             if (i + 2 < n && s[i] == L'*' && s[i + 1] == L'*' && s[i + 2] == L'*') {
                 size_t end = s.find(L"***", i + 3);
                 if (end != std::wstring::npos && end > i + 3) {
@@ -668,7 +808,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 7. Bold **...** or __...__
             if (i + 1 < n && ((s[i] == L'*' && s[i + 1] == L'*') || (s[i] == L'_' && s[i + 1] == L'_'))) {
                 std::wstring delim = s.substr(i, 2);
                 size_t end = s.find(delim, i + 2);
@@ -679,7 +818,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 8. Strikethrough ~~...~~
             if (i + 1 < n && s[i] == L'~' && s[i + 1] == L'~') {
                 size_t end = s.find(L"~~", i + 2);
                 if (end != std::wstring::npos && end > i + 2) {
@@ -689,7 +827,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 9. Italic *...*
             if (s[i] == L'*' && i + 1 < n && s[i + 1] != L' ' && s[i + 1] != L'*') {
                 size_t end = s.find(L'*', i + 1);
                 if (end != std::wstring::npos && end > i + 1 && s[end - 1] != L' ') {
@@ -699,7 +836,6 @@ namespace QpMarkdown {
                 }
             }
 
-            // 10. Clickable Markdown link [label](url)
             if (s[i] == L'[') {
                 size_t closeBr = s.find(L"](", i + 1);
                 if (closeBr != std::wstring::npos) {
@@ -732,7 +868,6 @@ namespace QpMarkdown {
     }
 
     inline std::vector<std::wstring> splitLines(const std::wstring& s) {
-        // Convert HTML <br> tags to actual line breaks first
         std::wstring cleaned;
         cleaned.reserve(s.size());
         for (size_t i = 0; i < s.size(); ) {
@@ -995,7 +1130,6 @@ namespace QpMarkdown {
         return out;
     }
 
-    // Builds one display math row with real stacked vertical fractions for \frac / \dfrac
     inline MathRow buildDisplayMathRow(HDC hdc, const GdiFontSet& fonts, const std::wstring& line) {
         MathRow row;
         auto layoutSpansLinear = [&](const std::vector<InlineSpan>& spans, std::vector<LayoutSeg>& outSegs) -> float {
@@ -1082,8 +1216,7 @@ namespace QpMarkdown {
         row.h = hasFrac ? (fonts.baseSize * 2.85f) : (fonts.baseSize * 1.65f);
         return row;
     }
-
-    struct DocumentLayout {
+struct DocumentLayout {
         std::wstring source_body;
         float cached_width = 0.0f;
         float cached_font_size = 0.0f;
@@ -1097,6 +1230,7 @@ namespace QpMarkdown {
         std::vector<LayoutBlock> blocks;
         mutable std::vector<CodeCopyHit> code_copy_hits;
         mutable std::vector<LinkHit> link_hits;
+        mutable std::vector<ImageActionHit> image_action_hits;
         std::wstring latest_code_block;
 
         // Exact selection index
@@ -1111,6 +1245,7 @@ namespace QpMarkdown {
             blocks.clear();
             code_copy_hits.clear();
             link_hits.clear();
+            image_action_hits.clear();
             latest_code_block.clear();
             plain_text.clear();
             sel_lines.clear();
@@ -1155,7 +1290,6 @@ namespace QpMarkdown {
 
         size_t hitTestChar(float docX, float docY) const {
             if (sel_lines.empty()) return 0;
-            // Find closest line vertically
             size_t bestIdx = 0;
             float bestDist = 1e9f;
             for (size_t i = 0; i < sel_lines.size(); ++i) {
@@ -1207,7 +1341,6 @@ namespace QpMarkdown {
             return AppConfig::trim(plain_text.substr(a, b - a));
         }
 
-        // Computes viewport-relative bounding box of the active selection (for positioning floating Copy | Reply pill)
         bool getSelectionViewportRect(size_t selA, size_t selB, float scrollY, RECT& outRc) const {
             size_t a = std::min(selA, selB);
             size_t b = std::max(selA, selB);
@@ -1237,6 +1370,26 @@ namespace QpMarkdown {
             return true;
         }
 
+        static void stripTurnImages(std::wstring& content, std::vector<std::wstring>& outImgs) {
+            outImgs.clear();
+            if (!content.empty() && content[0] == kImgMark) {
+                size_t endI = content.find(kImgMark, 1);
+                if (endI != std::wstring::npos) {
+                    std::wstring joined = content.substr(1, endI - 1);
+                    size_t cur = 0;
+                    while (cur <= joined.size()) {
+                        size_t sep = joined.find(kFieldMark, cur);
+                        std::wstring p = (sep == std::wstring::npos) ? joined.substr(cur) : joined.substr(cur, sep - cur);
+                        p = AppConfig::trim(p);
+                        if (!p.empty()) outImgs.push_back(std::move(p));
+                        if (sep == std::wstring::npos) break;
+                        cur = sep + 1;
+                    }
+                    content = content.substr(endI + 1);
+                }
+            }
+        }
+
         void ensureBuilt(HDC hdc, const std::wstring& body, float width, float baseFontPx,
                          const std::wstring& fontFace, int chatStyle, int lineSpacingMode) {
             std::wstring fName = fontFace.empty() ? L"Segoe UI" : fontFace;
@@ -1258,6 +1411,7 @@ namespace QpMarkdown {
             blocks.clear();
             code_copy_hits.clear();
             link_hits.clear();
+            image_action_hits.clear();
             latest_code_block.clear();
             plain_text.clear();
             sel_lines.clear();
@@ -1268,11 +1422,15 @@ namespace QpMarkdown {
             fonts.ensure(baseFontPx, fName);
             float spMult = spacingFactor(lineSpacingMode);
 
-            struct RawTurn { int kind; std::wstring text; };
+            struct RawTurn {
+                int kind;
+                std::wstring text;
+                std::vector<std::wstring> images;
+            };
             std::vector<RawTurn> turns;
 
             if (body.find(kTurnMark) == std::wstring::npos) {
-                turns.push_back({ 1, body });
+                turns.push_back({ 1, body, {} });
             } else {
                 size_t pos = 0;
                 while (pos < body.size()) {
@@ -1286,7 +1444,9 @@ namespace QpMarkdown {
                         ? body.substr(fSep + 1)
                         : body.substr(fSep + 1, nextM - fSep - 1);
                     int k = (tag == L"USER") ? 0 : (tag == L"INFO" ? 2 : 1);
-                    turns.push_back({ k, content });
+                    std::vector<std::wstring> tImgs;
+                    stripTurnImages(content, tImgs);
+                    turns.push_back({ k, std::move(content), std::move(tImgs) });
                     pos = (nextM == std::wstring::npos) ? body.size() : nextM;
                 }
             }
@@ -1314,11 +1474,21 @@ namespace QpMarkdown {
                     blk.kind = BlockKind::UserTurn;
                     blk.y = curY;
                     blk.quote_excerpt = quoteTxt;
+                    blk.images = turn.images;
 
                     float maxTextW = (chatStyle == 0) ? std::max(100.0f, width * 0.78f - 28.0f)
                                                       : std::max(100.0f, width - 20.0f);
 
                     float maxLineW = 0.0f;
+                    if (!blk.images.empty()) {
+                        constexpr float kThumb = 46.0f;
+                        constexpr float kGap = 6.0f;
+                        size_t cnt = std::min<size_t>(blk.images.size(), 5);
+                        float stripW = static_cast<float>(cnt) * kThumb + static_cast<float>(cnt - 1) * kGap;
+                        maxLineW = std::max(maxLineW, stripW);
+                        blk.img_strip_h = kThumb + 6.0f;
+                    }
+
                     if (!quoteTxt.empty()) {
                         std::wstring singleQ = quoteTxt;
                         for (auto& c : singleQ) if (c == L'\r' || c == L'\n') c = L' ';
@@ -1338,6 +1508,8 @@ namespace QpMarkdown {
 
                     auto uLines = splitLines(userMain);
                     float yOff = 0.0f;
+                    float preExtra = (blk.img_strip_h > 0.0f ? blk.img_strip_h + 4.0f : 0.0f)
+                                   + (blk.quote_h > 0.0f ? blk.quote_h + 6.0f : 0.0f);
 
                     if (chatStyle == 0) {
                         for (const auto& uln : uLines) {
@@ -1350,11 +1522,10 @@ namespace QpMarkdown {
                                 blk.lines.push_back(std::move(wl));
                             }
                         }
-                        blk.pill_w = std::clamp(maxLineW + 28.0f, 56.0f, width * 0.82f);
-                        blk.h = blk.quote_h + (blk.quote_h > 0.0f ? 6.0f : 0.0f) + yOff + 16.0f;
+                        blk.pill_w = std::clamp(maxLineW + 28.0f, 56.0f, width * 0.84f);
+                        blk.h = preExtra + yOff + 16.0f;
                         float px = std::max(2.0f, width - blk.pill_w - 2.0f);
-                        float mainY = blk.y + 8.0f + (blk.quote_h > 0.0f ? blk.quote_h + 6.0f : 0.0f);
-                        indexLinesForSelection(hdc, blk.lines, px + 14.0f, mainY, 0, false);
+                        indexLinesForSelection(hdc, blk.lines, px + 14.0f, blk.y + 8.0f + preExtra, 0, false);
                     } else if (chatStyle == 1) {
                         float promptLineH = (baseFontPx + 1.5f) * (spMult * 0.95f);
                         for (const auto& uln : uLines) {
@@ -1366,9 +1537,8 @@ namespace QpMarkdown {
                                 blk.lines.push_back(std::move(wl));
                             }
                         }
-                        blk.h = blk.quote_h + (blk.quote_h > 0.0f ? 6.0f : 0.0f) + yOff + 6.0f;
-                        float mainY = blk.y + 3.0f + (blk.quote_h > 0.0f ? blk.quote_h + 6.0f : 0.0f);
-                        indexLinesForSelection(hdc, blk.lines, 14.0f, mainY, 0, true, fonts.promptBold);
+                        blk.h = preExtra + yOff + 6.0f;
+                        indexLinesForSelection(hdc, blk.lines, 14.0f, blk.y + 3.0f + preExtra, 0, true, fonts.promptBold);
                     } else {
                         for (const auto& uln : uLines) {
                             std::vector<InlineSpan> sp = { { uln, true, false, false, false, false, 0, L"" } };
@@ -1379,9 +1549,8 @@ namespace QpMarkdown {
                                 blk.lines.push_back(std::move(wl));
                             }
                         }
-                        blk.h = blk.quote_h + (blk.quote_h > 0.0f ? 6.0f : 0.0f) + yOff + 4.0f;
-                        float mainY = blk.y + 2.0f + (blk.quote_h > 0.0f ? blk.quote_h + 6.0f : 0.0f);
-                        indexLinesForSelection(hdc, blk.lines, 4.0f, mainY, 0, true);
+                        blk.h = preExtra + yOff + 4.0f;
+                        indexLinesForSelection(hdc, blk.lines, 4.0f, blk.y + 2.0f + preExtra, 0, true);
                     }
 
                     curY += blk.h + 12.0f;
@@ -1412,320 +1581,350 @@ namespace QpMarkdown {
                     continue;
                 }
 
-                auto rawLines = splitLines(turn.text);
-                size_t i = 0;
-                while (i < rawLines.size()) {
-                    const std::wstring& line = rawLines[i];
-                    std::wstring trimmed = AppConfig::trim(line);
+                // AI Turn: Markdown text blocks
+                if (!AppConfig::trim(turn.text).empty()) {
+                    auto rawLines = splitLines(turn.text);
+                    size_t i = 0;
+                    while (i < rawLines.size()) {
+                        const std::wstring& line = rawLines[i];
+                        std::wstring trimmed = AppConfig::trim(line);
 
-                    if (trimmed.empty()) {
-                        curY += 7.0f;
-                        i++;
-                        continue;
-                    }
-
-                    // 1. Fenced Code Block
-                    if (trimmed.rfind(L"```", 0) == 0) {
-                        std::wstring lang = AppConfig::trim(trimmed.substr(3));
-                        std::vector<std::wstring> codeLines;
-                        std::wstring joinedCode;
-                        i++;
-                        while (i < rawLines.size()) {
-                            if (AppConfig::trim(rawLines[i]).rfind(L"```", 0) == 0) {
-                                i++;
-                                break;
-                            }
-                            if (!codeLines.empty()) joinedCode.push_back(L'\n');
-                            joinedCode += rawLines[i];
-                            codeLines.push_back(rawLines[i]);
+                        if (trimmed.empty()) {
+                            curY += 7.0f;
                             i++;
+                            continue;
                         }
-                        if (codeLines.empty()) codeLines.push_back(L"");
-                        latest_code_block = joinedCode;
 
-                        LayoutBlock blk;
-                        blk.kind = BlockKind::CodeBlock;
-                        blk.y = curY;
-                        blk.label = lang;
-                        blk.raw_code = std::move(joinedCode);
-                        blk.lines = wrapPlainCodeLines(hdc, fonts, codeLines, std::max(80.0f, width - 28.0f));
-                        float contentH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                        blk.h = 30.0f + contentH + 12.0f;
-                        indexLinesForSelection(hdc, blk.lines, 14.0f, blk.y + 32.0f, 0, false, fonts.code);
-                        curY += blk.h + 10.0f;
-                        blocks.push_back(std::move(blk));
-                        continue;
-                    }
-
-                    // 2. Display Math Block ($$ ... $$ or \[ ... \])
-                    bool isDoubleDollar = (trimmed.rfind(L"$$", 0) == 0);
-                    bool isBracketMath  = (trimmed.rfind(L"\\[", 0) == 0);
-                    if (isDoubleDollar || isBracketMath) {
-                        std::wstring closeTok = isDoubleDollar ? L"$$" : L"\\]";
-                        std::vector<std::wstring> mathLines;
-                        std::wstring rawMath;
-
-                        std::wstring firstRest = AppConfig::trim(trimmed.substr(2));
-                        size_t sameLineEnd = firstRest.rfind(closeTok);
-                        if (!firstRest.empty() && sameLineEnd != std::wstring::npos && sameLineEnd + 2 == firstRest.size()) {
-                            std::wstring single = AppConfig::trim(firstRest.substr(0, sameLineEnd));
-                            if (!single.empty()) { mathLines.push_back(single); rawMath = single; }
-                            i++;
-                        } else {
-                            if (!firstRest.empty()) { mathLines.push_back(firstRest); rawMath = firstRest; }
+                        // 1. Fenced Code Block
+                        if (trimmed.rfind(L"```", 0) == 0) {
+                            std::wstring lang = AppConfig::trim(trimmed.substr(3));
+                            std::vector<std::wstring> codeLines;
+                            std::wstring joinedCode;
                             i++;
                             while (i < rawLines.size()) {
-                                std::wstring rt = AppConfig::trim(rawLines[i]);
-                                size_t cPos = rt.find(closeTok);
-                                if (cPos != std::wstring::npos) {
-                                    std::wstring before = AppConfig::trim(rt.substr(0, cPos));
-                                    if (!before.empty()) {
-                                        if (!rawMath.empty()) rawMath.push_back(L'\n');
-                                        rawMath += before;
-                                        mathLines.push_back(before);
-                                    }
+                                if (AppConfig::trim(rawLines[i]).rfind(L"```", 0) == 0) {
                                     i++;
                                     break;
                                 }
-                                if (!rt.empty()) {
-                                    if (!rawMath.empty()) rawMath.push_back(L'\n');
-                                    rawMath += rt;
-                                    mathLines.push_back(rt);
-                                }
+                                if (!codeLines.empty()) joinedCode.push_back(L'\n');
+                                joinedCode += rawLines[i];
+                                codeLines.push_back(rawLines[i]);
                                 i++;
                             }
-                        }
+                            if (codeLines.empty()) codeLines.push_back(L"");
+                            latest_code_block = joinedCode;
 
-                        if (!mathLines.empty()) {
                             LayoutBlock blk;
-                            blk.kind = BlockKind::MathBlock;
+                            blk.kind = BlockKind::CodeBlock;
                             blk.y = curY;
-                            blk.raw_code = rawMath;
-                            float my = 10.0f;
-                            for (const auto& ml : mathLines) {
-                                MathRow mr = buildDisplayMathRow(hdc, fonts, ml);
-                                mr.y = my;
-                                // Register selectable line for this display math row
-                                if (!mr.plain_text.empty()) {
-                                    SelLine sl;
-                                    float startX = std::max(14.0f, (width - mr.total_w) * 0.5f);
-                                    sl.doc_x = startX;
-                                    sl.doc_y = blk.y + mr.y;
-                                    sl.h = mr.h;
-                                    sl.text_start = plain_text.size();
-                                    sl.text = mr.plain_text;
-                                    float step = (mr.plain_text.empty()) ? 0.0f : (mr.total_w / (float)mr.plain_text.size());
-                                    for (size_t k = 0; k <= mr.plain_text.size(); ++k) {
-                                        sl.char_xs.push_back(step * (float)k);
-                                    }
-                                    plain_text += mr.plain_text + L"\n";
-                                    sel_lines.push_back(std::move(sl));
-                                }
-                                my += mr.h + 6.0f;
-                                blk.math_rows.push_back(std::move(mr));
-                            }
-                            blk.h = std::max(44.0f, my + 8.0f);
+                            blk.label = lang;
+                            blk.raw_code = std::move(joinedCode);
+                            blk.lines = wrapPlainCodeLines(hdc, fonts, codeLines, std::max(80.0f, width - 28.0f));
+                            float contentH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
+                            blk.h = 30.0f + contentH + 12.0f;
+                            indexLinesForSelection(hdc, blk.lines, 14.0f, blk.y + 32.0f, 0, false, fonts.code);
                             curY += blk.h + 10.0f;
                             blocks.push_back(std::move(blk));
                             continue;
                         }
-                    }
 
-                    // 3. Markdown Table
-                    if (line.find(L'|') != std::wstring::npos &&
-                        i + 1 < rawLines.size() && isTableSeparator(rawLines[i + 1])) {
-                        std::vector<std::vector<std::wstring>> rawRows;
-                        rawRows.push_back(splitTableRow(line));
-                        i += 2;
-                        while (i < rawLines.size() && rawLines[i].find(L'|') != std::wstring::npos &&
-                               !AppConfig::trim(rawLines[i]).empty()) {
-                            rawRows.push_back(splitTableRow(rawLines[i]));
-                            i++;
-                        }
+                        // 2. Display Math Block ($$ ... $$ or \[ ... \])
+                        bool isDoubleDollar = (trimmed.rfind(L"$$", 0) == 0);
+                        bool isBracketMath  = (trimmed.rfind(L"\\[", 0) == 0);
+                        if (isDoubleDollar || isBracketMath) {
+                            std::wstring closeTok = isDoubleDollar ? L"$$" : L"\\]";
+                            std::vector<std::wstring> mathLines;
+                            std::wstring rawMath;
 
-                        size_t numCols = 0;
-                        for (const auto& r : rawRows) numCols = std::max(numCols, r.size());
-                        if (numCols > 0) {
-                            LayoutBlock blk;
-                            blk.kind = BlockKind::Table;
-                            blk.y = curY;
-
-                            std::vector<float> weights(numCols, 64.0f);
-                            for (const auto& r : rawRows) {
-                                for (size_t c = 0; c < r.size() && c < numCols; ++c) {
-                                    float lenScore = std::clamp(static_cast<float>(r[c].size()) * 6.5f + 24.0f, 64.0f, 280.0f);
-                                    weights[c] = std::max(weights[c], lenScore);
-                                }
-                            }
-                            float sumW = 0.0f;
-                            for (float wt : weights) sumW += wt;
-                            blk.col_widths.resize(numCols);
-                            float usedW = 0.0f;
-                            for (size_t c = 0; c < numCols; ++c) {
-                                if (c + 1 == numCols) {
-                                    blk.col_widths[c] = std::max(44.0f, width - usedW);
-                                } else {
-                                    blk.col_widths[c] = std::max(48.0f, (weights[c] / sumW) * width);
-                                    usedW += blk.col_widths[c];
-                                }
-                            }
-
-                            float rowY = 0.0f;
-                            for (size_t rIdx = 0; rIdx < rawRows.size(); ++rIdx) {
-                                TableRowLayout tr;
-                                tr.is_header = (rIdx == 0);
-                                tr.y = rowY;
-                                tr.cells.resize(numCols);
-                                float maxCellH = fonts.baseSize * spMult;
-
-                                float cx = 0.0f;
-                                for (size_t cIdx = 0; cIdx < numCols; ++cIdx) {
-                                    std::wstring cellTxt = (cIdx < rawRows[rIdx].size()) ? rawRows[rIdx][cIdx] : L"";
-                                    auto sp = parseInline(cellTxt);
-                                    tr.cells[cIdx] = wrapRichSpans(hdc, fonts, sp,
-                                        std::max(32.0f, blk.col_widths[cIdx] - 16.0f), 0, tr.is_header, false, nullptr, 0.0f, spMult);
-                                    indexLinesForSelection(hdc, tr.cells[cIdx], cx + 8.0f, blk.y + rowY + 7.0f, 0, tr.is_header);
-                                    if (!tr.cells[cIdx].empty()) {
-                                        float ch = tr.cells[cIdx].back().y + tr.cells[cIdx].back().h;
-                                        maxCellH = std::max(maxCellH, ch);
+                            std::wstring firstRest = AppConfig::trim(trimmed.substr(2));
+                            size_t sameLineEnd = firstRest.rfind(closeTok);
+                            if (!firstRest.empty() && sameLineEnd != std::wstring::npos && sameLineEnd + 2 == firstRest.size()) {
+                                std::wstring single = AppConfig::trim(firstRest.substr(0, sameLineEnd));
+                                if (!single.empty()) { mathLines.push_back(single); rawMath = single; }
+                                i++;
+                            } else {
+                                if (!firstRest.empty()) { mathLines.push_back(firstRest); rawMath = firstRest; }
+                                i++;
+                                while (i < rawLines.size()) {
+                                    std::wstring rt = AppConfig::trim(rawLines[i]);
+                                    size_t cPos = rt.find(closeTok);
+                                    if (cPos != std::wstring::npos) {
+                                        std::wstring before = AppConfig::trim(rt.substr(0, cPos));
+                                        if (!before.empty()) {
+                                            if (!rawMath.empty()) rawMath.push_back(L'\n');
+                                            rawMath += before;
+                                            mathLines.push_back(before);
+                                        }
+                                        i++;
+                                        break;
                                     }
-                                    cx += blk.col_widths[cIdx];
+                                    if (!rt.empty()) {
+                                        if (!rawMath.empty()) rawMath.push_back(L'\n');
+                                        rawMath += rt;
+                                        mathLines.push_back(rt);
+                                    }
+                                    i++;
                                 }
-                                tr.h = maxCellH + 14.0f;
-                                rowY += tr.h;
-                                blk.table_rows.push_back(std::move(tr));
                             }
-                            blk.h = rowY;
-                            curY += blk.h + 12.0f;
-                            blocks.push_back(std::move(blk));
+
+                            if (!mathLines.empty()) {
+                                LayoutBlock blk;
+                                blk.kind = BlockKind::MathBlock;
+                                blk.y = curY;
+                                blk.raw_code = rawMath;
+                                float my = 10.0f;
+                                for (const auto& ml : mathLines) {
+                                    MathRow mr = buildDisplayMathRow(hdc, fonts, ml);
+                                    mr.y = my;
+                                    if (!mr.plain_text.empty()) {
+                                        SelLine sl;
+                                        float startX = std::max(14.0f, (width - mr.total_w) * 0.5f);
+                                        sl.doc_x = startX;
+                                        sl.doc_y = blk.y + mr.y;
+                                        sl.h = mr.h;
+                                        sl.text_start = plain_text.size();
+                                        sl.text = mr.plain_text;
+                                        float step = (mr.plain_text.empty()) ? 0.0f : (mr.total_w / (float)mr.plain_text.size());
+                                        for (size_t k = 0; k <= mr.plain_text.size(); ++k) {
+                                            sl.char_xs.push_back(step * (float)k);
+                                        }
+                                        plain_text += mr.plain_text + L"\n";
+                                        sel_lines.push_back(std::move(sl));
+                                    }
+                                    my += mr.h + 6.0f;
+                                    blk.math_rows.push_back(std::move(mr));
+                                }
+                                blk.h = std::max(44.0f, my + 8.0f);
+                                curY += blk.h + 10.0f;
+                                blocks.push_back(std::move(blk));
+                                continue;
+                            }
                         }
-                        continue;
-                    }
 
-                    // 4. Horizontal Rule
-                    if (isHorizontalRule(line)) {
-                        LayoutBlock blk;
-                        blk.kind = BlockKind::Divider;
-                        blk.y = curY;
-                        blk.h = 12.0f;
-                        curY += blk.h + 4.0f;
-                        blocks.push_back(std::move(blk));
-                        i++;
-                        continue;
-                    }
+                        // 3. Markdown Table
+                        if (line.find(L'|') != std::wstring::npos &&
+                            i + 1 < rawLines.size() && isTableSeparator(rawLines[i + 1])) {
+                            std::vector<std::vector<std::wstring>> rawRows;
+                            rawRows.push_back(splitTableRow(line));
+                            i += 2;
+                            while (i < rawLines.size() && rawLines[i].find(L'|') != std::wstring::npos &&
+                                   !AppConfig::trim(rawLines[i]).empty()) {
+                                rawRows.push_back(splitTableRow(rawLines[i]));
+                                i++;
+                            }
 
-                    // 5. Headings (# to ######)
-                    if (trimmed[0] == L'#') {
-                        int lvl = 0;
-                        while (lvl < 6 && lvl < (int)trimmed.size() && trimmed[lvl] == L'#') lvl++;
-                        if (lvl > 0 && lvl < (int)trimmed.size() && trimmed[lvl] == L' ') {
-                            std::wstring hTxt = AppConfig::trim(trimmed.substr(lvl + 1));
-                            if (curY > 8.0f) curY += 6.0f;
+                            size_t numCols = 0;
+                            for (const auto& r : rawRows) numCols = std::max(numCols, r.size());
+                            if (numCols > 0) {
+                                LayoutBlock blk;
+                                blk.kind = BlockKind::Table;
+                                blk.y = curY;
+
+                                std::vector<float> weights(numCols, 64.0f);
+                                for (const auto& r : rawRows) {
+                                    for (size_t c = 0; c < r.size() && c < numCols; ++c) {
+                                        float lenScore = std::clamp(static_cast<float>(r[c].size()) * 6.5f + 24.0f, 64.0f, 280.0f);
+                                        weights[c] = std::max(weights[c], lenScore);
+                                    }
+                                }
+                                float sumW = 0.0f;
+                                for (float wt : weights) sumW += wt;
+                                blk.col_widths.resize(numCols);
+                                float usedW = 0.0f;
+                                for (size_t c = 0; c < numCols; ++c) {
+                                    if (c + 1 == numCols) {
+                                        blk.col_widths[c] = std::max(44.0f, width - usedW);
+                                    } else {
+                                        blk.col_widths[c] = std::max(48.0f, (weights[c] / sumW) * width);
+                                        usedW += blk.col_widths[c];
+                                    }
+                                }
+
+                                float rowY = 0.0f;
+                                for (size_t rIdx = 0; rIdx < rawRows.size(); ++rIdx) {
+                                    TableRowLayout tr;
+                                    tr.is_header = (rIdx == 0);
+                                    tr.y = rowY;
+                                    tr.cells.resize(numCols);
+                                    float maxCellH = fonts.baseSize * spMult;
+
+                                    float cx = 0.0f;
+                                    for (size_t cIdx = 0; cIdx < numCols; ++cIdx) {
+                                        std::wstring cellTxt = (cIdx < rawRows[rIdx].size()) ? rawRows[rIdx][cIdx] : L"";
+                                        auto sp = parseInline(cellTxt);
+                                        tr.cells[cIdx] = wrapRichSpans(hdc, fonts, sp,
+                                            std::max(32.0f, blk.col_widths[cIdx] - 16.0f), 0, tr.is_header, false, nullptr, 0.0f, spMult);
+                                        indexLinesForSelection(hdc, tr.cells[cIdx], cx + 8.0f, blk.y + rowY + 7.0f, 0, tr.is_header);
+                                        if (!tr.cells[cIdx].empty()) {
+                                            float ch = tr.cells[cIdx].back().y + tr.cells[cIdx].back().h;
+                                            maxCellH = std::max(maxCellH, ch);
+                                        }
+                                        cx += blk.col_widths[cIdx];
+                                    }
+                                    tr.h = maxCellH + 14.0f;
+                                    rowY += tr.h;
+                                    blk.table_rows.push_back(std::move(tr));
+                                }
+                                blk.h = rowY;
+                                curY += blk.h + 12.0f;
+                                blocks.push_back(std::move(blk));
+                            }
+                            continue;
+                        }
+
+                        // 4. Horizontal Rule
+                        if (isHorizontalRule(line)) {
                             LayoutBlock blk;
-                            blk.kind = BlockKind::Heading;
-                            blk.level = lvl;
+                            blk.kind = BlockKind::Divider;
                             blk.y = curY;
-                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(hTxt), width, std::min(lvl, 3), true, false, nullptr, 0.0f, spMult);
-                            float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                            blk.h = textH + (lvl == 1 ? 6.0f : 3.0f);
-                            indexLinesForSelection(hdc, blk.lines, 0.0f, blk.y, std::min(lvl, 3), true);
+                            blk.h = 12.0f;
                             curY += blk.h + 4.0f;
                             blocks.push_back(std::move(blk));
                             i++;
                             continue;
                         }
-                    }
 
-                    // 6. Blockquote / Callout (> [!NOTE], > [!TIP], > [!WARNING], > text)
-                    if (trimmed[0] == L'>') {
-                        std::wstring qTxt = AppConfig::trim(trimmed.substr(1));
-                        int callout = 0;
-                        std::wstring cLabel;
-                        if (qTxt.rfind(L"[!NOTE]", 0) == 0) { callout = 1; cLabel = L"Note"; qTxt = AppConfig::trim(qTxt.substr(7)); }
-                        else if (qTxt.rfind(L"[!TIP]", 0) == 0) { callout = 2; cLabel = L"Tip"; qTxt = AppConfig::trim(qTxt.substr(6)); }
-                        else if (qTxt.rfind(L"[!WARNING]", 0) == 0) { callout = 3; cLabel = L"Warning"; qTxt = AppConfig::trim(qTxt.substr(10)); }
-                        else if (qTxt.rfind(L"[!IMPORTANT]", 0) == 0) { callout = 1; cLabel = L"Important"; qTxt = AppConfig::trim(qTxt.substr(12)); }
+                        // 5. Headings (# to ######)
+                        if (trimmed[0] == L'#') {
+                            int lvl = 0;
+                            while (lvl < 6 && lvl < (int)trimmed.size() && trimmed[lvl] == L'#') lvl++;
+                            if (lvl > 0 && lvl < (int)trimmed.size() && trimmed[lvl] == L' ') {
+                                std::wstring hTxt = AppConfig::trim(trimmed.substr(lvl + 1));
+                                if (curY > 8.0f) curY += 6.0f;
+                                LayoutBlock blk;
+                                blk.kind = BlockKind::Heading;
+                                blk.level = lvl;
+                                blk.y = curY;
+                                blk.lines = wrapRichSpans(hdc, fonts, parseInline(hTxt), width, std::min(lvl, 3), true, false, nullptr, 0.0f, spMult);
+                                float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
+                                blk.h = textH + (lvl == 1 ? 6.0f : 3.0f);
+                                indexLinesForSelection(hdc, blk.lines, 0.0f, blk.y, std::min(lvl, 3), true);
+                                curY += blk.h + 4.0f;
+                                blocks.push_back(std::move(blk));
+                                i++;
+                                continue;
+                            }
+                        }
 
-                        LayoutBlock blk;
-                        blk.kind = BlockKind::Blockquote;
-                        blk.y = curY;
-                        blk.level = callout;
-                        blk.label = cLabel;
-                        blk.indent = 16.0f;
-                        std::wstring displayQ = (!cLabel.empty() && qTxt.empty()) ? cLabel : qTxt;
-                        blk.lines = wrapRichSpans(hdc, fonts, parseInline(displayQ),
-                            std::max(80.0f, width - blk.indent - 8.0f), 0, !cLabel.empty() && qTxt.empty(), callout == 0, nullptr, 0.0f, spMult);
-                        float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                        blk.h = textH + 6.0f;
-                        indexLinesForSelection(hdc, blk.lines, blk.indent, blk.y + 3.0f, 0, false);
-                        curY += blk.h + 5.0f;
-                        blocks.push_back(std::move(blk));
-                        i++;
-                        continue;
-                    }
+                        // 6. Blockquote / Callout
+                        if (trimmed[0] == L'>') {
+                            std::wstring qTxt = AppConfig::trim(trimmed.substr(1));
+                            int callout = 0;
+                            std::wstring cLabel;
+                            if (qTxt.rfind(L"[!NOTE]", 0) == 0) { callout = 1; cLabel = L"Note"; qTxt = AppConfig::trim(qTxt.substr(7)); }
+                            else if (qTxt.rfind(L"[!TIP]", 0) == 0) { callout = 2; cLabel = L"Tip"; qTxt = AppConfig::trim(qTxt.substr(6)); }
+                            else if (qTxt.rfind(L"[!WARNING]", 0) == 0) { callout = 3; cLabel = L"Warning"; qTxt = AppConfig::trim(qTxt.substr(10)); }
+                            else if (qTxt.rfind(L"[!IMPORTANT]", 0) == 0) { callout = 1; cLabel = L"Important"; qTxt = AppConfig::trim(qTxt.substr(12)); }
 
-                    // 7. Bullet, Task Checkbox (- [ ] / - [x]), or Numbered List Item
-                    size_t leadSp = 0;
-                    while (leadSp < line.size() && (line[leadSp] == L' ' || line[leadSp] == L'\t')) leadSp++;
-                    std::wstring rest = line.substr(leadSp);
+                            LayoutBlock blk;
+                            blk.kind = BlockKind::Blockquote;
+                            blk.y = curY;
+                            blk.level = callout;
+                            blk.label = cLabel;
+                            blk.indent = 16.0f;
+                            std::wstring displayQ = (!cLabel.empty() && qTxt.empty()) ? cLabel : qTxt;
+                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(displayQ),
+                                std::max(80.0f, width - blk.indent - 8.0f), 0, !cLabel.empty() && qTxt.empty(), callout == 0, nullptr, 0.0f, spMult);
+                            float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
+                            blk.h = textH + 6.0f;
+                            indexLinesForSelection(hdc, blk.lines, blk.indent, blk.y + 3.0f, 0, false);
+                            curY += blk.h + 5.0f;
+                            blocks.push_back(std::move(blk));
+                            i++;
+                            continue;
+                        }
 
-                    bool isBullet = (rest.size() >= 2 && (rest[0] == L'-' || rest[0] == L'*' || rest[0] == L'+') && rest[1] == L' ');
-                    std::wstring listPrefix;
-                    std::wstring itemBody;
-                    int chkState = 0;
+                        // 7. Bullet, Task Checkbox, or Numbered List Item
+                        size_t leadSp = 0;
+                        while (leadSp < line.size() && (line[leadSp] == L' ' || line[leadSp] == L'\t')) leadSp++;
+                        std::wstring rest = line.substr(leadSp);
 
-                    if (isBullet) {
-                        std::wstring after = rest.substr(2);
-                        if (after.size() >= 4 && after[0] == L'[' && (after[1] == L' ' || after[1] == L'x' || after[1] == L'X') && after[2] == L']' && after[3] == L' ') {
-                            chkState = (after[1] == L' ') ? 1 : 2;
-                            listPrefix = L" ";
-                            itemBody = after.substr(4);
+                        bool isBullet = (rest.size() >= 2 && (rest[0] == L'-' || rest[0] == L'*' || rest[0] == L'+') && rest[1] == L' ');
+                        std::wstring listPrefix;
+                        std::wstring itemBody;
+                        int chkState = 0;
+
+                        if (isBullet) {
+                            std::wstring after = rest.substr(2);
+                            if (after.size() >= 4 && after[0] == L'[' && (after[1] == L' ' || after[1] == L'x' || after[1] == L'X') && after[2] == L']' && after[3] == L' ') {
+                                chkState = (after[1] == L' ') ? 1 : 2;
+                                listPrefix = L" ";
+                                itemBody = after.substr(4);
+                            } else {
+                                listPrefix = L"\u2022";
+                                itemBody = after;
+                            }
                         } else {
-                            listPrefix = L"\u2022";
-                            itemBody = after;
+                            size_t dPos = 0;
+                            while (dPos < rest.size() && iswdigit(rest[dPos])) dPos++;
+                            if (dPos > 0 && dPos + 1 < rest.size() && (rest[dPos] == L'.' || rest[dPos] == L')') && rest[dPos + 1] == L' ') {
+                                listPrefix = rest.substr(0, dPos + 1);
+                                itemBody = rest.substr(dPos + 2);
+                            }
                         }
-                    } else {
-                        size_t dPos = 0;
-                        while (dPos < rest.size() && iswdigit(rest[dPos])) dPos++;
-                        if (dPos > 0 && dPos + 1 < rest.size() && (rest[dPos] == L'.' || rest[dPos] == L')') && rest[dPos + 1] == L' ') {
-                            listPrefix = rest.substr(0, dPos + 1);
-                            itemBody = rest.substr(dPos + 2);
+
+                        if (!listPrefix.empty()) {
+                            float nestIndent = std::min(48.0f, static_cast<float>(leadSp / 2) * 14.0f);
+                            float prefixW = (chkState > 0) ? 22.0f : std::max(18.0f, measureFastW(hdc, fonts.bold, listPrefix) + 8.0f);
+
+                            LayoutBlock blk;
+                            blk.kind = BlockKind::ListItem;
+                            blk.y = curY;
+                            blk.indent = nestIndent + prefixW;
+                            blk.label = listPrefix;
+                            blk.level = static_cast<int>(nestIndent);
+                            blk.checkbox = chkState;
+                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(itemBody),
+                                std::max(80.0f, width - blk.indent), 0, false, false, nullptr, 0.0f, spMult);
+                            float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
+                            blk.h = textH;
+                            indexLinesForSelection(hdc, blk.lines, blk.indent, blk.y, 0, false);
+                            curY += blk.h + 4.0f;
+                            blocks.push_back(std::move(blk));
+                            i++;
+                            continue;
                         }
-                    }
 
-                    if (!listPrefix.empty()) {
-                        float nestIndent = std::min(48.0f, static_cast<float>(leadSp / 2) * 14.0f);
-                        float prefixW = (chkState > 0) ? 22.0f : std::max(18.0f, measureFastW(hdc, fonts.bold, listPrefix) + 8.0f);
-
+                        // 8. Standard Paragraph Line
                         LayoutBlock blk;
-                        blk.kind = BlockKind::ListItem;
+                        blk.kind = BlockKind::Paragraph;
                         blk.y = curY;
-                        blk.indent = nestIndent + prefixW;
-                        blk.label = listPrefix;
-                        blk.level = static_cast<int>(nestIndent);
-                        blk.checkbox = chkState;
-                        blk.lines = wrapRichSpans(hdc, fonts, parseInline(itemBody),
-                            std::max(80.0f, width - blk.indent), 0, false, false, nullptr, 0.0f, spMult);
+                        blk.lines = wrapRichSpans(hdc, fonts, parseInline(line), width, 0, false, false, nullptr, 0.0f, spMult);
                         float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
                         blk.h = textH;
-                        indexLinesForSelection(hdc, blk.lines, blk.indent, blk.y, 0, false);
+                        indexLinesForSelection(hdc, blk.lines, 0.0f, blk.y, 0, false);
                         curY += blk.h + 4.0f;
                         blocks.push_back(std::move(blk));
                         i++;
-                        continue;
+                    }
+                }
+
+                // AI Turn: Generated Image Cards (from /img)
+                for (const auto& imgPath : turn.images) {
+                    int origW = 0, origH = 0;
+                    float maxImgW = std::min(std::max(160.0f, width - 20.0f), 420.0f);
+                    float maxImgH = 260.0f;
+                    float dispW = 240.0f, dispH = 160.0f;
+                    std::wstring resLbl = L"Generated Image";
+
+                    if (ImageCache::instance().getDimensions(imgPath, 420, 280, origW, origH) && origW > 0 && origH > 0) {
+                        double sc = std::min(1.0, std::min(static_cast<double>(maxImgW) / origW, static_cast<double>(maxImgH) / origH));
+                        dispW = std::max(120.0f, static_cast<float>(std::round(origW * sc)));
+                        dispH = std::max(80.0f, static_cast<float>(std::round(origH * sc)));
+                        resLbl = L"Image \u00B7 " + std::to_wstring(origW) + L"\u00D7" + std::to_wstring(origH);
                     }
 
-                    // 8. Standard Paragraph Line
                     LayoutBlock blk;
-                    blk.kind = BlockKind::Paragraph;
-                    blk.y = curY;
-                    blk.lines = wrapRichSpans(hdc, fonts, parseInline(line), width, 0, false, false, nullptr, 0.0f, spMult);
-                    float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                    blk.h = textH;
-                    indexLinesForSelection(hdc, blk.lines, 0.0f, blk.y, 0, false);
-                    curY += blk.h + 4.0f;
+                    blk.kind = BlockKind::ImageCard;
+                    blk.y = curY + 2.0f;
+                    blk.raw_code = imgPath;
+                    blk.label = resLbl;
+                    blk.img_w = dispW;
+                    blk.img_h = dispH;
+                    blk.pill_w = std::max(dispW + 16.0f, 220.0f);
+                    blk.h = 30.0f + dispH + 10.0f;
+                    curY += blk.h + 12.0f;
                     blocks.push_back(std::move(blk));
-                    i++;
                 }
             }
 
@@ -1738,6 +1937,7 @@ namespace QpMarkdown {
 
             code_copy_hits.clear();
             link_hits.clear();
+            image_action_hits.clear();
 
             RECT fullRc{ 0, 0, viewW, viewH };
             HBRUSH clearBr = CreateSolidBrush(cfg.bg_color);
@@ -1756,7 +1956,7 @@ namespace QpMarkdown {
             float fW = static_cast<float>(viewW);
             float fH = static_cast<float>(viewH);
 
-            // PASS 1: Vector shapes, cards, checkboxes, fraction bars & selection highlight
+            // PASS 1: Vector shapes, cards, inline images, checkboxes, fraction bars & selection highlight
             {
                 Gdiplus::Graphics g(dc);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -1788,8 +1988,12 @@ namespace QpMarkdown {
 
                     switch (blk.kind) {
                     case BlockKind::UserTurn: {
+                        float contentX = 4.0f;
+                        float contentY = by + 2.0f;
                         if (cfg.chat_style == 0) {
                             float px = std::max(2.0f, fW - blk.pill_w - 2.0f);
+                            contentX = px + 14.0f;
+                            contentY = by + 8.0f;
                             Gdiplus::GraphicsPath uPath;
                             addRoundedPath(uPath, px, by, blk.pill_w, blk.h, 11.0f);
                             Gdiplus::SolidBrush uBg(toGdipColor(pillFillCol, 255));
@@ -1798,17 +2002,91 @@ namespace QpMarkdown {
                             g.DrawPath(&uPen, &uPath);
 
                             if (blk.quote_h > 0.0f) {
+                                float qBarY = contentY + (blk.img_strip_h > 0.0f ? blk.img_strip_h + 4.0f : 0.0f) + 1.0f;
                                 Gdiplus::GraphicsPath qBar;
-                                addRoundedPath(qBar, px + 12.0f, by + 9.0f, 2.5f, blk.quote_h - 6.0f, 1.2f);
+                                addRoundedPath(qBar, px + 12.0f, qBarY, 2.5f, blk.quote_h - 6.0f, 1.2f);
                                 Gdiplus::SolidBrush qb(Gdiplus::Color(200, acR, acG, acB));
                                 g.FillPath(&qb, &qBar);
                             }
                         } else if (cfg.chat_style == 1) {
+                            contentX = 14.0f;
+                            contentY = by + 3.0f;
                             Gdiplus::GraphicsPath barPath;
                             addRoundedPath(barPath, 1.0f, by + 2.0f, 2.8f, std::max(14.0f, blk.h - 4.0f), 1.4f);
                             Gdiplus::SolidBrush barBr(Gdiplus::Color(235, acR, acG, acB));
                             g.FillPath(&barBr, &barPath);
                         }
+
+                        if (!blk.images.empty()) {
+                            constexpr float kThumb = 46.0f;
+                            constexpr float kGap = 6.0f;
+                            float tx = contentX;
+                            Gdiplus::Pen thumbBorder(Gdiplus::Color(70, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
+                            for (size_t k = 0; k < blk.images.size() && k < 5; ++k) {
+                                drawRoundedImage(g, blk.images[k], tx, contentY, kThumb, kThumb, 6.0f, true, 96, 96);
+                                Gdiplus::GraphicsPath tp;
+                                addRoundedPath(tp, tx, contentY, kThumb, kThumb, 6.0f);
+                                g.DrawPath(&thumbBorder, &tp);
+                                image_action_hits.push_back({
+                                    blk.images[k], true,
+                                    { (LONG)tx, (LONG)contentY, (LONG)(tx + kThumb), (LONG)(contentY + kThumb) }
+                                });
+                                tx += kThumb + kGap;
+                            }
+                        }
+                        break;
+                    }
+                    case BlockKind::ImageCard: {
+                        float cardW = std::min(fW - 2.0f, blk.pill_w);
+                        Gdiplus::GraphicsPath cPath;
+                        addRoundedPath(cPath, 0.5f, by, cardW, blk.h, 10.0f);
+                        COLORREF cbCol = light ? blendColor(cfg.bg_color, RGB(0, 0, 0), 12)
+                                               : blendColor(cfg.bg_color, RGB(0, 0, 0), 55);
+                        Gdiplus::SolidBrush cBg(toGdipColor(cbCol, 255));
+                        g.FillPath(&cBg, &cPath);
+                        Gdiplus::Pen cBorder(Gdiplus::Color(strokeAlpha + 10,
+                            light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
+                        g.DrawPath(&cBorder, &cPath);
+
+                        // Header buttons: [Copy] [Open]
+                        bool isCopied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == blk.raw_code);
+                        float openW = 46.0f;
+                        float copyW = isCopied ? 68.0f : 56.0f;
+                        float btnH = 19.0f;
+                        float openX = cardW - openW - 8.0f;
+                        float copyX = openX - copyW - 6.0f;
+                        float btnY = by + 5.0f;
+
+                        Gdiplus::GraphicsPath copyPath;
+                        addRoundedPath(copyPath, copyX, btnY, copyW, btnH, 5.0f);
+                        Gdiplus::SolidBrush copyBg(isCopied
+                            ? Gdiplus::Color(55, 52, 211, 153)
+                            : Gdiplus::Color(22, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
+                        g.FillPath(©Bg, ©Path);
+                        LineIcons::draw(g, isCopied ? LineIcons::IconKind::Check : LineIcons::IconKind::Copy,
+                            copyX + 5.0f, btnY + 4.0f, 11.0f,
+                            isCopied ? Gdiplus::Color(255, 52, 211, 153) : toGdipColor(mutCol, 220), 1.35f);
+                        image_action_hits.push_back({
+                            blk.raw_code, false,
+                            { (LONG)copyX, (LONG)btnY, (LONG)(copyX + copyW), (LONG)(btnY + btnH) }
+                        });
+
+                        Gdiplus::GraphicsPath openPath;
+                        addRoundedPath(openPath, openX, btnY, openW, btnH, 5.0f);
+                        Gdiplus::SolidBrush openBg(Gdiplus::Color(22, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
+                        g.FillPath(&openBg, &openPath);
+                        image_action_hits.push_back({
+                            blk.raw_code, true,
+                            { (LONG)openX, (LONG)btnY, (LONG)(openX + openW), (LONG)(btnY + btnH) }
+                        });
+
+                        float imgX = 8.0f + std::max(0.0f, (cardW - 16.0f - blk.img_w) * 0.5f);
+                        float imgY = by + 30.0f;
+                        drawRoundedImage(g, blk.raw_code, imgX, imgY, blk.img_w, blk.img_h, 7.0f, false, 420, 280);
+                        image_action_hits.push_back({
+                            blk.raw_code, true,
+                            { (LONG)imgX, (LONG)imgY, (LONG)(imgX + blk.img_w), (LONG)(imgY + blk.img_h) }
+                        });
                         break;
                     }
                     case BlockKind::Heading:
@@ -1903,7 +2181,6 @@ namespace QpMarkdown {
                         Gdiplus::Pen mbBorder(Gdiplus::Color(55, acR, acG, acB), 1.0f);
                         g.DrawPath(&mbBorder, &mbPath);
 
-                        // Horizontal bars for stacked display fractions
                         Gdiplus::Pen fracPen(toGdipColor(fgCol, 220), 1.25f);
                         for (const auto& mr : blk.math_rows) {
                             float baseX = std::max(14.0f, (fW - mr.total_w) * 0.5f);
@@ -1915,7 +2192,6 @@ namespace QpMarkdown {
                             }
                         }
 
-                        // Subtle Copy button for display math
                         bool isCopied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == blk.raw_code);
                         float btnW = 24.0f, btnH = 20.0f;
                         float btnX = fW - btnW - 8.0f;
@@ -1993,7 +2269,7 @@ namespace QpMarkdown {
                 }
             }
 
-            // PASS 2: Fast ClearType GDI TextOutW (with real superscript/subscript vertical offsets)
+            // PASS 2: Fast ClearType GDI TextOutW
             int savedDC = SaveDC(dc);
             SetBkMode(dc, TRANSPARENT);
 
@@ -2050,24 +2326,42 @@ namespace QpMarkdown {
 
                 switch (blk.kind) {
                 case BlockKind::UserTurn: {
-                    float qExtra = (blk.quote_h > 0.0f) ? (blk.quote_h + 6.0f) : 0.0f;
+                    float imgExtra = (blk.img_strip_h > 0.0f) ? (blk.img_strip_h + 4.0f) : 0.0f;
+                    float qExtra = imgExtra + ((blk.quote_h > 0.0f) ? (blk.quote_h + 6.0f) : 0.0f);
                     if (cfg.chat_style == 0) {
                         float px = std::max(2.0f, fW - blk.pill_w - 2.0f);
                         if (blk.quote_h > 0.0f) {
-                            drawLines(blk.quote_lines, px + 20.0f, by + 8.0f, 0, false, mutCol, fonts.smallReg);
+                            drawLines(blk.quote_lines, px + 20.0f, by + 8.0f + imgExtra, 0, false, mutCol, fonts.smallReg);
                         }
                         drawLines(blk.lines, px + 14.0f, by + 8.0f + qExtra, 0, false, colUserPillTxt);
                     } else if (cfg.chat_style == 1) {
                         if (blk.quote_h > 0.0f) {
-                            drawLines(blk.quote_lines, 14.0f, by + 3.0f, 0, false, mutCol, fonts.smallReg);
+                            drawLines(blk.quote_lines, 14.0f, by + 3.0f + imgExtra, 0, false, mutCol, fonts.smallReg);
                         }
                         drawLines(blk.lines, 14.0f, by + 3.0f + qExtra, 0, true, softAccCol, fonts.promptBold);
                     } else {
                         if (blk.quote_h > 0.0f) {
-                            drawLines(blk.quote_lines, 4.0f, by + 2.0f, 0, false, mutCol, fonts.smallReg);
+                            drawLines(blk.quote_lines, 4.0f, by + 2.0f + imgExtra, 0, false, mutCol, fonts.smallReg);
                         }
                         drawLines(blk.lines, 4.0f, by + 2.0f + qExtra, 0, true, softAccCol);
                     }
+                    break;
+                }
+
+                case BlockKind::ImageCard: {
+                    float cardW = std::min(fW - 2.0f, blk.pill_w);
+                    drawTxt(fonts.smallBold, mutCol, 10.0f, by + 6.0f, blk.label);
+
+                    bool isCopied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == blk.raw_code);
+                    float openW = 46.0f;
+                    float copyW = isCopied ? 68.0f : 56.0f;
+                    float openX = cardW - openW - 8.0f;
+                    float copyX = openX - copyW - 6.0f;
+
+                    drawTxt(fonts.smallBold, isCopied ? colCopied : mutCol,
+                        copyX + 19.0f, by + 6.0f, isCopied ? L"Copied" : L"Copy");
+                    drawTxt(fonts.smallBold, softAccCol,
+                        openX + 9.0f, by + 6.0f, L"Open");
                     break;
                 }
 
