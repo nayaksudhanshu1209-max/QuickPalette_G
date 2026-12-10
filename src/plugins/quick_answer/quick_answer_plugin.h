@@ -14,16 +14,20 @@
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
 #include "../../core/http_utils.h"
+#include "../../core/shell_utils.h"
 
 class QuickAnswerPlugin : public IPlugin {
+    static constexpr wchar_t kImgMark   = 0x1C;
     static constexpr wchar_t kQuoteMark = 0x1D;
     static constexpr wchar_t kTurnMark  = 0x1E;
     static constexpr wchar_t kFieldMark = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
+    static constexpr size_t  kMaxPromptImages  = 5;
 
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
+        std::vector<std::wstring> images; // Disk paths under ai_images/
     };
 
     struct SavedSession {
@@ -48,22 +52,69 @@ class QuickAnswerPlugin : public IPlugin {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt";
     }
 
-    static void splitQuotedPrompt(const std::wstring& raw, std::wstring& outQuote, std::wstring& outQuestion) {
-        outQuote.clear();
-        outQuestion = raw;
-        if (!raw.empty() && raw[0] == kQuoteMark) {
-            size_t endQ = raw.find(kQuoteMark, 1);
-            if (endQ != std::wstring::npos) {
-                outQuote = AppConfig::trim(raw.substr(1, endQ - 1));
-                outQuestion = AppConfig::trim(raw.substr(endQ + 1));
-            }
-        }
+    static std::filesystem::path getAiImagesDir() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"ai_images";
     }
 
-    static std::wstring formatPromptForModel(const std::wstring& raw) {
+    static void parseIncomingPayload(const std::wstring& raw,
+                                     std::vector<std::wstring>& outImages,
+                                     std::wstring& outQuote,
+                                     std::wstring& outQuestion) {
+        outImages.clear();
+        outQuote.clear();
+        outQuestion.clear();
+        size_t pos = 0;
+
+        // 1. Optional leading image list: \x1Cpath1\x1Fpath2\x1C
+        if (pos < raw.size() && raw[pos] == kImgMark) {
+            size_t endI = raw.find(kImgMark, pos + 1);
+            if (endI != std::wstring::npos) {
+                std::wstring joined = raw.substr(pos + 1, endI - pos - 1);
+                size_t cur = 0;
+                while (cur <= joined.size() && outImages.size() < kMaxPromptImages) {
+                    size_t sep = joined.find(kFieldMark, cur);
+                    std::wstring p = (sep == std::wstring::npos) ? joined.substr(cur) : joined.substr(cur, sep - cur);
+                    p = AppConfig::trim(p);
+                    if (!p.empty()) outImages.push_back(std::move(p));
+                    if (sep == std::wstring::npos) break;
+                    cur = sep + 1;
+                }
+                pos = endI + 1;
+            }
+        }
+
+        // 2. Optional quoted excerpt: \x1Dquote\x1D
+        if (pos < raw.size() && raw[pos] == kQuoteMark) {
+            size_t endQ = raw.find(kQuoteMark, pos + 1);
+            if (endQ != std::wstring::npos) {
+                outQuote = AppConfig::trim(raw.substr(pos + 1, endQ - pos - 1));
+                pos = endQ + 1;
+            }
+        }
+
+        outQuestion = AppConfig::trim(raw.substr(pos));
+    }
+
+    static bool parseImageGenCommand(const std::wstring& question, std::wstring& outCleanPrompt) {
+        std::wstring q = AppConfig::trim(question);
+        if (q.size() < 4) return false;
+        std::wstring lowPref = toLower(q.substr(0, 4));
+        if (lowPref != L"/img") return false;
+        if (q.size() > 4 && !iswspace(q[4])) return false;
+        outCleanPrompt = AppConfig::trim(q.substr(4));
+        return true;
+    }
+
+    static std::wstring formatPromptForModel(const std::wstring& rawText, bool stripImgPrefix = false) {
+        std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
-        splitQuotedPrompt(raw, quote, question);
-        if (quote.empty()) return raw;
+        parseIncomingPayload(rawText, dummyImgs, quote, question);
+
+        if (stripImgPrefix) {
+            std::wstring clean;
+            if (parseImageGenCommand(question, clean)) question = clean;
+        }
+        if (quote.empty()) return question;
 
         std::wstring out = L"Regarding the following excerpt from our conversation:\n> ";
         for (wchar_t c : quote) {
@@ -153,18 +204,25 @@ class QuickAnswerPlugin : public IPlugin {
         return readJsonStringAt(json, pos);
     }
 
-    static std::string extractGeminiReplyText(const std::string& json) {
+    struct ExtractedReply {
+        std::string text;
+        std::vector<std::pair<std::string, std::string>> inline_images; // (mimeType, base64)
+    };
+
+    static ExtractedReply extractGeminiReplyParts(const std::string& json) {
+        ExtractedReply rep;
         size_t candPos = json.find("\"candidates\"");
         size_t partsPos = json.find("\"parts\"", candPos == std::string::npos ? 0 : candPos);
         if (partsPos == std::string::npos) {
-            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+            return rep;
         }
         size_t arrStart = json.find('[', partsPos);
         if (arrStart == std::string::npos) {
-            return extractJsonStringField(json, "text", partsPos);
+            rep.text = extractJsonStringField(json, "text", partsPos);
+            return rep;
         }
 
-        std::string result;
         size_t pos = arrStart + 1;
         while (pos < json.size()) {
             while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
@@ -193,29 +251,74 @@ class QuickAnswerPlugin : public IPlugin {
             std::string partObj = json.substr(objStart, pos - objStart);
             bool isThought = (partObj.find("\"thought\":true") != std::string::npos ||
                               partObj.find("\"thought\": true") != std::string::npos);
-            if (!isThought) {
+            if (isThought) continue;
+
+            size_t inlPos = partObj.find("\"inlineData\"");
+            if (inlPos == std::string::npos) inlPos = partObj.find("\"inline_data\"");
+            if (inlPos != std::string::npos) {
+                std::string mime = extractJsonStringField(partObj, "mimeType", inlPos);
+                if (mime.empty()) mime = extractJsonStringField(partObj, "mime_type", inlPos);
+                std::string data = extractJsonStringField(partObj, "data", inlPos);
+                if (!data.empty()) {
+                    if (mime.empty()) mime = "image/png";
+                    rep.inline_images.push_back({ std::move(mime), std::move(data) });
+                }
+            } else {
                 std::string txt = extractJsonStringField(partObj, "text", 0);
-                if (!txt.empty()) result += txt;
+                if (!txt.empty()) rep.text += txt;
             }
         }
 
-        if (result.empty()) {
-            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+        if (rep.text.empty() && rep.inline_images.empty()) {
+            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
-        return result;
+        return rep;
     }
 
-    static void appendTaggedBlock(std::wstring& out, const wchar_t* tag, const std::wstring& body) {
+    static std::string mimeFromPath(const std::wstring& path) {
+        std::wstring low = toLower(path);
+        if (low.size() > 4 && low.substr(low.size() - 4) == L".png") return "image/png";
+        if (low.size() > 5 && low.substr(low.size() - 5) == L".webp") return "image/webp";
+        return "image/jpeg";
+    }
+
+    static std::wstring extFromMime(const std::string& mime) {
+        if (mime.find("jpeg") != std::string::npos || mime.find("jpg") != std::string::npos) return L".jpg";
+        if (mime.find("webp") != std::string::npos) return L".webp";
+        return L".png";
+    }
+
+    static std::string readFileAsBase64(const std::wstring& path) {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return {};
+        auto sz = f.tellg();
+        if (sz <= 0 || sz > 18 * 1024 * 1024) return {};
+        f.seekg(0);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
+        return ShellUtils::base64Encode(buf.data(), buf.size());
+    }
+
+    static void appendTaggedBlock(std::wstring& out, const wchar_t* tag, const std::wstring& body,
+                                  const std::vector<std::wstring>& imgs = {}) {
         out.push_back(kTurnMark);
         out += tag;
         out.push_back(kFieldMark);
+        if (!imgs.empty()) {
+            out.push_back(kImgMark);
+            for (size_t i = 0; i < imgs.size(); ++i) {
+                if (i > 0) out.push_back(kFieldMark);
+                out += imgs[i];
+            }
+            out.push_back(kImgMark);
+        }
         out += body;
     }
 
     static std::wstring formatTranscript(const std::vector<ChatTurn>& list, const std::wstring& infoNote = L"") {
         std::wstring out;
         for (const auto& turn : list) {
-            appendTaggedBlock(out, turn.is_user ? L"USER" : L"AI", turn.text);
+            appendTaggedBlock(out, turn.is_user ? L"USER" : L"AI", turn.text, turn.images);
         }
         if (!infoNote.empty()) {
             appendTaggedBlock(out, L"INFO", infoNote);
@@ -230,10 +333,14 @@ class QuickAnswerPlugin : public IPlugin {
         return model;
     }
 
-    static std::wstring makeSingleLineTitle(const std::wstring& raw) {
+    static std::wstring makeSingleLineTitle(const ChatTurn& turn) {
+        std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
-        splitQuotedPrompt(raw, quote, question);
-        const std::wstring& src = !question.empty() ? question : quote;
+        parseIncomingPayload(turn.text, dummyImgs, quote, question);
+        std::wstring src = !question.empty() ? question : quote;
+        if (src.empty() && !turn.images.empty()) {
+            src = (turn.images.size() == 1) ? L"[Image]" : (L"[" + std::to_wstring(turn.images.size()) + L" Images]");
+        }
 
         std::wstring clean;
         clean.reserve(std::min<size_t>(src.size(), 80));
@@ -302,7 +409,7 @@ class QuickAnswerPlugin : public IPlugin {
         std::ofstream f(getSessionsFilePath(), std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
 
-        const char magic[4] = { 'Q', 'P', 'C', '1' };
+        const char magic[4] = { 'Q', 'P', 'C', '2' };
         f.write(magic, 4);
 
         uint32_t count = static_cast<uint32_t>(std::min(saved_sessions_.size(), kMaxSavedSessions));
@@ -318,6 +425,11 @@ class QuickAnswerPlugin : public IPlugin {
                 uint8_t u = t.is_user ? 1 : 0;
                 writePod(f, u);
                 writeString(f, t.text);
+                uint32_t ic = static_cast<uint32_t>(std::min<size_t>(t.images.size(), 16));
+                writePod(f, ic);
+                for (uint32_t k = 0; k < ic; ++k) {
+                    writeString(f, t.images[k]);
+                }
             }
         }
     }
@@ -330,8 +442,12 @@ class QuickAnswerPlugin : public IPlugin {
         if (!f.is_open()) return;
 
         char magic[4]{};
-        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'C' || magic[3] != '1')
+        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'C')
             return;
+
+        bool isV1 = (magic[3] == '1');
+        bool isV2 = (magic[3] == '2');
+        if (!isV1 && !isV2) return;
 
         uint32_t count = 0;
         if (!readPod(f, count) || count > 200) return;
@@ -346,7 +462,18 @@ class QuickAnswerPlugin : public IPlugin {
                 uint8_t u = 1;
                 std::wstring txt;
                 if (!readPod(f, u) || !readString(f, txt)) { ok = false; break; }
-                s.turns.push_back({ u != 0, std::move(txt) });
+                std::vector<std::wstring> imgs;
+                if (isV2) {
+                    uint32_t ic = 0;
+                    if (!readPod(f, ic) || ic > 32) { ok = false; break; }
+                    for (uint32_t k = 0; k < ic; ++k) {
+                        std::wstring ip;
+                        if (!readString(f, ip)) { ok = false; break; }
+                        if (ShellUtils::isRealFilePath(ip)) imgs.push_back(std::move(ip));
+                    }
+                    if (!ok) break;
+                }
+                s.turns.push_back({ u != 0, std::move(txt), std::move(imgs) });
             }
             if (!ok) break;
             if (!s.turns.empty()) saved_sessions_.push_back(std::move(s));
@@ -384,13 +511,20 @@ class QuickAnswerPlugin : public IPlugin {
         std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
             return a.updated_at > b.updated_at;
         });
-        if (saved_sessions_.size() > kMaxSavedSessions) {
-            saved_sessions_.resize(kMaxSavedSessions);
+        while (saved_sessions_.size() > kMaxSavedSessions) {
+            for (const auto& t : saved_sessions_.back().turns) {
+                for (const auto& ip : t.images) {
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::path(ip), ec);
+                }
+            }
+            saved_sessions_.pop_back();
         }
         saveSessionsLocked();
     }
 
-    void appendChatHistoryTxt(const std::wstring& model, const std::wstring& prompt, const std::string& answerUtf8) {
+    void appendChatHistoryTxt(const std::wstring& model, const std::wstring& promptText,
+                              size_t userImgCount, const std::string& answerUtf8, size_t aiImgCount) {
         std::lock_guard<std::mutex> lock(history_mtx_);
 
         std::time_t now = std::time(nullptr);
@@ -402,16 +536,24 @@ class QuickAnswerPlugin : public IPlugin {
         std::ofstream f(getHistoryTxtPath(), std::ios::app | std::ios::binary);
         if (!f.is_open()) return;
 
+        std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
-        splitQuotedPrompt(prompt, quote, question);
+        parseIncomingPayload(promptText, dummyImgs, quote, question);
 
         f << "============================================================\r\n";
         f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
+        if (userImgCount > 0) {
+            f << "Attached Images: " << userImgCount << "\r\n";
+        }
         if (!quote.empty()) {
             f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
         }
         f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
-        f << "A: " << answerUtf8 << "\r\n\r\n";
+        f << "A: " << answerUtf8;
+        if (aiImgCount > 0) {
+            f << (answerUtf8.empty() ? "" : "\r\n") << "[Generated " << aiImgCount << " image(s)]";
+        }
+        f << "\r\n\r\n";
     }
 
     void openSavedSession(uint64_t chatId) {
@@ -447,6 +589,16 @@ class QuickAnswerPlugin : public IPlugin {
     void deleteSavedSession(uint64_t chatId) {
         {
             std::lock_guard<std::mutex> lock(history_mtx_);
+            for (const auto& s : saved_sessions_) {
+                if (s.id == chatId) {
+                    for (const auto& t : s.turns) {
+                        for (const auto& ip : t.images) {
+                            std::error_code ec;
+                            std::filesystem::remove(std::filesystem::path(ip), ec);
+                        }
+                    }
+                }
+            }
             saved_sessions_.erase(
                 std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
                     [chatId](const SavedSession& s) { return s.id == chatId; }),
@@ -457,30 +609,65 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
-        const std::string sysPrompt =
-            "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
-
-        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},\"contents\":[";
-        for (size_t i = 0; i < list.size(); ++i) {
-            if (i > 0) body += ",";
-            std::string role = list[i].is_user ? "user" : "model";
-            std::wstring contentW = list[i].is_user ? formatPromptForModel(list[i].text) : list[i].text;
-            std::string txt = AppConfig::toUtf8(contentW);
-            body += "{\"role\":\"" + role + "\",\"parts\":[{\"text\":\"" + jsonEscape(txt) + "\"}]}";
+    static std::string buildRequestJson(const std::vector<ChatTurn>& list, bool isImageGen) {
+        std::string body = "{";
+        if (isImageGen) {
+            body += "\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"]},";
+        } else {
+            const std::string sysPrompt =
+                "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
+            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
         }
+
+        body += "\"contents\":[";
+        // Include full image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
+        size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
+        bool wroteTurn = false;
+
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& t = list[i];
+            std::string partsJson;
+            bool firstPart = true;
+
+            if (i >= imgStartIdx && !t.images.empty()) {
+                for (const auto& imgPath : t.images) {
+                    std::string b64 = readFileAsBase64(imgPath);
+                    if (b64.empty()) continue;
+                    if (!firstPart) partsJson += ",";
+                    firstPart = false;
+                    partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
+                                 "\",\"data\":\"" + b64 + "\"}}";
+                }
+            }
+
+            std::wstring contentW = t.is_user
+                ? formatPromptForModel(t.text, isImageGen && (i + 1 == list.size()))
+                : t.text;
+            if (contentW.empty() && t.is_user && !t.images.empty()) {
+                contentW = isImageGen ? L"Edit or recreate this image." : L"Analyze this image.";
+            }
+
+            if (!contentW.empty()) {
+                if (!firstPart) partsJson += ",";
+                firstPart = false;
+                partsJson += "{\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+            }
+
+            if (partsJson.empty()) continue;
+            if (wroteTurn) body += ",";
+            wroteTurn = true;
+            std::string role = t.is_user ? "user" : "model";
+            body += "{\"role\":\"" + role + "\",\"parts\":[" + partsJson + "]}";
+        }
+
         body += "]}";
         return body;
     }
 
-    void fetchGeminiAnswer(const std::wstring& prompt) {
+    void fetchGeminiAnswer(const std::wstring& rawPayload) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
         std::wstring apiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
-        std::wstring model = ctx_->config->gemini_model.empty()
-            ? L"gemini-3.5-flash-lite"
-            : ctx_->config->gemini_model;
-
         if (apiKey.empty()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
@@ -489,33 +676,78 @@ class QuickAnswerPlugin : public IPlugin {
             return;
         }
 
+        std::vector<std::wstring> rawImages;
+        std::wstring quote, question;
+        parseIncomingPayload(rawPayload, rawImages, quote, question);
+
+        std::wstring imgGenPrompt;
+        bool isImageGen = parseImageGenCommand(question, imgGenPrompt);
+        if (isImageGen && imgGenPrompt.empty() && rawImages.empty()) {
+            std::wstring msg;
+            appendTaggedBlock(msg, L"INFO", L"Usage: /img <describe the image to generate>");
+            ctx_->show_answer_card(L"Image Prompt Needed", msg);
+            return;
+        }
+
+        std::wstring model = isImageGen
+            ? (ctx_->config->gemini_image_model.empty() ? L"gemini-2.5-flash-image" : ctx_->config->gemini_image_model)
+            : (ctx_->config->gemini_model.empty() ? L"gemini-3.5-flash-lite" : ctx_->config->gemini_model);
+
+        // Rebuild stored text without the leading \x1C image block (images live cleanly in turn.images)
+        std::wstring storedText;
+        if (!quote.empty()) {
+            storedText.push_back(kQuoteMark);
+            storedText += quote;
+            storedText.push_back(kQuoteMark);
+        }
+        storedText += question.empty()
+            ? ((rawImages.size() == 1) ? L"Analyze this image." : L"Analyze these images.")
+            : question;
+
         uint64_t chatId = 0;
-        std::vector<ChatTurn> snapshot;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             if (active_chat_id_ == 0) {
                 active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
             }
             chatId = active_chat_id_;
-            turns_.push_back({ true, prompt });
+        }
+
+        // Persist & resize attached images into ai_images/ so Recent Chats keep them safely
+        std::vector<std::wstring> savedImages;
+        ULONGLONG tick = GetTickCount64();
+        auto aiImgDir = getAiImagesDir();
+        for (size_t i = 0; i < rawImages.size() && savedImages.size() < kMaxPromptImages; ++i) {
+            std::wstring dst = (aiImgDir / (L"att_" + std::to_wstring(chatId) + L"_" +
+                std::to_wstring(tick) + L"_" + std::to_wstring(i) + L".jpg")).wstring();
+            if (ShellUtils::prepareImageForAi(rawImages[i], dst, 1600)) {
+                savedImages.push_back(std::move(dst));
+            }
+        }
+
+        std::vector<ChatTurn> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            turns_.push_back({ true, storedText, savedImages });
             snapshot = turns_;
         }
 
         // Persist the query right away so it is never lost even if the palette closes mid-request
         upsertSavedSession(chatId, model, snapshot);
 
+        std::wstring waitLabel = isImageGen ? L"Generating image..." : L"Thinking...";
         ctx_->show_answer_card(
-            shortModelTag(model) + L" \u00B7 Thinking...",
-            formatTranscript(snapshot, L"Thinking...")
+            shortModelTag(model) + L" \u00B7 " + waitLabel,
+            formatTranscript(snapshot, waitLabel)
         );
 
-        std::thread([this, prompt, apiKey, model, chatId, snapshot]() {
+        std::thread([this, storedText, savedImages, apiKey, model, chatId, snapshot, isImageGen]() {
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::vector<std::string> headers = {
                 "Content-Type: application/json",
                 "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
             };
-            std::string body = buildRequestJson(snapshot);
+            std::string body = buildRequestJson(snapshot, isImageGen);
 
             std::string response;
             DWORD statusCode = 0;
@@ -527,7 +759,7 @@ class QuickAnswerPlugin : public IPlugin {
                 path,
                 headers,
                 body,
-                60,
+                isImageGen ? 120 : 60,
                 response,
                 statusCode,
                 netErr
@@ -540,7 +772,7 @@ class QuickAnswerPlugin : public IPlugin {
                     std::lock_guard<std::mutex> lock(session_mtx_);
                     if (active_chat_id_ == chatId) {
                         stillActive = true;
-                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == prompt) {
+                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
                             turns_.pop_back();
                         }
                         cur = turns_;
@@ -563,15 +795,36 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            std::string ans = extractGeminiReplyText(response);
-            if (ans.empty()) {
+            ExtractedReply rep = extractGeminiReplyParts(response);
+            if (rep.text.empty() && rep.inline_images.empty()) {
                 showError(L"Empty Reply", L"Model returned an empty response.");
                 return;
             }
 
-            // Always log & save in the background — even if the user closed the palette while thinking
-            appendChatHistoryTxt(model, prompt, ans);
-            std::wstring ansW = AppConfig::fromUtf8(ans);
+            // Decode any AI-generated images to disk under ai_images/
+            std::vector<std::wstring> generatedPaths;
+            if (!rep.inline_images.empty()) {
+                std::error_code ec;
+                auto dir = getAiImagesDir();
+                std::filesystem::create_directories(dir, ec);
+                ULONGLONG gTick = GetTickCount64();
+                for (size_t i = 0; i < rep.inline_images.size(); ++i) {
+                    std::vector<uint8_t> bytes;
+                    if (!ShellUtils::base64Decode(rep.inline_images[i].second, bytes) || bytes.empty())
+                        continue;
+                    std::wstring outPath = (dir / (L"gen_" + std::to_wstring(chatId) + L"_" +
+                        std::to_wstring(gTick) + L"_" + std::to_wstring(i) + extFromMime(rep.inline_images[i].first))).wstring();
+                    std::ofstream imgF(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
+                    if (imgF.is_open()) {
+                        imgF.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                        imgF.close();
+                        generatedPaths.push_back(std::move(outPath));
+                    }
+                }
+            }
+
+            appendChatHistoryTxt(model, storedText, savedImages.size(), rep.text, generatedPaths.size());
+            std::wstring ansW = AppConfig::fromUtf8(rep.text);
 
             bool stillActive = false;
             std::vector<ChatTurn> updated;
@@ -579,7 +832,7 @@ class QuickAnswerPlugin : public IPlugin {
                 std::lock_guard<std::mutex> lock(session_mtx_);
                 if (active_chat_id_ == chatId) {
                     stillActive = true;
-                    turns_.push_back({ false, ansW });
+                    turns_.push_back({ false, ansW, generatedPaths });
                     updated = turns_;
                 }
             }
@@ -590,9 +843,8 @@ class QuickAnswerPlugin : public IPlugin {
                     ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
                 }
             } else {
-                // Palette was reset or switched to another chat while thinking: still store full reply in saved session
                 std::vector<ChatTurn> bgCompleted = snapshot;
-                bgCompleted.push_back({ false, ansW });
+                bgCompleted.push_back({ false, ansW, generatedPaths });
                 upsertSavedSession(chatId, model, bgCompleted);
             }
         }).detach();
@@ -611,7 +863,6 @@ public:
         loadSessions();
     }
 
-    // Only resets the active foreground pointer; in-flight requests still finish & save in background
     void onPaletteHide() override {
         std::lock_guard<std::mutex> lock(session_mtx_);
         turns_.clear();
@@ -629,17 +880,32 @@ public:
                std::vector<SearchResult>& out) override {
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
 
+        std::vector<std::wstring> imgs;
         std::wstring quote, question;
-        splitQuotedPrompt(text, quote, question);
-        std::wstring q = AppConfig::trim(question);
+        parseIncomingPayload(text, imgs, quote, question);
 
-        if (!q.empty()) {
+        if (!question.empty() || !imgs.empty()) {
+            std::wstring genPrompt;
+            bool isImgGen = parseImageGenCommand(question, genPrompt);
+
             SearchResult r;
             r.id = L"qa:ask";
-            r.title = quote.empty() ? (L"Ask: \"" + q + L"\"") : (L"Reply: \"" + q + L"\"");
-            r.subtitle = L"";
+            if (isImgGen) {
+                r.title = genPrompt.empty()
+                    ? L"Generate Image: type a description..."
+                    : (L"Generate Image: \"" + genPrompt + L"\"");
+                r.subtitle = L"Uses Image Gen model" + (imgs.empty() ? std::wstring(L"") : (L" \u00B7 " + std::to_wstring(imgs.size()) + L" ref image(s)"));
+            } else if (!imgs.empty() && question.empty()) {
+                r.title = (imgs.size() == 1)
+                    ? L"Ask AI about attached image"
+                    : (L"Ask AI about " + std::to_wstring(imgs.size()) + L" attached images");
+                r.subtitle = L"Press Enter to analyze, or type a question (or /img ...)";
+            } else {
+                r.title = quote.empty() ? (L"Ask: \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
+                r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + L" image(s) attached");
+            }
             r.category = L"Quick Answer";
-            r.badge = L"?";
+            r.badge = isImgGen ? L"IMG" : L"?";
             r.score = 3000;
             r.keep_open = true;
             r.accent = RGB(167, 139, 250);
@@ -659,7 +925,7 @@ public:
         if (snap.empty()) {
             SearchResult r;
             r.id = L"qa:ask";
-            r.title = L"Type a question and press Enter...";
+            r.title = L"Type a question, Ctrl+V / Ctrl+O to attach images, or /img to generate";
             r.subtitle = L"";
             r.category = L"Quick Answer";
             r.badge = L"?";
@@ -675,8 +941,8 @@ public:
             const auto& sess = snap[i];
             std::wstring firstPrompt = L"Untitled Chat";
             for (const auto& t : sess.turns) {
-                if (t.is_user && !t.text.empty()) {
-                    firstPrompt = makeSingleLineTitle(t.text);
+                if (t.is_user) {
+                    firstPrompt = makeSingleLineTitle(t);
                     break;
                 }
             }
