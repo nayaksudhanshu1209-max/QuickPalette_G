@@ -13,27 +13,43 @@
 #include "../../core/shell_utils.h"
 
 class ClipboardPlugin : public IPlugin {
-    static constexpr size_t kMaxClipChars = 32768; // Cap single clip at 32K chars to keep RAM minimal
+    static constexpr size_t kMaxClipChars = 32768; // Cap single text clip at 32K chars to keep RAM minimal
 
     struct ClipEntry {
         uint64_t id = 0;
         int64_t timestamp = 0;
-        std::wstring text;
+        bool is_image = false;
+        int32_t img_w = 0;
+        int32_t img_h = 0;
+        uint64_t img_hash = 0;
+        std::wstring text;     // Text clip body
+        std::wstring img_path; // Full-resolution lossless PNG on disk
     };
 
     AppContext* ctx_ = nullptr;
     std::mutex mtx_;
     std::vector<ClipEntry> clips_;
-    std::wstring last_self_copy_;
+    std::wstring last_self_copy_text_;
+    uint64_t last_self_copy_img_hash_ = 0;
     uint64_t next_id_ = 1;
 
     static std::filesystem::path getStorePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_history.dat";
     }
 
-    static std::wstring makePreviewLine(const std::wstring& raw) {
+    static std::filesystem::path getImagesDir() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_images";
+    }
+
+    static void removeImageFileQuiet(const std::wstring& path) {
+        if (path.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(path), ec);
+    }
+
+    static std::wstring makePreviewLine(const std::wstring& raw, size_t maxLen = 74) {
         std::wstring out;
-        out.reserve(std::min<size_t>(raw.size(), 90));
+        out.reserve(std::min<size_t>(raw.size(), maxLen + 8));
         bool lastSp = false;
         for (wchar_t c : raw) {
             if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
@@ -44,7 +60,7 @@ class ClipboardPlugin : public IPlugin {
                 out.push_back(c);
                 lastSp = false;
             }
-            if (out.size() >= 76) {
+            if (out.size() >= maxLen) {
                 out += L"...";
                 break;
             }
@@ -52,15 +68,20 @@ class ClipboardPlugin : public IPlugin {
         return AppConfig::trim(out);
     }
 
-    static std::wstring formatMeta(const ClipEntry& e) {
+    static std::wstring formatAge(int64_t ts) {
         int64_t now = (int64_t)std::time(nullptr);
-        int64_t diff = std::max<int64_t>(0, now - e.timestamp);
-        std::wstring age;
-        if (diff < 60) age = L"Just now";
-        else if (diff < 3600) age = std::to_wstring(diff / 60) + L"m ago";
-        else if (diff < 86400) age = std::to_wstring(diff / 3600) + L"h ago";
-        else age = std::to_wstring(diff / 86400) + L"d ago";
+        int64_t diff = std::max<int64_t>(0, now - ts);
+        if (diff < 60) return L"Just now";
+        if (diff < 3600) return std::to_wstring(diff / 60) + L"m ago";
+        if (diff < 86400) return std::to_wstring(diff / 3600) + L"h ago";
+        return std::to_wstring(diff / 86400) + L"d ago";
+    }
 
+    static std::wstring formatMeta(const ClipEntry& e) {
+        std::wstring age = formatAge(e.timestamp);
+        if (e.is_image) {
+            return age + L" \u00B7 " + std::to_wstring(e.img_w) + L"\u00D7" + std::to_wstring(e.img_h) + L" PNG";
+        }
         return age + L" \u00B7 " + std::to_wstring(e.text.size()) + L" chars";
     }
 
@@ -74,12 +95,36 @@ class ClipboardPlugin : public IPlugin {
         return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), sizeof(T)));
     }
 
+    static void writeWStr(std::ofstream& f, const std::wstring& ws) {
+        std::string utf8 = AppConfig::toUtf8(ws);
+        uint32_t len = static_cast<uint32_t>(utf8.size());
+        writePod(f, len);
+        if (len > 0) f.write(utf8.data(), len);
+    }
+
+    static bool readWStr(std::ifstream& f, std::wstring& out, uint32_t maxBytes = 512 * 1024) {
+        uint32_t len = 0;
+        if (!readPod(f, len) || len > maxBytes) return false;
+        std::string utf8(len, '\0');
+        if (len > 0 && !f.read(utf8.data(), len)) return false;
+        out = AppConfig::fromUtf8(utf8);
+        return true;
+    }
+
+    void trimToMaxLocked() {
+        size_t maxItems = static_cast<size_t>(std::clamp(ctx_->config->clipboard_max_items, 5, 100));
+        while (clips_.size() > maxItems) {
+            if (clips_.back().is_image) removeImageFileQuiet(clips_.back().img_path);
+            clips_.pop_back();
+        }
+    }
+
     void saveLocked() {
         if (!ctx_ || !ctx_->config || !ctx_->config->clipboard_persist) return;
         std::ofstream f(getStorePath(), std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
 
-        const char magic[4] = { 'Q', 'P', 'B', '1' };
+        const char magic[4] = { 'Q', 'P', 'B', '2' };
         f.write(magic, 4);
 
         uint32_t count = static_cast<uint32_t>(clips_.size());
@@ -87,10 +132,12 @@ class ClipboardPlugin : public IPlugin {
         for (const auto& c : clips_) {
             writePod(f, c.id);
             writePod(f, c.timestamp);
-            std::string utf8 = AppConfig::toUtf8(c.text);
-            uint32_t len = static_cast<uint32_t>(utf8.size());
-            writePod(f, len);
-            if (len > 0) f.write(utf8.data(), len);
+            uint8_t isImg = c.is_image ? 1 : 0;
+            writePod(f, isImg);
+            writePod(f, c.img_w);
+            writePod(f, c.img_h);
+            writePod(f, c.img_hash);
+            writeWStr(f, c.is_image ? c.img_path : c.text);
         }
     }
 
@@ -103,52 +150,87 @@ class ClipboardPlugin : public IPlugin {
         if (!f.is_open()) return;
 
         char magic[4]{};
-        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'B' || magic[3] != '1')
+        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'B')
             return;
+
+        bool isV1 = (magic[3] == '1');
+        bool isV2 = (magic[3] == '2');
+        if (!isV1 && !isV2) return;
 
         uint32_t count = 0;
         if (!readPod(f, count) || count > 200) return;
 
         for (uint32_t i = 0; i < count; ++i) {
             ClipEntry e;
-            uint32_t len = 0;
-            if (!readPod(f, e.id) || !readPod(f, e.timestamp) || !readPod(f, len) || len > 512 * 1024) break;
-            std::string utf8(len, '\0');
-            if (len > 0 && !f.read(utf8.data(), len)) break;
-            e.text = AppConfig::fromUtf8(utf8);
-            if (!e.text.empty()) {
-                next_id_ = std::max(next_id_, e.id + 1);
-                clips_.push_back(std::move(e));
+            if (!readPod(f, e.id) || !readPod(f, e.timestamp)) break;
+            if (isV1) {
+                if (!readWStr(f, e.text)) break;
+                if (!e.text.empty()) {
+                    next_id_ = std::max(next_id_, e.id + 1);
+                    clips_.push_back(std::move(e));
+                }
+            } else {
+                uint8_t isImg = 0;
+                std::wstring payload;
+                if (!readPod(f, isImg) || !readPod(f, e.img_w) || !readPod(f, e.img_h) ||
+                    !readPod(f, e.img_hash) || !readWStr(f, payload))
+                    break;
+                e.is_image = (isImg != 0);
+                if (e.is_image) {
+                    if (ShellUtils::isRealFilePath(payload)) {
+                        e.img_path = std::move(payload);
+                        next_id_ = std::max(next_id_, e.id + 1);
+                        clips_.push_back(std::move(e));
+                    }
+                } else {
+                    if (!payload.empty()) {
+                        e.text = std::move(payload);
+                        next_id_ = std::max(next_id_, e.id + 1);
+                        clips_.push_back(std::move(e));
+                    }
+                }
             }
         }
 
-        size_t maxItems = static_cast<size_t>(std::clamp(ctx_->config->clipboard_max_items, 5, 100));
-        if (clips_.size() > maxItems) clips_.resize(maxItems);
+        trimToMaxLocked();
     }
 
-    void pasteClip(uint64_t clipId) {
-        std::wstring textToPaste;
+    void pasteClip(uint64_t clipId, int delayMs = 45) {
+        ClipEntry chosen;
+        bool found = false;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             for (const auto& c : clips_) {
                 if (c.id == clipId) {
-                    textToPaste = c.text;
+                    chosen = c;
+                    found = true;
                     break;
                 }
             }
-            if (textToPaste.empty()) return;
-            last_self_copy_ = textToPaste;
+            if (!found) return;
+            if (chosen.is_image) {
+                last_self_copy_img_hash_ = chosen.img_hash;
+            } else {
+                last_self_copy_text_ = chosen.text;
+            }
         }
 
         if (ctx_ && ctx_->main_hwnd) {
-            ShellUtils::copyTextToClipboard(ctx_->main_hwnd, textToPaste);
+            if (chosen.is_image) {
+                if (!ShellUtils::copyImageFileToClipboard(ctx_->main_hwnd, chosen.img_path)) return;
+            } else {
+                ShellUtils::copyTextToClipboard(ctx_->main_hwnd, chosen.text);
+            }
         }
-        ShellUtils::sendPasteAsync(80);
+        ShellUtils::sendPasteAsync(delayMs);
     }
 
     void deleteClip(uint64_t clipId) {
         {
             std::lock_guard<std::mutex> lock(mtx_);
+            for (const auto& c : clips_) {
+                if (c.id == clipId && c.is_image) removeImageFileQuiet(c.img_path);
+            }
             clips_.erase(
                 std::remove_if(clips_.begin(), clips_.end(),
                     [clipId](const ClipEntry& c) { return c.id == clipId; }),
@@ -174,9 +256,14 @@ public:
             std::error_code ec;
             std::filesystem::remove(getStorePath(), ec);
         } else {
-            size_t maxItems = static_cast<size_t>(std::clamp(ctx_->config->clipboard_max_items, 5, 100));
-            if (clips_.size() > maxItems) {
-                clips_.resize(maxItems);
+            // Reload if user cleared history from Settings
+            if (!ShellUtils::isRealFilePath(getStorePath().wstring()) && !clips_.empty()) {
+                for (const auto& c : clips_) {
+                    if (c.is_image) removeImageFileQuiet(c.img_path);
+                }
+                clips_.clear();
+            } else {
+                trimToMaxLocked();
                 saveLocked();
             }
         }
@@ -184,47 +271,137 @@ public:
 
     void onClipboardUpdate(HWND hwnd) override {
         if (!ctx_ || !ctx_->config || !ctx_->config->clipboard_enabled) return;
-        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
 
-        std::wstring captured;
-        if (OpenClipboard(hwnd)) {
-            HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-            if (hData) {
-                const wchar_t* psz = static_cast<const wchar_t*>(GlobalLock(hData));
-                if (psz) {
-                    size_t len = wcsnlen(psz, kMaxClipChars);
-                    captured.assign(psz, len);
-                    GlobalUnlock(hData);
+        // 1. Check plain Unicode text first (prevents Word/Excel text copies with bitmap previews from saving as images)
+        std::wstring capturedText;
+        if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            if (OpenClipboard(hwnd)) {
+                HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+                if (hData) {
+                    const wchar_t* psz = static_cast<const wchar_t*>(GlobalLock(hData));
+                    if (psz) {
+                        size_t len = wcsnlen(psz, kMaxClipChars);
+                        capturedText.assign(psz, len);
+                        GlobalUnlock(hData);
+                    }
                 }
+                CloseClipboard();
             }
-            CloseClipboard();
         }
 
-        if (AppConfig::trim(captured).empty()) return;
+        if (!AppConfig::trim(capturedText).empty()) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (!last_self_copy_text_.empty() && capturedText == last_self_copy_text_) {
+                last_self_copy_text_.clear();
+                return;
+            }
 
-        std::lock_guard<std::mutex> lock(mtx_);
-        if (!last_self_copy_.empty() && captured == last_self_copy_) {
-            last_self_copy_.clear();
+            clips_.erase(
+                std::remove_if(clips_.begin(), clips_.end(),
+                    [&](const ClipEntry& c) { return !c.is_image && c.text == capturedText; }),
+                clips_.end()
+            );
+
+            ClipEntry entry;
+            entry.id = next_id_++;
+            entry.timestamp = (int64_t)std::time(nullptr);
+            entry.is_image = false;
+            entry.text = std::move(capturedText);
+            clips_.insert(clips_.begin(), std::move(entry));
+
+            trimToMaxLocked();
+            saveLocked();
             return;
         }
 
-        // Deduplicate: move existing identical clip to the top
-        clips_.erase(
-            std::remove_if(clips_.begin(), clips_.end(),
-                [&](const ClipEntry& c) { return c.text == captured; }),
-            clips_.end()
-        );
+        // 2. Capture full-resolution lossless PNG image (screenshots, browser "Copy Image", Paint, etc.)
+        if (ShellUtils::hasClipboardImage()) {
+            uint64_t newId = 0;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                newId = next_id_++;
+            }
 
-        ClipEntry entry;
-        entry.id = next_id_++;
-        entry.timestamp = (int64_t)std::time(nullptr);
-        entry.text = std::move(captured);
-        clips_.insert(clips_.begin(), std::move(entry));
+            std::wstring pngPath = (getImagesDir() / (L"cb_" + std::to_wstring(newId) + L".png")).wstring();
+            int imgW = 0, imgH = 0;
+            uint64_t imgHash = 0;
+            if (!ShellUtils::captureClipboardImageToPng(hwnd, pngPath, imgW, imgH, imgHash)) {
+                return;
+            }
 
-        size_t maxItems = static_cast<size_t>(std::clamp(ctx_->config->clipboard_max_items, 5, 100));
-        if (clips_.size() > maxItems) clips_.resize(maxItems);
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (last_self_copy_img_hash_ != 0 && imgHash == last_self_copy_img_hash_) {
+                last_self_copy_img_hash_ = 0;
+                removeImageFileQuiet(pngPath);
+                return;
+            }
 
-        saveLocked();
+            // Deduplicate identical images (keep newest timestamp, delete old file)
+            for (const auto& c : clips_) {
+                if (c.is_image && c.img_hash == imgHash && c.img_w == imgW && c.img_h == imgH) {
+                    removeImageFileQuiet(c.img_path);
+                }
+            }
+            clips_.erase(
+                std::remove_if(clips_.begin(), clips_.end(),
+                    [&](const ClipEntry& c) {
+                        return c.is_image && c.img_hash == imgHash && c.img_w == imgW && c.img_h == imgH;
+                    }),
+                clips_.end()
+            );
+
+            ClipEntry entry;
+            entry.id = newId;
+            entry.timestamp = (int64_t)std::time(nullptr);
+            entry.is_image = true;
+            entry.img_w = imgW;
+            entry.img_h = imgH;
+            entry.img_hash = imgHash;
+            entry.img_path = std::move(pngPath);
+            clips_.insert(clips_.begin(), std::move(entry));
+
+            trimToMaxLocked();
+            saveLocked();
+        }
+    }
+
+    // Smart recent-paste suggestion (shown at top when opened from an active text box within 60 seconds)
+    std::optional<SearchResult> getRecentClip(int maxAgeSeconds) override {
+        if (!ctx_ || !ctx_->config || !ctx_->config->clipboard_enabled) return std::nullopt;
+
+        ClipEntry newest;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (clips_.empty()) return std::nullopt;
+            newest = clips_.front();
+        }
+
+        int64_t now = (int64_t)std::time(nullptr);
+        int64_t age = std::max<int64_t>(0, now - newest.timestamp);
+        if (age > maxAgeSeconds) return std::nullopt;
+
+        SearchResult r;
+        r.id = L"cb:recent";
+        r.category = L"Recent Copy";
+        r.badge = newest.is_image ? L"IMG" : L"CB";
+        r.score = 5000;
+        r.keep_open = false;
+        r.accent = RGB(52, 211, 153);
+
+        if (newest.is_image) {
+            if (!ShellUtils::isRealFilePath(newest.img_path)) return std::nullopt;
+            r.title = L"Paste Image (" + std::to_wstring(newest.img_w) + L"\u00D7" + std::to_wstring(newest.img_h) + L")";
+            r.subtitle = L"Copied " + std::to_wstring(age) + L"s ago \u00B7 Enter to paste";
+            r.preview_image_path = newest.img_path;
+            r.shell_path = newest.img_path;
+        } else {
+            r.title = L"Paste \"" + makePreviewLine(newest.text, 54) + L"\"";
+            r.subtitle = L"Copied " + std::to_wstring(age) + L"s ago \u00B7 Enter to paste";
+        }
+
+        uint64_t cid = newest.id;
+        r.on_execute = [this, cid]() { pasteClip(cid, 85); };
+        return r;
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -238,7 +415,6 @@ public:
                std::vector<SearchResult>& out) override {
         if (!ctx_ || !ctx_->config || !ctx_->config->clipboard_enabled) return;
 
-        // Allow typing "clipboard" in normal search to jump straight into cb chip
         if (!active_chip.has_value()) {
             if (text.empty()) return;
             int sc = fuzzyScore(toLower(text), L"Clipboard History");
@@ -246,9 +422,10 @@ public:
                 SearchResult r;
                 r.id = L"cb:open";
                 r.title = L"Clipboard History";
-                r.subtitle = L"Type cb + Space to browse copied text";
+                r.subtitle = L"Type cb + Space to paste copied text & images";
                 r.category = L"Commands";
                 r.badge = L"CB";
+                r.dock_action = L"internal:clipboard";
                 r.score = sc + 180;
                 r.keep_open = true;
                 r.accent = RGB(52, 211, 153);
@@ -273,7 +450,7 @@ public:
             SearchResult r;
             r.id = L"cb:empty";
             r.title = L"Clipboard history is empty";
-            r.subtitle = L"Copy any text and it will appear here automatically";
+            r.subtitle = L"Copy any text or screenshot and it will appear here";
             r.category = L"Clipboard";
             r.badge = L"CB";
             r.score = 1000;
@@ -285,20 +462,37 @@ public:
 
         int rank = 2000;
         for (const auto& c : snap) {
-            int sc = q.empty() ? rank-- : fuzzyScore(q, c.text);
+            int sc = 0;
+            if (c.is_image) {
+                if (!ShellUtils::isRealFilePath(c.img_path)) continue;
+                std::wstring searchable = L"image screenshot png " + std::to_wstring(c.img_w) + L"x" + std::to_wstring(c.img_h);
+                sc = q.empty() ? rank-- : fuzzyScore(q, searchable);
+            } else {
+                sc = q.empty() ? rank-- : fuzzyScore(q, c.text);
+            }
             if (sc <= 0) continue;
 
             SearchResult r;
             r.id = L"cb:" + std::to_wstring(c.id);
-            r.title = makePreviewLine(c.text);
-            r.subtitle = formatMeta(c);
             r.category = L"Clipboard";
-            r.badge = L"CB";
             r.score = sc;
             r.keep_open = false;
             r.accent = RGB(52, 211, 153);
+
+            if (c.is_image) {
+                r.title = L"Image \u00B7 " + std::to_wstring(c.img_w) + L"\u00D7" + std::to_wstring(c.img_h);
+                r.subtitle = formatMeta(c);
+                r.badge = L"IMG";
+                r.preview_image_path = c.img_path;
+                r.shell_path = c.img_path;
+            } else {
+                r.title = makePreviewLine(c.text);
+                r.subtitle = formatMeta(c);
+                r.badge = L"CB";
+            }
+
             uint64_t cid = c.id;
-            r.on_execute = [this, cid]() { pasteClip(cid); };
+            r.on_execute = [this, cid]() { pasteClip(cid, 40); };
             r.on_delete  = [this, cid]() { deleteClip(cid); };
             out.push_back(std::move(r));
         }
