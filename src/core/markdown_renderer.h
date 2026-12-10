@@ -2057,12 +2057,12 @@ struct DocumentLayout {
                         float copyX = openX - copyW - 6.0f;
                         float btnY = by + 5.0f;
 
-                        Gdiplus::GraphicsPath copyPath;
-                        addRoundedPath(copyPath, copyX, btnY, copyW, btnH, 5.0f);
-                        Gdiplus::SolidBrush copyBg(isCopied
+                        Gdiplus::GraphicsPath cpBtnPath;
+                        addRoundedPath(cpBtnPath, copyX, btnY, copyW, btnH, 5.0f);
+                        Gdiplus::SolidBrush cpBtnBg(isCopied
                             ? Gdiplus::Color(55, 52, 211, 153)
                             : Gdiplus::Color(22, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
-                        g.FillPath(©Bg, ©Path);
+                        g.FillPath(&cpBtnBg, &cpBtnPath);
                         LineIcons::draw(g, isCopied ? LineIcons::IconKind::Check : LineIcons::IconKind::Copy,
                             copyX + 5.0f, btnY + 4.0f, 11.0f,
                             isCopied ? Gdiplus::Color(255, 52, 211, 153) : toGdipColor(mutCol, 220), 1.35f);
