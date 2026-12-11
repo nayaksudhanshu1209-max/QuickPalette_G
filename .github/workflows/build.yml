@@ -12,36 +12,55 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate minimalist app.ico
+      - name: Generate crisp multi-size app.ico
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $bmp = New-Object System.Drawing.Bitmap 64, 64
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-          $g.Clear([System.Drawing.Color]::Transparent)
-          $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 24, 24, 30))
-          $g.FillEllipse($bg, 2, 2, 60, 60)
-          $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 99, 179, 237), 5)
-          $g.DrawEllipse($pen, 15, 15, 24, 24)
-          $g.DrawLine($pen, 35, 35, 48, 48)
-          $g.Dispose()
+          $sizes = @(16, 32, 48, 64)
+          $frames = @()
 
-          $ms = New-Object System.IO.MemoryStream
-          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-          $pngBytes = $ms.ToArray()
-          $ms.Dispose()
-          $bmp.Dispose()
+          foreach ($sz in $sizes) {
+            $bmp = New-Object System.Drawing.Bitmap $sz, $sz
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $g.Clear([System.Drawing.Color]::Transparent)
+
+            $pad = [float]($sz * 0.04)
+            $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 24, 24, 30))
+            $g.FillEllipse($bg, $pad, $pad, [float]($sz - 2 * $pad), [float]($sz - 2 * $pad))
+
+            $stroke = [Math]::Max(1.6, [double]($sz * 0.085))
+            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 99, 179, 237), [float]$stroke)
+            $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+            $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+            $g.DrawEllipse($pen, [float]($sz * 0.23), [float]($sz * 0.23), [float]($sz * 0.38), [float]($sz * 0.38))
+            $g.DrawLine($pen, [float]($sz * 0.55), [float]($sz * 0.55), [float]($sz * 0.75), [float]($sz * 0.75))
+
+            $pen.Dispose(); $bg.Dispose(); $g.Dispose()
+
+            $ms = New-Object System.IO.MemoryStream
+            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            $frames += ,([pscustomobject]@{ Size = $sz; Bytes = $ms.ToArray() })
+            $ms.Dispose(); $bmp.Dispose()
+          }
 
           New-Item -ItemType Directory -Force -Path resources | Out-Null
           $fs = [System.IO.File]::Create("resources/app.ico")
           $bw = New-Object System.IO.BinaryWriter($fs)
-          # ICO header with embedded PNG
-          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
-          $bw.Write([byte]64); $bw.Write([byte]64); $bw.Write([byte]0); $bw.Write([byte]0)
-          $bw.Write([uint16]1); $bw.Write([uint16]32)
-          $bw.Write([uint32]$pngBytes.Length); $bw.Write([uint32]22)
-          $bw.Write($pngBytes)
+          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$frames.Count)
+
+          $offset = [uint32](6 + 16 * $frames.Count)
+          foreach ($fr in $frames) {
+            $bSz = if ($fr.Size -ge 256) { [byte]0 } else { [byte]$fr.Size }
+            $bw.Write($bSz); $bw.Write($bSz); $bw.Write([byte]0); $bw.Write([byte]0)
+            $bw.Write([uint16]1); $bw.Write([uint16]32)
+            $bw.Write([uint32]$fr.Bytes.Length); $bw.Write([uint32]$offset)
+            $offset = [uint32]($offset + [uint32]$fr.Bytes.Length)
+          }
+          foreach ($fr in $frames) {
+            $bw.Write($fr.Bytes)
+          }
           $bw.Close(); $fs.Close()
 
       - name: Configure CMake
