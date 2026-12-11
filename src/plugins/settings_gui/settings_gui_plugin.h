@@ -66,6 +66,7 @@ class SettingsGuiPlugin : public IPlugin {
         std::atomic<bool> alive{ true };
     };
     std::shared_ptr<ModelsState> models_state_;
+    std::vector<std::wstring> all_fetched_models_;
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
 
@@ -217,10 +218,16 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_API_KEY = 660,
         IDC_API_STATUS,
         IDC_CLEAR_KEY,
+        IDC_TIER_FREE,
+        IDC_TIER_ALL,
+        IDC_TIER_PAID,
         IDC_AI_MODEL,
-        IDC_AI_IMG_MODEL,
+        IDC_MODEL_USAGE,
         IDC_REFRESH_MODELS,
         IDC_MODEL_STATUS,
+        IDC_AI_AUTO_FALLBACK,
+        IDC_AI_WEB_SEARCH,
+        IDC_AI_FALLBACKS,
         IDC_AI_POS_BOT,
         IDC_AI_POS_TOP,
         IDC_CHAT_PILL,
@@ -427,8 +434,15 @@ private:
                 if (methodsPos != std::string::npos &&
                     block.find("\"generateContent\"", methodsPos) != std::string::npos) {
                     std::wstring id = AppConfig::fromUtf8(rawName.substr(7));
-                    if (!id.empty() && seen.insert(id).second) {
-                        if (id.rfind(L"gemini", 0) == 0) geminiModels.push_back(id);
+                    std::wstring low = AppConfig::normalizeModelId(id);
+                    bool skipNonChat = (low.find(L"embedding") != std::wstring::npos ||
+                                        low.find(L"-image") != std::wstring::npos ||
+                                        low.find(L"image-") != std::wstring::npos ||
+                                        low.find(L"-tts") != std::wstring::npos ||
+                                        low.find(L"imagen") != std::wstring::npos ||
+                                        low.find(L"veo") != std::wstring::npos);
+                    if (!id.empty() && !skipNonChat && seen.insert(id).second) {
+                        if (low.rfind(L"gemini", 0) == 0) geminiModels.push_back(id);
                         else otherModels.push_back(id);
                     }
                 }
@@ -438,6 +452,74 @@ private:
 
         geminiModels.insert(geminiModels.end(), otherModels.begin(), otherModels.end());
         return geminiModels;
+    }
+
+    void updateModelUsageLabel(HWND h) {
+        HWND lbl = GetDlgItem(h, IDC_MODEL_USAGE);
+        if (!lbl) return;
+        std::wstring m = AppConfig::normalizeModelId(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
+        if (m.empty()) m = AppConfig::normalizeModelId(draft_.gemini_model);
+
+        std::wstring text;
+        if (ctx_ && ctx_->get_ai_model_usage_summary) {
+            text = L"Quota: " + ctx_->get_ai_model_usage_summary(m);
+        } else {
+            ModelQuotaSpec q = draft_.getModelQuotaSpec(m);
+            text = q.is_free
+                ? (L"Free: " + std::to_wstring(q.rpm) + L" RPM \u00B7 " + std::to_wstring(q.rpd) + L"/day")
+                : L"Paid tier model";
+        }
+        SetWindowTextW(lbl, text.c_str());
+    }
+
+    void rebuildModelComboForTier(HWND h, bool updateStatusLine = true) {
+        HWND combo = GetDlgItem(h, IDC_AI_MODEL);
+        if (!combo) return;
+
+        std::wstring current = AppConfig::normalizeModelId(getEditText(combo));
+        if (current.empty()) current = AppConfig::normalizeModelId(draft_.gemini_model);
+
+        std::vector<std::wstring> source = all_fetched_models_;
+        if (source.empty()) {
+            source = draft_.ai_fallback_models;
+            if (!draft_.gemini_model.empty()) source.insert(source.begin(), draft_.gemini_model);
+        }
+
+        std::vector<std::wstring> filtered;
+        std::set<std::wstring> seen;
+        int freeCnt = 0, paidCnt = 0;
+        for (const auto& raw : source) {
+            std::wstring m = AppConfig::normalizeModelId(raw);
+            if (m.empty() || !seen.insert(m).second) continue;
+            bool isFree = draft_.getModelQuotaSpec(m).is_free;
+            if (isFree) freeCnt++; else paidCnt++;
+            if (draft_.isModelAllowedByTier(m, draft_.ai_model_tier)) {
+                filtered.push_back(m);
+            }
+        }
+
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        int matchIdx = -1;
+        for (int i = 0; i < static_cast<int>(filtered.size()); ++i) {
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(filtered[static_cast<size_t>(i)].c_str()));
+            if (filtered[static_cast<size_t>(i)] == current) matchIdx = i;
+        }
+        if (matchIdx >= 0) {
+            SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(matchIdx), 0);
+        } else if (!filtered.empty()) {
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        } else if (!current.empty()) {
+            SetWindowTextW(combo, current.c_str());
+        }
+
+        if (updateStatusLine && !all_fetched_models_.empty()) {
+            const wchar_t* tierLbl = (draft_.ai_model_tier == 0) ? L"Free Only"
+                                   : (draft_.ai_model_tier == 2 ? L"Paid Only" : L"All");
+            std::wstring msg = L"Showing " + std::to_wstring(filtered.size()) + L" (" + tierLbl +
+                L") \u00B7 " + std::to_wstring(freeCnt) + L" Free, " + std::to_wstring(paidCnt) + L" Paid from API.";
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), msg.c_str());
+        }
+        updateModelUsageLabel(h);
     }
 
     void refreshAvailableModels(HWND h) {
@@ -491,8 +573,8 @@ private:
             } else {
                 parsed = parseAvailableModels(response);
                 msg = parsed.empty()
-                    ? L"No generateContent models returned for this API key."
-                    : (L"Loaded " + std::to_wstring(parsed.size()) + L" available models from your API.");
+                    ? L"No generateContent chat models returned for this API key."
+                    : (L"Loaded " + std::to_wstring(parsed.size()) + L" chat models from your API.");
             }
 
             {
@@ -520,26 +602,12 @@ private:
             status = models_state_->status;
         }
 
-        HWND combo = GetDlgItem(h, IDC_AI_MODEL);
-        if (combo && !list.empty()) {
-            std::wstring current = AppConfig::trim(getEditText(combo));
-            if (current.empty() && ctx_ && ctx_->config) current = ctx_->config->gemini_model;
-
-            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-            int matchIdx = -1;
-            for (int i = 0; i < static_cast<int>(list.size()); ++i) {
-                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(list[static_cast<size_t>(i)].c_str()));
-                if (list[static_cast<size_t>(i)] == current) matchIdx = i;
-            }
-            if (matchIdx >= 0) {
-                SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(matchIdx), 0);
-            } else if (!current.empty()) {
-                SetWindowTextW(combo, current.c_str());
-            } else {
-                SendMessageW(combo, CB_SETCURSEL, 0, 0);
-            }
+        if (!list.empty()) {
+            all_fetched_models_ = std::move(list);
+            rebuildModelComboForTier(h, true);
+        } else {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
         }
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
     // ==================== APP ICON STUDIO HELPERS ====================
     static std::wstring formatStudioRow(const LineIcons::CachedAppInfo& app) {
@@ -1190,6 +1258,7 @@ private:
         int y = workRc.top + std::max(16, (workH - WIN_H) / 2);
 
         models_state_ = std::make_shared<ModelsState>();
+        all_fetched_models_.clear();
         models_loaded_once_ = false;
         models_loading_ = false;
 
@@ -1217,8 +1286,11 @@ private:
 
         if (active_tab_ != 1 && active_tab_ != 2) hidePreviewWindow();
         if (active_tab_ == 4) populateIconList(dlg_, getEditText(GetDlgItem(dlg_, IDC_ICON_SEARCH)));
-        if (active_tab_ == 6 && !models_loaded_once_ && ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
-            refreshAvailableModels(dlg_);
+        if (active_tab_ == 6) {
+            updateModelUsageLabel(dlg_);
+            if (!models_loaded_once_ && ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
+                refreshAvailableModels(dlg_);
+            }
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
@@ -1558,79 +1630,92 @@ private:
         // ==================== TAB 6: AI & CLIPBOARD ====================
         bool hasSavedKey = (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty());
 
-        addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 52, cw, 18, 0);
-        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 72, 480, 26, IDC_API_KEY,
+        addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 48, cw, 18, 0);
+        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 68, 480, 26, IDC_API_KEY,
             L"Paste your Google AI Studio Gemini API key. Encrypted securely per Windows user.");
-        addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 71, 135, 28, IDC_CLEAR_KEY,
+        addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 67, 135, 28, IDC_CLEAR_KEY,
             L"Erases your saved API key from config.ini.");
 
         const wchar_t* keyStat = hasSavedKey
             ? L"Status: API key saved (leave box blank to keep current key)"
             : L"Status: No API key saved yet";
-        addCtrl(6, L"STATIC", keyStat, 0, cx, 102, cw, 18, IDC_API_STATUS);
+        addCtrl(6, L"STATIC", keyStat, 0, cx, 98, cw, 18, IDC_API_STATUS);
 
-        addCtrl(6, L"STATIC", L"Chat & Vision Model:", 0, cx, 124, 245, 18, 0);
-        HWND combo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 144, 255, 210, IDC_AI_MODEL,
-            L"Gemini model used for text Q&A and analyzing up to 5 attached images in ? mode.", true);
-        if (!draft_.gemini_model.empty()) {
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(draft_.gemini_model.c_str()));
-            SendMessageW(combo, CB_SETCURSEL, 0, 0);
-        }
+        addCtrl(6, L"STATIC", L"Model Tier:", 0, cx, 122, 84, 20, 0);
+        addCtrl(6, L"BUTTON", L"Free Only",  BS_OWNERDRAW, cx + 88,  118, 96, 26, IDC_TIER_FREE,
+            L"Shows only free-tier Gemini & Gemma models (Hydrogen, Flash, Flash-Lite, Gemma) in Settings and the chat switcher.");
+        addCtrl(6, L"BUTTON", L"All Models", BS_OWNERDRAW, cx + 190, 118, 96, 26, IDC_TIER_ALL,
+            L"Shows both Free and Paid Gemini models.");
+        addCtrl(6, L"BUTTON", L"Paid Only",  BS_OWNERDRAW, cx + 292, 118, 96, 26, IDC_TIER_PAID,
+            L"Shows only paid-tier Gemini models (Pro, Argon, Carbon, etc.).");
+        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 118, 135, 26, IDC_REFRESH_MODELS,
+            L"Queries Gemini API for the live list of chat models supported by your key.");
 
-        addCtrl(6, L"STATIC", L"Image Gen Model (/img):", 0, cx + 265, 124, 215, 18, 0);
-        addCtrl(6, L"EDIT", draft_.gemini_image_model.c_str(), WS_BORDER | ES_AUTOHSCROLL, cx + 265, 144, 215, 26, IDC_AI_IMG_MODEL,
-            L"Gemini model used ONLY when you start a prompt with /img to generate or edit an image (e.g. gemini-2.5-flash-image).", true);
-
-        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 143, 135, 28, IDC_REFRESH_MODELS,
-            L"Queries Gemini API for the live list of models supported by your key.");
+        addCtrl(6, L"STATIC", L"Active Model:", 0, cx, 152, 88, 20, 0);
+        addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx + 92, 148, 275, 210, IDC_AI_MODEL,
+            L"Primary Gemini model for ? chat and uploaded image analysis. You can also switch fast via Ctrl+M in chat.", true);
+        addCtrl(6, L"STATIC", L"Quota: --", 0, cx + 376, 152, 250, 20, IDC_MODEL_USAGE,
+            L"Active local RPM (60s window) and Daily (midnight PT reset) usage for the selected model.", true);
 
         const wchar_t* modStat = hasSavedKey
-            ? L"Click 'Refresh Models' to reload currently available models."
+            ? L"Click 'Refresh Models' to load live Free & Paid models from your API key."
             : L"Enter your API key and click 'Refresh Models' to load available models.";
-        addCtrl(6, L"STATIC", modStat, 0, cx, 178, cw, 22, IDC_MODEL_STATUS);
+        addCtrl(6, L"STATIC", modStat, 0, cx, 178, cw, 18, IDC_MODEL_STATUS);
 
-        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 212, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  208, 88, 28, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
-        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 208, 88, 28, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
+        setChk(addCtrl(6, L"BUTTON", L"Auto-Fallback on 503/429 errors", BS_AUTOCHECKBOX, cx, 202, 265, 22, IDC_AI_AUTO_FALLBACK,
+            L"If a model hits high demand (503) or rate limits (429), cools it down and immediately retries with the next preferred model."), draft_.ai_auto_fallback);
+        setChk(addCtrl(6, L"BUTTON", L"Live Google Search Grounding (up-to-date answers + sources)", BS_AUTOCHECKBOX, cx + 275, 202, 375, 22, IDC_AI_WEB_SEARCH,
+            L"Enables Google Search grounding for real-time facts and clickable Sources. Automatically retries without search if a model does not support it."), draft_.ai_web_search);
 
-        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 212, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 208, 86, 28, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
-        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 208, 82, 28, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
-        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 208, 82, 28, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
+        addCtrl(6, L"STATIC", L"Fallback Order:", 0, cx, 230, 96, 20, 0);
+        addCtrl(6, L"EDIT", AppConfig::joinFallbackModels(draft_.ai_fallback_models).c_str(),
+            WS_BORDER | ES_AUTOHSCROLL, cx + 100, 227, 525, 24, IDC_AI_FALLBACKS,
+            L"Comma-separated preferred fallback models (tried in order when the active model is busy or rate-limited; also populates Ctrl+M switcher).", true);
 
-        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 250, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  246, 88, 28, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
-        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 246, 88, 28, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
+        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 262, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  258, 88, 26, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
+        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 258, 88, 26, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
 
-        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 250, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 246, 86, 28, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
-        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 246, 82, 28, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
-        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 246, 82, 28, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
+        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 262, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 258, 86, 26, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
+        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 258, 82, 26, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
+        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 258, 82, 26, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
 
-        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 288, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  284, 80, 28, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
-        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 284, 80, 28, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
-        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 284, 80, 28, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
-        setChk(addCtrl(6, L"BUTTON", L"Show Model Badge in Chat", BS_AUTOCHECKBOX, cx + 376, 286, 220, 24, IDC_CHAT_SHOW_MODEL,
-            L"Shows the small active model tag inside the chat header."), draft_.chat_show_model);
+        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 296, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  292, 88, 26, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
+        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 292, 88, 26, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
 
-        addColSlider(6, cx, 326, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
+        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 296, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 292, 86, 26, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
+        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 292, 82, 26, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
+        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 292, 82, 26, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
+
+        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 330, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  326, 80, 26, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
+        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 326, 80, 26, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
+        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 326, 80, 26, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
+        setChk(addCtrl(6, L"BUTTON", L"Show Model Pill in Chat", BS_AUTOCHECKBOX, cx + 376, 328, 220, 24, IDC_CHAT_SHOW_MODEL,
+            L"Shows the clickable quick model-switcher pill inside the ? chat header (Ctrl+M always works)."), draft_.chat_show_model);
+
+        addColSlider(6, cx, 364, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
             L"Maximum chat viewport height as a percentage of your monitor height.");
-        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 324, 124, 28, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
-        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 324, 124, 28, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and saved AI images.");
+        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 362, 124, 26, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
+        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 362, 124, 26, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and uploaded AI images.");
 
-        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 376, cw, 20, 0);
-        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 404, 205, 24, IDC_CB_ENABLE,
+        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 406, cw, 20, 0);
+        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 432, 205, 24, IDC_CB_ENABLE,
             L"Records copied text and full-resolution screenshots via Windows WM_CLIPBOARDUPDATE (0% idle CPU)."), draft_.clipboard_enabled);
-        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 404, 200, 24, IDC_CB_PERSIST,
+        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 432, 200, 24, IDC_CB_PERSIST,
             L"Saves your clipboard history locally so clips and screenshots remain available after restarting Windows."), draft_.clipboard_persist);
-        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 402, 135, 28, IDC_CB_CLEAR,
+        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 430, 135, 28, IDC_CB_CLEAR,
             L"Deletes all saved clipboard text entries and PNG image files immediately.");
 
-        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 446, 135, 20, 0);
-        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 442, 65, 26, IDC_CB_MAX,
+        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 472, 135, 20, 0);
+        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 468, 65, 26, IDC_CB_MAX,
             L"Maximum number of recent copied text & image items kept in memory/disk.");
-        addCtrl(6, L"STATIC", L"AI Tips: Ctrl+V / Ctrl+O attach up to 5 images, type /img <prompt> to generate an image, Ctrl+Shift+C copies code.", 0, cx + 220, 442, 420, 36, 0);
+        addCtrl(6, L"STATIC", L"AI Tips: Click model pill or press Ctrl+M to switch models with live RPM/Daily counts. Ctrl+V / Ctrl+O attach up to 5 images.", 0, cx + 220, 468, 420, 36, 0);
+
+        rebuildModelComboForTier(h, false);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
@@ -1782,11 +1867,12 @@ private:
         } else {
             draft_.gemini_api_key = cfg->gemini_api_key;
         }
-        std::wstring newModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
+        std::wstring newModel = AppConfig::normalizeModelId(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
         if (!newModel.empty()) draft_.gemini_model = newModel;
 
-        std::wstring newImgModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_IMG_MODEL)));
-        if (!newImgModel.empty()) draft_.gemini_image_model = newImgModel;
+        draft_.ai_auto_fallback = (SendMessageW(GetDlgItem(h, IDC_AI_AUTO_FALLBACK), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_web_search = (SendMessageW(GetDlgItem(h, IDC_AI_WEB_SEARCH), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_fallback_models = AppConfig::parseFallbackModels(getEditText(GetDlgItem(h, IDC_AI_FALLBACKS)));
 
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.clipboard_enabled = (SendMessageW(GetDlgItem(h, IDC_CB_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1798,6 +1884,8 @@ private:
         draft_.hidden_ids = cfg->hidden_ids;
         draft_.url_habits = cfg->url_habits;
         draft_.frecency = cfg->frecency;
+        draft_.ai_model_quotas = cfg->ai_model_quotas;
+        draft_.ai_paid_detected = cfg->ai_paid_detected;
 
         *cfg = draft_;
         cfg->save();
@@ -1810,6 +1898,7 @@ private:
         if (ctx_->main_hwnd && IsWindow(ctx_->main_hwnd)) {
             PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
         }
+        updateModelUsageLabel(h);
         setStatus(h, L"Saved to config.ini & applied!");
 
         if (keyUpdated) {
@@ -2006,6 +2095,9 @@ private:
         case IDC_ICON_MODE_HIDE:  return draft_.icon_mode == 3;
         case IDC_ICON_TINT_MONO:  return draft_.icon_tint == 0;
         case IDC_ICON_TINT_ACC:   return draft_.icon_tint == 1;
+        case IDC_TIER_FREE:       return draft_.ai_model_tier == 0;
+        case IDC_TIER_ALL:        return draft_.ai_model_tier == 1;
+        case IDC_TIER_PAID:       return draft_.ai_model_tier == 2;
         case IDC_AI_POS_BOT:      return draft_.ai_input_pos == 1;
         case IDC_AI_POS_TOP:      return draft_.ai_input_pos == 0;
         case IDC_CHAT_PILL:       return draft_.chat_style == 0;
@@ -2222,6 +2314,31 @@ private:
                 self->showLivePreview(h, 1400);
                 return 0;
             }
+            if (id == IDC_AI_MODEL && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE)) {
+                if (code == CBN_SELCHANGE) {
+                    HWND cb = GetDlgItem(h, IDC_AI_MODEL);
+                    int sel = static_cast<int>(SendMessageW(cb, CB_GETCURSEL, 0, 0));
+                    if (sel >= 0) {
+                        wchar_t buf[128]{};
+                        if (SendMessageW(cb, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(buf)) != CB_ERR) {
+                            std::wstring m = AppConfig::normalizeModelId(buf);
+                            std::wstring txt;
+                            if (self->ctx_ && self->ctx_->get_ai_model_usage_summary) {
+                                txt = L"Quota: " + self->ctx_->get_ai_model_usage_summary(m);
+                            } else {
+                                ModelQuotaSpec q = self->draft_.getModelQuotaSpec(m);
+                                txt = q.is_free
+                                    ? (L"Free: " + std::to_wstring(q.rpm) + L" RPM \u00B7 " + std::to_wstring(q.rpd) + L"/day")
+                                    : L"Paid tier model";
+                            }
+                            SetWindowTextW(GetDlgItem(h, IDC_MODEL_USAGE), txt.c_str());
+                            return 0;
+                        }
+                    }
+                }
+                self->updateModelUsageLabel(h);
+                return 0;
+            }
             if ((id == IDC_BGCOLOR || id == IDC_ACCENT || id == IDC_TXTCOLOR) && code == EN_CHANGE && self->active_tab_ == 1) {
                 self->showLivePreview(h, 1400);
                 RECT swRc{ SIDEBAR_W + 24, 450, WIN_W - 20, 464 };
@@ -2337,6 +2454,21 @@ private:
             case IDC_ICON_PRESET_4:      self->applyStudioAppPreset(h, 4); break;
             case IDC_ICON_IMPORT_BTN:    self->importCustomStudioImage(h); break;
             case IDC_ICON_RESET_IMG_BTN: self->resetCustomStudioImage(h); break;
+            case IDC_TIER_FREE:
+                self->draft_.ai_model_tier = 0;
+                self->repaintButtons(h, { IDC_TIER_FREE, IDC_TIER_ALL, IDC_TIER_PAID });
+                self->rebuildModelComboForTier(h, true);
+                break;
+            case IDC_TIER_ALL:
+                self->draft_.ai_model_tier = 1;
+                self->repaintButtons(h, { IDC_TIER_FREE, IDC_TIER_ALL, IDC_TIER_PAID });
+                self->rebuildModelComboForTier(h, true);
+                break;
+            case IDC_TIER_PAID:
+                self->draft_.ai_model_tier = 2;
+                self->repaintButtons(h, { IDC_TIER_FREE, IDC_TIER_ALL, IDC_TIER_PAID });
+                self->rebuildModelComboForTier(h, true);
+                break;
             case IDC_AI_POS_BOT:    self->draft_.ai_input_pos = 1; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_AI_POS_TOP:    self->draft_.ai_input_pos = 0; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_CHAT_PILL:     self->draft_.chat_style = 0; self->repaintButtons(h, { IDC_CHAT_PILL, IDC_CHAT_HAIRLINE, IDC_CHAT_INDENT }); break;
@@ -2356,7 +2488,9 @@ private:
                     self->ctx_->config->save();
                 }
                 self->draft_.gemini_api_key.clear();
+                self->all_fetched_models_.clear();
                 self->models_loaded_once_ = false;
+                self->rebuildModelComboForTier(h, false);
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
                 SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: No API key saved yet");
                 SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter your API key and click 'Refresh Models' to load available models.");
@@ -2381,7 +2515,7 @@ private:
                 std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
                 QpMarkdown::ImageCache::instance().clear();
                 if (self->ctx_ && self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"AI chat history, recent chats & AI images cleared.");
+                self->setStatus(h, L"AI chat history, recent chats & uploaded images cleared.");
                 break;
             }
             case IDC_CB_CLEAR: {

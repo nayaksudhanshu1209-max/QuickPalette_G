@@ -46,6 +46,12 @@ struct ThemePreset {
     int selection_style;
 };
 
+struct ModelQuotaSpec {
+    bool is_free = true;
+    int rpm = 10;   // Requests per minute (0 = unlimited / unknown)
+    int rpd = 250;  // Requests per day (0 = unlimited / unknown)
+};
+
 struct AppConfig {
     static constexpr size_t kMaxFrecencyEntries = 400;
     static constexpr size_t kMaxHabitEntries    = 200;
@@ -66,8 +72,11 @@ struct AppConfig {
 
     // [AI]
     std::wstring gemini_api_key;
-    std::wstring gemini_model = L"gemini-3.5-flash-lite";
-    std::wstring gemini_image_model = L"gemini-2.5-flash-image";
+    std::wstring gemini_model = L"gemini-4-hydrogen";
+    int ai_model_tier = 0;         // 0: Free Only, 1: All Models, 2: Paid Only
+    bool ai_auto_fallback = true;  // Auto-switch on 503/429/5xx and retry immediately
+    bool ai_web_search = true;     // Google Search grounding (Settings-only toggle)
+    std::vector<std::wstring> ai_fallback_models;
     int ai_input_pos = 1;
     int chat_style = 0;
     bool chat_show_model = true;
@@ -75,6 +84,10 @@ struct AppConfig {
     int chat_line_spacing = 1;
     int chat_code_style = 0;
     int chat_scrollbar_style = 0;
+
+    // [AIQuotas] & [AIPaidModels]
+    std::map<std::wstring, ModelQuotaSpec> ai_model_quotas;
+    std::set<std::wstring> ai_paid_detected;
 
     // [Clipboard]
     bool clipboard_enabled = true;
@@ -245,6 +258,110 @@ struct AppConfig {
         return (low == L"1" || low == L"true" || low == L"yes" || low == L"on");
     }
 
+    // ==================== AI TIER, QUOTA & FALLBACK HELPERS ====================
+    static std::wstring normalizeModelId(const std::wstring& raw) {
+        std::wstring s = trim(raw);
+        for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+        if (s.rfind(L"models/", 0) == 0) s = s.substr(7);
+        return s;
+    }
+
+    static bool isModelFreeByDefault(const std::wstring& modelId) {
+        std::wstring m = normalizeModelId(modelId);
+        if (m.empty()) return false;
+
+        // Explicitly paid / non-free-text families
+        static const wchar_t* kPaidTokens[] = {
+            L"ultra", L"carbon", L"argon", L"neon", L"pro",
+            L"imagen", L"veo", L"lyria", L"-image", L"image-",
+            L"-tts", L"audio", L"robotics", L"computer-use",
+            L"deep-research", L"embedding", L"aqa"
+        };
+        for (const wchar_t* tok : kPaidTokens) {
+            if (m.find(tok) != std::wstring::npos) return false;
+        }
+
+        // Known free-tier Gemini / Gemma chat families
+        if (m.find(L"hydrogen") != std::wstring::npos ||
+            m.find(L"flash-lite") != std::wstring::npos ||
+            m.find(L"flash") != std::wstring::npos ||
+            m.find(L"gemma") != std::wstring::npos) {
+            return true;
+        }
+        return false;
+    }
+
+    ModelQuotaSpec getModelQuotaSpec(const std::wstring& modelId) const {
+        std::wstring m = normalizeModelId(modelId);
+        auto it = ai_model_quotas.find(m);
+        if (it != ai_model_quotas.end()) {
+            return it->second;
+        }
+        if (ai_paid_detected.count(m) > 0) {
+            return ModelQuotaSpec{ false, 0, 0 };
+        }
+        if (!isModelFreeByDefault(m)) {
+            return ModelQuotaSpec{ false, 0, 0 };
+        }
+        if (m.find(L"gemma") != std::wstring::npos) {
+            return ModelQuotaSpec{ true, 30, 14400 };
+        }
+        if (m.find(L"flash-lite") != std::wstring::npos) {
+            return ModelQuotaSpec{ true, 15, 1000 };
+        }
+        if (m.find(L"hydrogen") != std::wstring::npos) {
+            return ModelQuotaSpec{ true, 10, 250 };
+        }
+        if (m.find(L"2.5-flash") != std::wstring::npos || m.find(L"3.") != std::wstring::npos) {
+            return ModelQuotaSpec{ true, 10, 250 };
+        }
+        return ModelQuotaSpec{ true, 10, 250 };
+    }
+
+    bool isModelAllowedByTier(const std::wstring& modelId, int tierOverride = -1) const {
+        int tier = (tierOverride >= 0) ? tierOverride : ai_model_tier;
+        if (tier == 1) return true; // All Models
+        bool isFree = getModelQuotaSpec(modelId).is_free;
+        return (tier == 0) ? isFree : !isFree;
+    }
+
+    void setDefaultAiFallbacks() {
+        ai_fallback_models = {
+            L"gemini-4-hydrogen",
+            L"gemini-3.8-flash",
+            L"gemini-3.6-flash",
+            L"gemini-3.5-flash-lite",
+            L"gemini-3.1-flash-lite",
+            L"gemini-2.5-flash-lite"
+        };
+    }
+
+    static std::wstring joinFallbackModels(const std::vector<std::wstring>& list) {
+        std::wstring out;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i > 0) out += L", ";
+            out += list[i];
+        }
+        return out;
+    }
+
+    static std::vector<std::wstring> parseFallbackModels(const std::wstring& raw) {
+        std::vector<std::wstring> out;
+        std::set<std::wstring> seen;
+        std::wstring cur;
+        auto pushCur = [&]() {
+            std::wstring m = normalizeModelId(cur);
+            cur.clear();
+            if (!m.empty() && seen.insert(m).second) out.push_back(std::move(m));
+        };
+        for (wchar_t c : raw) {
+            if (c == L',' || c == L';' || c == L'\n' || c == L'\r') pushCur();
+            else cur.push_back(c);
+        }
+        pushCur();
+        return out;
+    }
+
     static COLORREF defaultBangColor(const std::wstring& trigger) {
         std::wstring low = trim(trigger);
         for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
@@ -288,7 +405,6 @@ struct AppConfig {
         dock_items.push_back({ cleanLbl.empty() ? target : cleanLbl, target });
         return true;
     }
-
     static std::wstring encryptSecret(const std::wstring& plain) {
         if (plain.empty()) return L"";
         std::string utf8 = toUtf8(plain);
@@ -474,8 +590,13 @@ struct AppConfig {
         anim_scroll = true;
         max_results = 8;
 
-        gemini_model = L"gemini-3.5-flash-lite";
-        gemini_image_model = L"gemini-2.5-flash-image";
+        gemini_model = L"gemini-4-hydrogen";
+        ai_model_tier = 0;
+        ai_auto_fallback = true;
+        ai_web_search = true;
+        setDefaultAiFallbacks();
+        ai_model_quotas.clear();
+        ai_paid_detected.clear();
         ai_input_pos = 1;
         chat_style = 0;
         chat_show_model = true;
@@ -570,6 +691,9 @@ struct AppConfig {
 
         setDefaults();
         gemini_api_key.clear();
+        ai_fallback_models.clear();
+        ai_model_quotas.clear();
+        ai_paid_detected.clear();
         search_folders.clear();
         bangs.clear();
         custom_commands.clear();
@@ -580,6 +704,7 @@ struct AppConfig {
         frecency.clear();
 
         bool sawDockSection = false;
+        bool sawFallbackKey = false;
         bool firstLine = true;
         std::string line_utf8;
         std::wstring section;
@@ -620,7 +745,13 @@ struct AppConfig {
             } else if (section == L"AI") {
                 if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
                 else if (key == L"model" && !val.empty()) gemini_model = val;
-                else if (key == L"image_model" && !val.empty()) gemini_image_model = val;
+                else if (key == L"model_tier") ai_model_tier = std::clamp(_wtoi(val.c_str()), 0, 2);
+                else if (key == L"auto_fallback") ai_auto_fallback = parseBool(val);
+                else if (key == L"web_search") ai_web_search = parseBool(val);
+                else if (key == L"fallback_models") {
+                    sawFallbackKey = true;
+                    ai_fallback_models = parseFallbackModels(val);
+                }
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -628,6 +759,22 @@ struct AppConfig {
                 else if (key == L"chat_line_spacing") chat_line_spacing = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_code_style") chat_code_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
+            } else if (section == L"AIQuotas") {
+                std::wstring m = normalizeModelId(key);
+                if (!m.empty()) {
+                    size_t p1 = val.find(L'|');
+                    size_t p2 = (p1 != std::wstring::npos) ? val.find(L'|', p1 + 1) : std::wstring::npos;
+                    if (p1 != std::wstring::npos && p2 != std::wstring::npos) {
+                        ModelQuotaSpec q;
+                        q.is_free = parseBool(val.substr(0, p1));
+                        q.rpm = std::clamp(_wtoi(val.substr(p1 + 1, p2 - p1 - 1).c_str()), 0, 10000);
+                        q.rpd = std::clamp(_wtoi(val.substr(p2 + 1).c_str()), 0, 1000000);
+                        ai_model_quotas[m] = q;
+                    }
+                }
+            } else if (section == L"AIPaidModels") {
+                std::wstring m = normalizeModelId(val);
+                if (!m.empty()) ai_paid_detected.insert(m);
             } else if (section == L"Clipboard") {
                 if (key == L"enabled") clipboard_enabled = parseBool(val);
                 else if (key == L"max_items") clipboard_max_items = std::clamp(_wtoi(val.c_str()), 5, 100);
@@ -714,6 +861,7 @@ struct AppConfig {
         }
 
         if (!sawDockSection) setDefaultDock();
+        if (!sawFallbackKey) setDefaultAiFallbacks();
         if (frecency.size() > kMaxFrecencyEntries) pruneFrecency();
         if (url_habits.size() > kMaxHabitEntries) pruneHabits();
     }
@@ -743,7 +891,10 @@ struct AppConfig {
 
         f << "[AI]\n";
         f << "model=" << sVal(gemini_model) << "\n";
-        f << "image_model=" << sVal(gemini_image_model) << "\n";
+        f << "model_tier=" << ai_model_tier << "\n";
+        f << "auto_fallback=" << bStr(ai_auto_fallback) << "\n";
+        f << "web_search=" << bStr(ai_web_search) << "\n";
+        f << "fallback_models=" << sVal(joinFallbackModels(ai_fallback_models)) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -754,6 +905,21 @@ struct AppConfig {
         if (!gemini_api_key.empty())
             f << "api_key_enc=" << toUtf8(encryptSecret(gemini_api_key)) << "\n";
         f << "\n";
+
+        if (!ai_model_quotas.empty()) {
+            f << "[AIQuotas]\n";
+            for (const auto& [m, q] : ai_model_quotas)
+                f << sKey(m) << "=" << (q.is_free ? 1 : 0) << "|" << q.rpm << "|" << q.rpd << "\n";
+            f << "\n";
+        }
+
+        if (!ai_paid_detected.empty()) {
+            f << "[AIPaidModels]\n";
+            int pIdx = 1;
+            for (const auto& m : ai_paid_detected)
+                f << "m" << pIdx++ << "=" << sVal(m) << "\n";
+            f << "\n";
+        }
 
         f << "[Clipboard]\n";
         f << "enabled=" << bStr(clipboard_enabled) << "\n";

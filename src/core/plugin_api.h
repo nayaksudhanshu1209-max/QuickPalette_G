@@ -21,6 +21,15 @@ struct ChipInfo {
     COLORREF color = RGB(59, 130, 246);
 };
 
+struct AiModelMenuItem {
+    std::wstring id;          // Full Gemini model ID (e.g. "gemini-3.5-flash-lite")
+    std::wstring label;       // Short display name (e.g. "3.5-flash-lite")
+    std::wstring meta;        // Live usage or cooldown badge (e.g. "2/15m · 14/1000d" or "Busy 42s")
+    bool is_active = false;
+    bool is_free = true;
+    bool on_cooldown = false;
+};
+
 struct SearchResult {
     std::wstring id;                 // Unique ID (used for hiding & frecency tracking)
     std::wstring title;              // Main display text
@@ -48,6 +57,12 @@ struct AppContext {
     std::function<void(const std::wstring& trigger)> activate_chip;
     std::function<void(const std::wstring& imagePath)> attach_ai_image;
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
+
+    // Quick AI model switcher & active quota callbacks (registered by QuickAnswerPlugin)
+    std::function<std::vector<AiModelMenuItem>()> get_ai_model_menu;
+    std::function<void(const std::wstring& modelId)> select_ai_model;
+    std::function<std::wstring()> get_active_ai_model_tag;
+    std::function<std::wstring(const std::wstring& modelId)> get_ai_model_usage_summary;
 };
 
 class IPlugin {
@@ -199,7 +214,6 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
         return 550 + boundaryBonus - posPenalty;
     }
 
-    // For very long texts (e.g., multi-paragraph clipboard clips), avoid noisy single-char subsequences
     if (tLen > 256) {
         std::wstring_view qWords[12];
         size_t qCnt = splitWordsView(q, qWords, 12);

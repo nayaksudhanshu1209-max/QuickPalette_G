@@ -32,6 +32,7 @@ public:
     static constexpr size_t MAX_INPUT_CHARS = 4096;
     static constexpr int MENU_ITEM_H = 34;
     static constexpr int MENU_W = 236;
+    static constexpr int MODEL_MENU_W = 308;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
     static constexpr int TIMER_QUERY = 3;
@@ -70,6 +71,14 @@ public:
     int menu_idx = 0;
     std::vector<MenuAction> menu_items;
     RECT menu_box{};
+
+    // In-chat quick model switcher popover (clickable header pill & Ctrl+M)
+    bool model_menu_open_ = false;
+    int model_menu_idx_ = 0;
+    std::vector<AiModelMenuItem> model_menu_items_;
+    RECT model_menu_box_{};
+    RECT model_tag_rc_{};
+    bool hover_model_tag_ = false;
 
     struct DockAction {
         std::wstring label;
@@ -336,7 +345,6 @@ public:
     }
 
     void show() {
-        // Record previous foreground window BEFORE taking focus (used for active monitor, <1m paste & no-focus cb)
         HWND fg = GetForegroundWindow();
         if (fg && fg != hwnd) {
             wchar_t cls[64]{};
@@ -350,6 +358,7 @@ public:
         exitNoFocusClipboardMode(false);
         cancelPendingQuery();
         menu_open = false;
+        model_menu_open_ = false;
         rename_mode = false;
         rename_target_path.clear();
         dragging_scrollbar = false;
@@ -358,6 +367,7 @@ public:
         hover_row_idx_ = -1;
         hover_gear_ = false;
         hover_attach_ = false;
+        hover_model_tag_ = false;
         mouse_tracked_ = false;
         prev_had_text_cursor_ = false;
 
@@ -398,7 +408,6 @@ public:
                 answer_auto_scroll = true;
             }
 
-            // Smart recent-paste suggestion (< 60 seconds) ONLY if a recent clip exists & target has a text cursor
             std::optional<SearchResult> recentPaste;
             if (plugins) {
                 for (auto& p : *plugins) {
@@ -453,6 +462,7 @@ public:
 
         is_visible = false;
         menu_open = false;
+        model_menu_open_ = false;
         rename_mode = false;
         dragging_scrollbar = false;
         dragging_candidate = false;
@@ -463,6 +473,7 @@ public:
         hover_row_idx_ = -1;
         hover_gear_ = false;
         hover_attach_ = false;
+        hover_model_tag_ = false;
         mouse_tracked_ = false;
         prev_had_text_cursor_ = false;
         cancelPendingQuery();
@@ -560,6 +571,8 @@ public:
         bool keepChatActive = (active_chip.has_value() && active_chip->trigger == L"?");
         if (!keepChatActive) {
             preserved_chat_ = false;
+            model_menu_open_ = false;
+            hover_model_tag_ = false;
             clearChatSelection();
             quoted_ref_text_.clear();
             cleanupTempPastedImages();
@@ -694,8 +707,7 @@ public:
         recalcTargetHeight();
         presentLayered();
     }
-
-private:
+    private:
     void notifyHostSyncHooks() const {
         if (HWND host = FindWindowW(L"QuickPaletteHostClass", nullptr)) {
             PostMessageW(host, WM_SYNC_NOFOCUS_HOOKS, 0, 0);
@@ -756,6 +768,7 @@ private:
                 active_chip = ch;
                 input_text.clear();
                 caret_pos = sel_anchor = 0;
+                model_menu_open_ = false;
                 clearChatSelection();
                 quoted_ref_text_.clear();
                 if (trig != L"?") {
@@ -777,6 +790,7 @@ private:
     void attachImageToAiFromExternal(const std::wstring& imgPath) {
         if (imgPath.empty() || !ShellUtils::isRealFilePath(imgPath)) return;
         exitNoFocusClipboardMode(true);
+        model_menu_open_ = false;
         if (!isChatMode()) {
             for (auto& p : *plugins) {
                 if (auto ch = p->matchChip(L"?")) {
@@ -1217,8 +1231,9 @@ private:
         BLENDFUNCTION bf{};
         bf.BlendOp = AC_SRC_OVER;
         bf.BlendFlags = 0;
-        bool hasOpaqueMenu = (menu_open && !menu_items.empty() && !isAnswerOpen());
-        bf.SourceConstantAlpha = hasOpaqueMenu
+        bool hasOpaqueOverlay = (menu_open && !menu_items.empty() && !isAnswerOpen()) ||
+                                (model_menu_open_ && !model_menu_items_.empty());
+        bf.SourceConstantAlpha = hasOpaqueOverlay
             ? 255
             : static_cast<BYTE>(std::clamp(static_cast<int>(std::round(current_alpha)), 0, 255));
         bf.AlphaFormat = AC_SRC_ALPHA;
@@ -1367,10 +1382,59 @@ private:
         if (lbl.size() > 24) lbl = lbl.substr(0, 22) + L"..";
         return lbl;
     }
+    // ==================== IN-CHAT QUICK MODEL SWITCHER ====================
+    void openModelSwitcherMenu() {
+        if (!isChatMode() || !ctx.get_ai_model_menu) return;
+        auto items = ctx.get_ai_model_menu();
+        if (items.empty()) return;
+        if (items.size() > 10) items.resize(10);
+
+        menu_open = false;
+        clearChatSelection();
+        model_menu_items_ = std::move(items);
+        model_menu_idx_ = 0;
+        for (int i = 0; i < static_cast<int>(model_menu_items_.size()); ++i) {
+            if (model_menu_items_[static_cast<size_t>(i)].is_active) {
+                model_menu_idx_ = i;
+                break;
+            }
+        }
+        model_menu_open_ = true;
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void closeModelSwitcherMenu() {
+        if (!model_menu_open_) return;
+        model_menu_open_ = false;
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void executeModelMenuSelection() {
+        if (!model_menu_open_ || model_menu_idx_ < 0 ||
+            model_menu_idx_ >= static_cast<int>(model_menu_items_.size())) {
+            return;
+        }
+        const AiModelMenuItem chosen = model_menu_items_[static_cast<size_t>(model_menu_idx_)];
+        model_menu_open_ = false;
+        if (ctx.select_ai_model) {
+            ctx.select_ai_model(chosen.id);
+        }
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            if (answer_open) {
+                answer_title = chosen.label;
+            }
+        }
+        recalcTargetHeight();
+        presentLayered();
+    }
 
     // ==================== THEMED CONTEXT MENU ====================
     void openThemedContextMenu(int idx) {
         if (idx < 0 || idx >= static_cast<int>(results.size())) return;
+        model_menu_open_ = false;
         selected_idx = idx;
         menu_items.clear();
         menu_idx = 0;
@@ -1506,6 +1570,7 @@ private:
 
     void startInlineRename(const std::wstring& path) {
         menu_open = false;
+        model_menu_open_ = false;
         rename_mode = true;
         rename_target_path = path;
         active_chip = ChipInfo{ L"rename", L"Rename", config->accent_color };
@@ -1618,6 +1683,12 @@ private:
         int workH = effectiveWorkHeight();
         int winW = effectiveWinWidth();
 
+        int modelMenuMinH = 0;
+        if (model_menu_open_ && !model_menu_items_.empty()) {
+            int mmH = static_cast<int>(model_menu_items_.size()) * MENU_ITEM_H + 12;
+            modelMenuMinH = hdrH + auxH + mmH + 18;
+        }
+
         bool isAns = false;
         std::wstring bodyCopy;
         bool autoScroll = false;
@@ -1663,7 +1734,8 @@ private:
                 if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
-            target_height = static_cast<float>(hdrH + auxH + viewH + 22);
+            int totalH = std::max(hdrH + auxH + viewH + 22, modelMenuMinH);
+            target_height = static_cast<float>(std::clamp(totalH, 64, std::max(120, workH - 16)));
             if (!config->animations || !config->anim_height) {
                 current_height = target_height;
             } else if (std::abs(current_height - target_height) > 0.6f) {
@@ -1698,6 +1770,7 @@ private:
             int minH = hdrH + menuH + 16;
             if (h < minH) h = minH;
         }
+        if (modelMenuMinH > h) h = modelMenuMinH;
 
         target_height = static_cast<float>(std::clamp(h, 48, std::max(120, workH - 16)));
         if (!config->animations || !config->anim_height) {
@@ -1772,8 +1845,10 @@ private:
         }
 
         float rightReserve = (config->show_settings_icon ? 52.0f : 20.0f);
-        if (isChatMode()) rightReserve += 34.0f; // Attach image icon button
-        if (isAnswerOpen() && config->chat_show_model) rightReserve += 130.0f;
+        if (isChatMode()) {
+            rightReserve += 34.0f; // Attach image icon button
+            if (config->chat_show_model) rightReserve += 145.0f; // Clickable model switcher pill
+        }
         float availW = std::max(100.0f, static_cast<float>(effectiveWinWidth()) - cursorX - rightReserve);
 
         auto lines = wrapInputLines(input_text, availW);
@@ -1787,6 +1862,10 @@ private:
     void executeSelected() {
         if (rename_mode) {
             commitInlineRename();
+            return;
+        }
+        if (model_menu_open_) {
+            executeModelMenuSelection();
             return;
         }
         if (menu_open) {
@@ -1847,6 +1926,7 @@ private:
         preserved_chat_ = false;
         rename_mode = false;
         menu_open = false;
+        model_menu_open_ = false;
         clearChatSelection();
         quoted_ref_text_.clear();
         cleanupTempPastedImages();
@@ -1874,7 +1954,7 @@ private:
     }
 
     void drawStandardCaret(Gdiplus::Graphics& g, float cx, float cy, float lineH, BYTE acR, BYTE acG, BYTE acB) const {
-        if (!caret_visible || menu_open || isHeaderHidden()) return;
+        if (!caret_visible || menu_open || model_menu_open_ || isHeaderHidden()) return;
         Gdiplus::Color cCol(255, acR, acG, acB);
         if (config->caret_style == 0 || config->caret_style == 4) {
             Gdiplus::Pen pen(cCol, 1.8f);
@@ -2002,6 +2082,148 @@ private:
         restoreAlphaRegionAfterGdi(w, 0, 0, w, h, alpha_mask_);
     }
 
+    // 100% solid opaque quick model-switcher popover (works over both chat & ? prompt)
+    void drawOpaqueModelSwitcherOverlay(int w, int h, float rad, int hdrTopY, int hdrH,
+                                        bool isLight, COLORREF fgCol, COLORREF mutCol,
+                                        COLORREF softMutCol, BYTE acR, BYTE acG, BYTE acB) {
+        if (!model_menu_open_ || model_menu_items_.empty()) return;
+
+        int pad = padOuter();
+        size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+        int mmW = std::min(MODEL_MENU_W, std::max(220, w - pad * 2 - 8));
+        int mmH = static_cast<int>(model_menu_items_.size()) * MENU_ITEM_H + 12;
+        int mmX = (model_tag_rc_.right > model_tag_rc_.left)
+            ? (static_cast<int>(model_tag_rc_.right) - mmW)
+            : (w - mmW - pad - 4);
+        mmX = std::clamp(mmX, pad + 4, std::max(pad + 4, w - mmW - pad - 4));
+        int mmY = isInputAtBottom() ? std::max(8, hdrTopY - mmH - 8) : (hdrH + 8);
+        mmY = std::clamp(mmY, 8, std::max(8, h - mmH - 8));
+        model_menu_box_ = { mmX, mmY, mmX + mmW, mmY + mmH };
+
+        // 1. Dim underlying surface
+        {
+            Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+            Gdiplus::Graphics g(&canvas);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::GraphicsPath bgPath;
+            addRoundedRect(bgPath, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f, rad);
+            g.SetClip(&bgPath);
+            Gdiplus::SolidBrush dimBr(Gdiplus::Color(95, 0, 0, 0));
+            g.FillRectangle(&dimBr, 0, 0, w, h);
+        }
+
+        // 2. Apply user palette opacity behind the popover so the card stays 100% solid opaque
+        GdiFlush();
+        uint32_t winAlpha = static_cast<uint32_t>(std::clamp(static_cast<int>(std::round(current_alpha)), 0, 255));
+        if (winAlpha < 255) {
+            uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+            for (size_t i = 0; i < totalPx; ++i) {
+                uint32_t p = px[i];
+                if (p == 0) continue;
+                uint32_t a = ((p >> 24) & 0xFF) * winAlpha;
+                uint32_t r = ((p >> 16) & 0xFF) * winAlpha;
+                uint32_t g = ((p >> 8)  & 0xFF) * winAlpha;
+                uint32_t b = ( p        & 0xFF) * winAlpha;
+                px[i] = (((a + 127) / 255) << 24) |
+                        (((r + 127) / 255) << 16) |
+                        (((g + 127) / 255) << 8)  |
+                         ((b + 127) / 255);
+            }
+        }
+
+        // 3. Draw solid opaque popover card, shadow, selection pill, active dots & accent border
+        {
+            Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+            Gdiplus::Graphics g(&canvas);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            Gdiplus::GraphicsPath bgPath;
+            addRoundedRect(bgPath, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f, rad);
+            g.SetClip(&bgPath);
+
+            float mRad = std::min(10.0f, static_cast<float>(std::max(6, config->corner_radius - 2)));
+
+            Gdiplus::GraphicsPath shPath;
+            addRoundedRect(shPath, static_cast<float>(mmX) - 1.0f, static_cast<float>(mmY) + 2.0f,
+                static_cast<float>(mmW) + 2.0f, static_cast<float>(mmH) + 2.0f, mRad + 1.0f);
+            Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
+            g.FillPath(&shBr, &shPath);
+
+            Gdiplus::GraphicsPath mPath;
+            addRoundedRect(mPath, static_cast<float>(mmX), static_cast<float>(mmY),
+                static_cast<float>(mmW), static_cast<float>(mmH), mRad);
+            COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
+                                    : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 16);
+            Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
+            g.FillPath(&mBg, &mPath);
+
+            if (model_menu_idx_ >= 0 && model_menu_idx_ < static_cast<int>(model_menu_items_.size())) {
+                float iy = static_cast<float>(mmY + 6 + model_menu_idx_ * MENU_ITEM_H);
+                Gdiplus::GraphicsPath hPath;
+                addRoundedRect(hPath, static_cast<float>(mmX + 6), iy,
+                    static_cast<float>(mmW - 12), static_cast<float>(MENU_ITEM_H - 2), 7.0f);
+                COLORREF hiRowCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
+                Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiRowCol, 255));
+                g.FillPath(&hBg, &hPath);
+            }
+
+            Gdiplus::SolidBrush dotBr(Gdiplus::Color(255, acR, acG, acB));
+            for (int i = 0; i < static_cast<int>(model_menu_items_.size()); ++i) {
+                if (model_menu_items_[static_cast<size_t>(i)].is_active) {
+                    float cy = static_cast<float>(mmY + 6 + i * MENU_ITEM_H) + (MENU_ITEM_H - 2) * 0.5f;
+                    g.FillEllipse(&dotBr, static_cast<float>(mmX + 13), cy - 3.0f, 6.0f, 6.0f);
+                }
+            }
+
+            Gdiplus::Pen mBorder(Gdiplus::Color(150, acR, acG, acB), 1.0f);
+            g.DrawPath(&mBorder, &mPath);
+        }
+
+        // 4. Snapshot popover alpha, draw ClearType labels + live RPM/Daily badges, restore opaque alpha
+        GdiFlush();
+        int rx0 = std::clamp(mmX, 0, w);
+        int ry0 = std::clamp(mmY, 0, h);
+        int rx1 = std::clamp(mmX + mmW, 0, w);
+        int ry1 = std::clamp(mmY + mmH, 0, h);
+        int rw = std::max(0, rx1 - rx0);
+        int rh = std::max(0, ry1 - ry0);
+        std::vector<uint8_t> menuAlpha(static_cast<size_t>(rw) * static_cast<size_t>(rh), 255);
+        {
+            const uint32_t* px = static_cast<const uint32_t*>(win_buf_bits);
+            for (int row = 0; row < rh; ++row) {
+                for (int col = 0; col < rw; ++col) {
+                    menuAlpha[static_cast<size_t>(row) * static_cast<size_t>(rw) + static_cast<size_t>(col)] =
+                        static_cast<uint8_t>(px[(ry0 + row) * w + (rx0 + col)] >> 24);
+                }
+            }
+        }
+
+        {
+            int savedDC = SaveDC(win_buf_dc);
+            SetBkMode(win_buf_dc, TRANSPARENT);
+            COLORREF warnCol = isLight ? RGB(194, 65, 12) : RGB(251, 146, 60);
+            for (int i = 0; i < static_cast<int>(model_menu_items_.size()); ++i) {
+                const auto& mi = model_menu_items_[static_cast<size_t>(i)];
+                float iy = static_cast<float>(mmY + 6 + i * MENU_ITEM_H);
+                float metaW = std::min(126.0f, std::round(measureGdiTextW(win_buf_dc, gdi_fonts_.meta, mi.meta)) + 8.0f);
+                float nameX = static_cast<float>(mmX + 25);
+                float nameW = std::max(72.0f, static_cast<float>(mmW) - 38.0f - metaW);
+
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, mi.on_cooldown ? mutCol : fgCol, mi.label,
+                    nameX, iy, nameW, static_cast<float>(MENU_ITEM_H - 2), 0, true, true);
+
+                COLORREF mTxtCol = mi.on_cooldown ? warnCol : (i == model_menu_idx_ ? softMutCol : mutCol);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, mTxtCol, mi.meta,
+                    static_cast<float>(mmX + mmW - 12) - metaW, iy, metaW,
+                    static_cast<float>(MENU_ITEM_H - 2), 2, true, true);
+            }
+            RestoreDC(win_buf_dc, savedDC);
+        }
+
+        restoreAlphaRegionAfterGdi(w, rx0, ry0, rw, rh, menuAlpha);
+    }
+
     void renderToBackbuffer(int w, int h) {
         bool isAns = false;
         std::wstring tCopy, bCopy;
@@ -2086,6 +2308,7 @@ private:
 
         gear_rect = { 0, 0, 0, 0 };
         attach_btn_rc_ = { 0, 0, 0, 0 };
+        model_tag_rc_ = { 0, 0, 0, 0 };
         float rightAnchor = static_cast<float>(w - pad - 4);
 
         if (!hideHdr && config->show_settings_icon) {
@@ -2098,13 +2321,27 @@ private:
             rightAnchor = static_cast<float>(attach_btn_rc_.left) - 6.0f;
         }
 
+        std::wstring modelTagText;
+        if (!hideHdr && isChatMode() && config->chat_show_model) {
+            if (isAns && !tCopy.empty()) {
+                modelTagText = tCopy;
+            } else if (ctx.get_active_ai_model_tag) {
+                modelTagText = ctx.get_active_ai_model_tag();
+            } else {
+                modelTagText = config->gemini_model;
+            }
+        }
         float tagX = 0.0f, tagY = 0.0f, tagW = 0.0f, tagH = 22.0f;
-        bool drawModelTag = (!hideHdr && isAns && config->chat_show_model && !tCopy.empty());
+        bool drawModelTag = !modelTagText.empty();
         if (drawModelTag) {
-            float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, tCopy);
-            tagW = std::min(165.0f, std::round(mw) + 16.0f);
+            float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, modelTagText);
+            tagW = std::min(176.0f, std::round(mw) + 28.0f);
             tagX = rightAnchor - tagW;
             tagY = hdrCenterY - tagH * 0.5f;
+            model_tag_rc_ = {
+                static_cast<LONG>(tagX), static_cast<LONG>(tagY),
+                static_cast<LONG>(tagX + tagW), static_cast<LONG>(tagY + tagH)
+            };
             rightAnchor = tagX - 8.0f;
         }
 
@@ -2154,7 +2391,7 @@ private:
             }
         }
 
-        // Precompute row text layout info so PASS A (shapes/icons/thumbs) and PASS B (ClearType text) align to the pixel
+        // Precompute row text layout info so PASS A and PASS B align to the pixel
         struct RowDrawMeta {
             float leftCursor = 0.0f;
             float numX = 0.0f;
@@ -2243,7 +2480,8 @@ private:
         // ==================== PASS A: GDI+ SURFACES, PILLS, ICONS & THUMBNAILS ====================
         float caretDrawX = cursorX;
         float caretDrawY = textY;
-        bool focusCharActive = (!hideHdr && config->caret_style == 4 && !hasSelection() && caret_pos > 0 && !menu_open);
+        bool focusCharActive = (!hideHdr && config->caret_style == 4 && !hasSelection() &&
+                                caret_pos > 0 && !menu_open && !model_menu_open_);
 
         {
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
@@ -2297,12 +2535,28 @@ private:
                 }
 
                 if (drawModelTag) {
+                    bool tagHot = hover_model_tag_ || model_menu_open_;
                     Gdiplus::GraphicsPath tagPath;
                     addRoundedRect(tagPath, tagX, tagY, tagW, tagH, 6.0f);
-                    Gdiplus::SolidBrush tagBg(Gdiplus::Color(18, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                    Gdiplus::SolidBrush tagBg(tagHot
+                        ? Gdiplus::Color(42, acR, acG, acB)
+                        : Gdiplus::Color(18, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
                     g.FillPath(&tagBg, &tagPath);
-                    Gdiplus::Pen tagPen(Gdiplus::Color(35, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                    Gdiplus::Pen tagPen(tagHot
+                        ? Gdiplus::Color(135, acR, acG, acB)
+                        : Gdiplus::Color(35, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
                     g.DrawPath(&tagPen, &tagPath);
+
+                    // Minimal downward chevron on right edge of clickable model pill
+                    float chX = tagX + tagW - 13.0f;
+                    float chY = tagY + tagH * 0.5f - 1.5f;
+                    Gdiplus::Pen chevPen(tagHot
+                        ? Gdiplus::Color(240, acR, acG, acB)
+                        : QpMarkdown::toGdipColor(mutCol, 210), 1.35f);
+                    chevPen.SetStartCap(Gdiplus::LineCapRound);
+                    chevPen.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawLine(&chevPen, chX, chY, chX + 3.2f, chY + 3.2f);
+                    g.DrawLine(&chevPen, chX + 3.2f, chY + 3.2f, chX + 6.4f, chY);
                 }
 
                 if (hasChip) {
@@ -2370,7 +2624,6 @@ private:
                     drawStandardCaret(g, caretDrawX, caretDrawY, lineH, acR, acG, acB);
                 }
             }
-
             // Attached Images Strip (up to 5 thumbnails in ? mode)
             if (aBarH > 0) {
                 float ay = isInputAtBottom() ? static_cast<float>(hdrTopY - aBarH + 4) : static_cast<float>(hdrH + 4);
@@ -2532,8 +2785,8 @@ private:
                 }
 
                 // Subtle Apple-style hover wash on non-selected row
-                if (!menu_open && hover_row_idx_ >= 0 && hover_row_idx_ < static_cast<int>(rowMeta.size()) &&
-                    hover_row_idx_ != selected_idx) {
+                if (!menu_open && !model_menu_open_ && hover_row_idx_ >= 0 &&
+                    hover_row_idx_ < static_cast<int>(rowMeta.size()) && hover_row_idx_ != selected_idx) {
                     const auto& hbox = rowMeta[static_cast<size_t>(hover_row_idx_)].box;
                     Gdiplus::GraphicsPath hp;
                     addRoundedRect(hp, hbox.X, hbox.Y, hbox.Width, hbox.Height, pillRadius);
@@ -2615,6 +2868,7 @@ private:
                 alpha_mask_[i] = static_cast<uint8_t>(px[i] >> 24);
             }
         }
+
         // ==================== PASS B: UNIFORM NATIVE GDI CLEARTYPE TEXT ====================
         {
             int savedDC = SaveDC(win_buf_dc);
@@ -2622,8 +2876,9 @@ private:
 
             if (!hideHdr) {
                 if (drawModelTag) {
-                    drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, tCopy,
-                        tagX + 4.0f, tagY, tagW - 8.0f, tagH, 1, true, true);
+                    COLORREF tagTxtCol = (hover_model_tag_ || model_menu_open_) ? fgCol : softMutCol;
+                    drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, tagTxtCol, modelTagText,
+                        tagX + 7.0f, tagY, std::max(16.0f, tagW - 22.0f), tagH, 0, true, true);
                 }
 
                 if (hasChip) {
@@ -2682,7 +2937,7 @@ private:
                                 ? L"Reply to quoted excerpt..."
                                 : (!attached_ai_images_.empty()
                                     ? L"Ask about image(s) or press Enter..."
-                                    : (isAns ? L"Ask a follow-up... (/img to generate)" : L"Ask anything, Ctrl+V image, or /img ..."));
+                                    : (isAns ? L"Ask a follow-up... (Ctrl+M model)" : L"Ask anything, Ctrl+V image, Ctrl+M model..."));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -2778,7 +3033,9 @@ private:
 
         if (!isAns) {
             float_bar_visible_ = false;
-            if (menu_open && !menu_items.empty()) {
+            if (model_menu_open_ && !model_menu_items_.empty()) {
+                drawOpaqueModelSwitcherOverlay(w, h, rad, hdrTopY, hdrH, isLight, fgCol, mutCol, softMutCol, acR, acG, acB);
+            } else if (menu_open && !menu_items.empty()) {
                 // 1. Dim the palette surface & underlying text
                 {
                     Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
@@ -2921,10 +3178,10 @@ private:
             }
         }
 
-        // ==================== PASS D: FLOATING "COPY | REPLY" PILL & OUTER BORDER ====================
+        // ==================== PASS D: FLOATING PILL, MODEL POPOVER & OUTER BORDER ====================
         float_bar_visible_ = false;
         float pillX = 0.0f, pillY = 0.0f, pillW = 132.0f, pillH = 28.0f;
-        if (hasChatSelection() && !selecting_chat_) {
+        if (!model_menu_open_ && hasChatSelection() && !selecting_chat_) {
             RECT selRel{};
             if (md_layout.getSelectionViewportRect(chat_sel_anchor_, chat_sel_pos_, answer_scroll, selRel)) {
                 float centerX = static_cast<float>(chatClipRc.left) + static_cast<float>(selRel.left + selRel.right) * 0.5f;
@@ -2997,6 +3254,10 @@ private:
             }
         }
 
+        if (model_menu_open_ && !model_menu_items_.empty()) {
+            drawOpaqueModelSwitcherOverlay(w, h, rad, hdrTopY, hdrH, isLight, fgCol, mutCol, softMutCol, acR, acG, acB);
+        }
+
         {
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
             Gdiplus::Graphics g(&canvas);
@@ -3055,6 +3316,13 @@ private:
         return -1;
     }
 
+    int hitTestModelMenu(POINT pt) const {
+        if (!model_menu_open_ || !PtInRect(&model_menu_box_, pt)) return -1;
+        int idx = (pt.y - (model_menu_box_.top + 6)) / MENU_ITEM_H;
+        if (idx >= 0 && idx < static_cast<int>(model_menu_items_.size())) return idx;
+        return -1;
+    }
+
     void scrollFromTrackY(int ptY) {
         int trackH = answer_scroll_track.bottom - answer_scroll_track.top;
         if (trackH <= 1 || answer_max_scroll <= 0.0f) return;
@@ -3065,6 +3333,9 @@ private:
     }
 
     LPCWSTR chooseCursorForPoint(POINT pt) const {
+        if (model_menu_open_) {
+            return (hitTestModelMenu(pt) >= 0) ? IDC_HAND : IDC_ARROW;
+        }
         if (menu_open) {
             return (hitTestMenu(pt) >= 0) ? IDC_HAND : IDC_ARROW;
         }
@@ -3074,6 +3345,7 @@ private:
         }
         if (!attached_ai_images_.empty() && PtInRect(&attach_add_rc_, pt)) return IDC_HAND;
         if (isChatMode() && !isHeaderHidden() && PtInRect(&attach_btn_rc_, pt)) return IDC_HAND;
+        if (isChatMode() && !isHeaderHidden() && model_tag_rc_.right > model_tag_rc_.left && PtInRect(&model_tag_rc_, pt)) return IDC_HAND;
         if (!quoted_ref_text_.empty() && PtInRect(&quote_bar_close_rc_, pt)) return IDC_HAND;
         if (!isHeaderHidden() && config->show_settings_icon && PtInRect(&gear_rect, pt)) return IDC_HAND;
         if (hitTestDock(pt) >= 0) return IDC_HAND;
@@ -3124,10 +3396,12 @@ private:
 
         case WM_MOUSELEAVE:
             self->mouse_tracked_ = false;
-            if (self->hover_row_idx_ != -1 || self->hover_gear_ || self->hover_attach_ || self->dock_hover_idx != -1) {
+            if (self->hover_row_idx_ != -1 || self->hover_gear_ || self->hover_attach_ ||
+                self->hover_model_tag_ || self->dock_hover_idx != -1) {
                 self->hover_row_idx_ = -1;
                 self->hover_gear_ = false;
                 self->hover_attach_ = false;
+                self->hover_model_tag_ = false;
                 self->dock_hover_idx = -1;
                 self->presentLayered();
             }
@@ -3161,6 +3435,7 @@ private:
             return 0;
 
         case WM_MOUSEWHEEL: {
+            if (self->model_menu_open_ || self->menu_open) return 0;
             if (self->isAnswerOpen() && self->answer_max_scroll > 0.0f) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 float step = self->computeMouseWheelStep(delta);
@@ -3287,6 +3562,30 @@ private:
             bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool ansOpen = self->isAnswerOpen();
 
+            if (self->model_menu_open_) {
+                if (wp == VK_ESCAPE || wp == VK_LEFT || (ctrl && wp == 'M')) {
+                    self->closeModelSwitcherMenu();
+                    return 0;
+                }
+                if (wp == VK_DOWN) {
+                    int n = static_cast<int>(self->model_menu_items_.size());
+                    if (n > 0) self->model_menu_idx_ = (self->model_menu_idx_ + 1) % n;
+                    self->presentLayered();
+                    return 0;
+                }
+                if (wp == VK_UP) {
+                    int n = static_cast<int>(self->model_menu_items_.size());
+                    if (n > 0) self->model_menu_idx_ = (self->model_menu_idx_ - 1 + n) % n;
+                    self->presentLayered();
+                    return 0;
+                }
+                if (wp == VK_RETURN || wp == VK_RIGHT) {
+                    self->executeModelMenuSelection();
+                    return 0;
+                }
+                return 0;
+            }
+
             if (self->menu_open) {
                 if (wp == VK_ESCAPE || wp == VK_LEFT) {
                     self->menu_open = false;
@@ -3313,6 +3612,11 @@ private:
 
             if (ctrl && wp == VK_OEM_COMMA) {
                 self->openSettingsDirectly();
+                return 0;
+            }
+
+            if (ctrl && wp == 'M' && self->isChatMode()) {
+                self->openModelSwitcherMenu();
                 return 0;
             }
 
@@ -3572,7 +3876,7 @@ private:
         }
 
         case WM_CHAR:
-            if (self->menu_open || self->no_focus_cb_mode_) return 0;
+            if (self->menu_open || self->model_menu_open_ || self->no_focus_cb_mode_) return 0;
             self->caret_visible = true;
             // Ctrl+Backspace sends 0x7F (DEL) in Win32 WM_CHAR
             if (wp == 0x7F) {
@@ -3615,6 +3919,7 @@ private:
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
                     self->active_chip.reset();
                     self->preserved_chat_ = false;
+                    self->model_menu_open_ = false;
                     self->copied_code_snippet.clear();
                     self->clearChatSelection();
                     self->md_layout.invalidate();
@@ -3652,6 +3957,16 @@ private:
 
         case WM_LBUTTONDOWN: {
             POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            if (self->model_menu_open_) {
+                int mmIdx = self->hitTestModelMenu(pt);
+                if (mmIdx >= 0) {
+                    self->model_menu_idx_ = mmIdx;
+                    self->executeModelMenuSelection();
+                } else {
+                    self->closeModelSwitcherMenu();
+                }
+                return 0;
+            }
             if (self->menu_open) {
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0) {
@@ -3683,6 +3998,13 @@ private:
                         self->updateQuery();
                     }
                 }
+                return 0;
+            }
+
+            // Clickable AI model switcher pill in ? mode header
+            if (self->isChatMode() && !self->isHeaderHidden() &&
+                self->model_tag_rc_.right > self->model_tag_rc_.left && PtInRect(&self->model_tag_rc_, pt)) {
+                self->openModelSwitcherMenu();
                 return 0;
             }
 
@@ -3846,6 +4168,14 @@ private:
                 }
                 return 0;
             }
+            if (self->model_menu_open_) {
+                int mmIdx = self->hitTestModelMenu(pt);
+                if (mmIdx >= 0 && mmIdx != self->model_menu_idx_) {
+                    self->model_menu_idx_ = mmIdx;
+                    self->presentLayered();
+                }
+                return 0;
+            }
             if (self->menu_open) {
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0 && mIdx != self->menu_idx) {
@@ -3874,6 +4204,12 @@ private:
             bool hAtt = (!self->isHeaderHidden() && self->isChatMode() && PtInRect(&self->attach_btn_rc_, pt));
             if (hAtt != self->hover_attach_) {
                 self->hover_attach_ = hAtt;
+                hoverChanged = true;
+            }
+            bool hModTag = (!self->isHeaderHidden() && self->isChatMode() &&
+                            self->model_tag_rc_.right > self->model_tag_rc_.left && PtInRect(&self->model_tag_rc_, pt));
+            if (hModTag != self->hover_model_tag_) {
+                self->hover_model_tag_ = hModTag;
                 hoverChanged = true;
             }
             if (hoverChanged) self->presentLayered();
@@ -3933,6 +4269,10 @@ private:
 
         case WM_RBUTTONUP: {
             POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            if (self->model_menu_open_) {
+                self->closeModelSwitcherMenu();
+                return 0;
+            }
             int idx = self->hitTestRow(pt);
             if (idx >= 0 && idx < static_cast<int>(self->results.size())) {
                 self->openThemedContextMenu(idx);

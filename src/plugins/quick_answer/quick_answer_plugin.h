@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <map>
+#include <set>
 #include <cstdio>
 #include <ctime>
 #include <cstdint>
@@ -24,11 +26,12 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kFieldMark        = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 5;
+    static constexpr int     kMaxFallbackHops  = 3;
 
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
-        std::vector<std::wstring> images; // Disk paths under ai_images/
+        std::vector<std::wstring> images; // Uploaded image paths under ai_images/
     };
 
     struct SavedSession {
@@ -38,12 +41,23 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<ChatTurn> turns;
     };
 
+    struct ModelUsageRecord {
+        int32_t day_key = 0;                 // YYYYMMDD in Pacific Time
+        int32_t day_count = 0;               // Requests used today
+        std::vector<int64_t> recent_ts;      // UTC timestamps within last 60s
+        int64_t cooldown_until = 0;          // UTC epoch until model cools down
+        std::wstring cooldown_reason;        // e.g. "Busy", "RPM", "Daily", "Paid"
+    };
+
     struct SharedState {
         std::mutex history_mtx;
         std::mutex session_mtx;
+        std::mutex usage_mtx;
         std::vector<ChatTurn> turns;
         uint64_t active_chat_id = 0;
+        std::wstring session_model;          // Sticky model override for current chat
         std::vector<SavedSession> saved_sessions;
+        std::map<std::wstring, ModelUsageRecord> usage;
         std::atomic<bool> alive{ true };
     };
 
@@ -62,6 +76,10 @@ class QuickAnswerPlugin : public IPlugin {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_images";
     }
 
+    static std::filesystem::path getUsageFilePath() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"ai_usage.dat";
+    }
+
     static std::wstring sanitizeModelSegment(const std::wstring& rawModel, const std::wstring& fallback) {
         std::wstring clean;
         clean.reserve(rawModel.size());
@@ -72,6 +90,44 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
         return clean.empty() ? fallback : clean;
+    }
+
+    static std::string currentDateIso() {
+        std::time_t now = std::time(nullptr);
+        std::tm localTm{};
+        localtime_s(&localTm, &now);
+        char buf[16]{};
+        std::strftime(buf, sizeof(buf), "%Y-%m-%d", &localTm);
+        return buf;
+    }
+
+    // Google AI Studio free-tier daily quotas reset at midnight Pacific Time (UTC-8 / UTC-7 DST)
+    static int64_t pacificOffsetSeconds(int64_t utcSec) {
+        std::time_t t = static_cast<std::time_t>(utcSec);
+        std::tm g{};
+        gmtime_s(&g, &t);
+        int mon = g.tm_mon + 1;
+        if (mon > 3 && mon < 11) return -7 * 3600;
+        if (mon < 3 || mon > 11) return -8 * 3600;
+        // Approximate 2nd Sunday of March / 1st Sunday of November
+        int prevSunday = g.tm_mday - g.tm_wday;
+        if (mon == 3) return (prevSunday >= 8) ? (-7 * 3600) : (-8 * 3600);
+        return (prevSunday < 1) ? (-7 * 3600) : (-8 * 3600);
+    }
+
+    static int32_t pacificDayKey(int64_t utcSec) {
+        std::time_t pt = static_cast<std::time_t>(utcSec + pacificOffsetSeconds(utcSec));
+        std::tm tmPt{};
+        gmtime_s(&tmPt, &pt);
+        return (tmPt.tm_year + 1900) * 10000 + (tmPt.tm_mon + 1) * 100 + tmPt.tm_mday;
+    }
+
+    static int64_t nextPacificMidnightUtc(int64_t utcSec) {
+        int64_t off = pacificOffsetSeconds(utcSec);
+        int64_t ptSec = utcSec + off;
+        int64_t secIntoDay = ptSec % 86400;
+        if (secIntoDay < 0) secIntoDay += 86400;
+        return utcSec + (86400 - secIntoDay) + 5;
     }
 
     static void parseIncomingPayload(const std::wstring& raw,
@@ -113,28 +169,13 @@ class QuickAnswerPlugin : public IPlugin {
         outQuestion = AppConfig::trim(raw.substr(pos));
     }
 
-    static bool parseImageGenCommand(const std::wstring& question, std::wstring& outCleanPrompt) {
-        std::wstring q = AppConfig::trim(question);
-        if (q.size() < 4) return false;
-        std::wstring lowPref = toLower(q.substr(0, 4));
-        if (lowPref != L"/img") return false;
-        if (q.size() > 4 && !iswspace(q[4])) return false;
-        outCleanPrompt = AppConfig::trim(q.substr(4));
-        return true;
-    }
-
-    static std::wstring formatPromptForModel(const std::wstring& rawText, bool stripImgPrefix = false) {
+    static std::wstring formatPromptForModel(const std::wstring& rawText) {
         std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
         parseIncomingPayload(rawText, dummyImgs, quote, question);
-
-        if (stripImgPrefix) {
-            std::wstring clean;
-            if (parseImageGenCommand(question, clean)) question = clean;
-        }
         if (quote.empty()) return question;
 
-        std::wstring out = L"Regarding the following excerpt from our conversation:\n> ";
+        std::wstring out = L"Quote:\n> ";
         for (wchar_t c : quote) {
             if (c == L'\r') continue;
             if (c == L'\n') out += L"\n> ";
@@ -225,23 +266,27 @@ class QuickAnswerPlugin : public IPlugin {
         return readJsonStringAt(json, pos);
     }
 
-    struct ExtractedReply {
-        std::string text;
-        std::vector<std::pair<std::string, std::string>> inline_images; // (mimeType, base64)
-    };
+    static int extractRetryDelaySeconds(const std::string& json, int fallbackSec) {
+        std::string raw = extractJsonStringField(json, "retryDelay");
+        if (raw.empty()) return fallbackSec;
+        int sec = 0;
+        for (char c : raw) {
+            if (c >= '0' && c <= '9') sec = sec * 10 + (c - '0');
+            else break;
+        }
+        return (sec > 0) ? std::clamp(sec, 5, 300) : fallbackSec;
+    }
 
-    static ExtractedReply extractGeminiReplyParts(const std::string& json) {
-        ExtractedReply rep;
+    static std::string extractGeminiReplyText(const std::string& json) {
+        std::string out;
         size_t candPos = json.find("\"candidates\"");
         size_t partsPos = json.find("\"parts\"", candPos == std::string::npos ? 0 : candPos);
         if (partsPos == std::string::npos) {
-            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
-            return rep;
+            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
         size_t arrStart = json.find('[', partsPos);
         if (arrStart == std::string::npos) {
-            rep.text = extractJsonStringField(json, "text", partsPos);
-            return rep;
+            return extractJsonStringField(json, "text", partsPos);
         }
 
         size_t pos = arrStart + 1;
@@ -275,26 +320,68 @@ class QuickAnswerPlugin : public IPlugin {
                               partObj.find("\"thought\": true") != std::string::npos);
             if (isThought) continue;
 
-            size_t inlPos = partObj.find("\"inlineData\"");
-            if (inlPos == std::string::npos) inlPos = partObj.find("\"inline_data\"");
-            if (inlPos != std::string::npos) {
-                std::string mime = extractJsonStringField(partObj, "mimeType", inlPos);
-                if (mime.empty()) mime = extractJsonStringField(partObj, "mime_type", inlPos);
-                std::string data = extractJsonStringField(partObj, "data", inlPos);
-                if (!data.empty()) {
-                    if (mime.empty()) mime = "image/png";
-                    rep.inline_images.push_back({ std::move(mime), std::move(data) });
-                }
-            } else {
-                std::string txt = extractJsonStringField(partObj, "text", 0);
-                if (!txt.empty()) rep.text += txt;
-            }
+            std::string txt = extractJsonStringField(partObj, "text", 0);
+            if (!txt.empty()) out += txt;
         }
 
-        if (rep.text.empty() && rep.inline_images.empty()) {
-            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+        if (out.empty()) {
+            out = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
-        return rep;
+        return out;
+    }
+
+    static std::vector<std::pair<std::string, std::string>> extractGroundingSources(const std::string& json) {
+        std::vector<std::pair<std::string, std::string>> sources;
+        size_t gmPos = json.find("\"groundingChunks\"");
+        if (gmPos == std::string::npos) return sources;
+        size_t arrStart = json.find('[', gmPos);
+        if (arrStart == std::string::npos) return sources;
+
+        std::set<std::string> seenUrls;
+        size_t pos = arrStart + 1;
+        while (pos < json.size() && sources.size() < 5) {
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' ||
+                   json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+                pos++;
+            if (pos >= json.size() || json[pos] == ']') break;
+            if (json[pos] != '{') { pos++; continue; }
+
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char c = json[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < json.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+            }
+
+            std::string chunk = json.substr(objStart, pos - objStart);
+            size_t webPos = chunk.find("\"web\"");
+            if (webPos == std::string::npos) continue;
+
+            std::string uri = extractJsonStringField(chunk, "uri", webPos);
+            std::string title = extractJsonStringField(chunk, "title", webPos);
+            if (uri.empty()) continue;
+            if (uri.rfind("http://", 0) != 0 && uri.rfind("https://", 0) != 0) continue;
+            if (!seenUrls.insert(uri).second) continue;
+
+            if (title.empty()) title = "Source";
+            for (char& c : title) {
+                if (c == '[' || c == ']' || c == '(' || c == ')' || c == '\r' || c == '\n') c = ' ';
+            }
+            if (title.size() > 36) title = title.substr(0, 34) + "..";
+            sources.push_back({ std::move(title), std::move(uri) });
+        }
+        return sources;
     }
 
     static std::string mimeFromPath(const std::wstring& path) {
@@ -302,12 +389,6 @@ class QuickAnswerPlugin : public IPlugin {
         if (low.size() > 4 && low.substr(low.size() - 4) == L".png") return "image/png";
         if (low.size() > 5 && low.substr(low.size() - 5) == L".webp") return "image/webp";
         return "image/jpeg";
-    }
-
-    static std::wstring extFromMime(const std::string& mime) {
-        if (mime.find("jpeg") != std::string::npos || mime.find("jpg") != std::string::npos) return L".jpg";
-        if (mime.find("webp") != std::string::npos) return L".webp";
-        return L".png";
     }
 
     static std::string readFileAsBase64(const std::wstring& path) {
@@ -399,7 +480,7 @@ class QuickAnswerPlugin : public IPlugin {
         wcsftime(buf, 32, L"%b %d", &localTm);
         return buf;
     }
-    // ==================== PERSISTENT SESSION STORAGE (ai_sessions.dat) ====================
+    // ==================== BINARY I/O & USAGE TRACKER (ai_usage.dat) ====================
     template <typename T>
     static void writePod(std::ofstream& f, const T& v) {
         f.write(reinterpret_cast<const char*>(&v), sizeof(T));
@@ -426,6 +507,162 @@ class QuickAnswerPlugin : public IPlugin {
         return true;
     }
 
+    static void pruneUsageRecordLocked(ModelUsageRecord& rec, int64_t nowUtc) {
+        int32_t todayPt = pacificDayKey(nowUtc);
+        if (rec.day_key != todayPt) {
+            rec.day_key = todayPt;
+            rec.day_count = 0;
+            if (rec.cooldown_reason == L"Daily") {
+                rec.cooldown_until = 0;
+                rec.cooldown_reason.clear();
+            }
+        }
+        rec.recent_ts.erase(
+            std::remove_if(rec.recent_ts.begin(), rec.recent_ts.end(),
+                [nowUtc](int64_t ts) { return (nowUtc - ts) >= 60; }),
+            rec.recent_ts.end()
+        );
+        if (rec.cooldown_until > 0 && nowUtc >= rec.cooldown_until && rec.cooldown_reason != L"Paid") {
+            rec.cooldown_until = 0;
+            rec.cooldown_reason.clear();
+        }
+    }
+
+    static void saveUsageLocked(const std::shared_ptr<SharedState>& st) {
+        auto target = getUsageFilePath();
+        auto tmp = target;
+        tmp += L".tmp";
+
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return;
+
+        const char magic[4] = { 'Q', 'P', 'U', '1' };
+        f.write(magic, 4);
+
+        uint32_t count = static_cast<uint32_t>(std::min<size_t>(st->usage.size(), 128));
+        writePod(f, count);
+        uint32_t written = 0;
+        for (const auto& [mId, rec] : st->usage) {
+            if (written++ >= count) break;
+            writeString(f, mId);
+            writePod(f, rec.day_key);
+            writePod(f, rec.day_count);
+            writePod(f, rec.cooldown_until);
+            writeString(f, rec.cooldown_reason);
+        }
+
+        f.flush();
+        bool ok = f.good();
+        f.close();
+        if (ok) {
+            if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmp.c_str());
+            }
+        } else {
+            DeleteFileW(tmp.c_str());
+        }
+    }
+
+    void loadUsage() {
+        std::lock_guard<std::mutex> lock(state_->usage_mtx);
+        state_->usage.clear();
+
+        std::ifstream f(getUsageFilePath(), std::ios::binary);
+        if (!f.is_open()) return;
+
+        char magic[4]{};
+        if (!f.read(magic, 4) || magic[0] != 'Q' || magic[1] != 'P' || magic[2] != 'U' || magic[3] != '1')
+            return;
+
+        uint32_t count = 0;
+        if (!readPod(f, count) || count > 200) return;
+
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        for (uint32_t i = 0; i < count; ++i) {
+            std::wstring mId;
+            ModelUsageRecord rec;
+            if (!readString(f, mId) || !readPod(f, rec.day_key) || !readPod(f, rec.day_count) ||
+                !readPod(f, rec.cooldown_until) || !readString(f, rec.cooldown_reason)) {
+                break;
+            }
+            pruneUsageRecordLocked(rec, nowUtc);
+            if (!mId.empty()) state_->usage[AppConfig::normalizeModelId(mId)] = std::move(rec);
+        }
+    }
+
+    static void recordModelSuccess(const std::shared_ptr<SharedState>& st, const std::wstring& modelId) {
+        std::wstring m = AppConfig::normalizeModelId(modelId);
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        std::lock_guard<std::mutex> lock(st->usage_mtx);
+        auto& rec = st->usage[m];
+        pruneUsageRecordLocked(rec, nowUtc);
+        rec.day_count++;
+        rec.recent_ts.push_back(nowUtc);
+        if (rec.cooldown_reason != L"Paid") {
+            rec.cooldown_until = 0;
+            rec.cooldown_reason.clear();
+        }
+        saveUsageLocked(st);
+    }
+
+    static void setModelCooldown(const std::shared_ptr<SharedState>& st, const std::wstring& modelId,
+                                 int64_t untilUtc, const std::wstring& reason) {
+        std::wstring m = AppConfig::normalizeModelId(modelId);
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        std::lock_guard<std::mutex> lock(st->usage_mtx);
+        auto& rec = st->usage[m];
+        pruneUsageRecordLocked(rec, nowUtc);
+        rec.cooldown_until = untilUtc;
+        rec.cooldown_reason = reason;
+        saveUsageLocked(st);
+    }
+
+    std::wstring formatUsageMetaLocked(const std::wstring& modelId, int64_t nowUtc, bool& outOnCooldown) const {
+        outOnCooldown = false;
+        std::wstring m = AppConfig::normalizeModelId(modelId);
+        ModelQuotaSpec spec = ctx_ && ctx_->config ? ctx_->config->getModelQuotaSpec(m) : ModelQuotaSpec{};
+
+        int rpmUsed = 0;
+        int dayUsed = 0;
+        int64_t cdUntil = 0;
+        std::wstring cdReason;
+
+        auto it = state_->usage.find(m);
+        if (it != state_->usage.end()) {
+            ModelUsageRecord copy = it->second;
+            pruneUsageRecordLocked(copy, nowUtc);
+            rpmUsed = static_cast<int>(copy.recent_ts.size());
+            dayUsed = copy.day_count;
+            cdUntil = copy.cooldown_until;
+            cdReason = copy.cooldown_reason;
+        }
+
+        if (cdReason == L"Paid") {
+            outOnCooldown = true;
+            return L"Paid / limit 0";
+        }
+        if (cdUntil > nowUtc) {
+            outOnCooldown = true;
+            int64_t rem = cdUntil - nowUtc;
+            if (cdReason == L"Daily") return L"Daily cap";
+            return (cdReason.empty() ? L"Busy " : (cdReason + L" ")) + std::to_wstring(rem) + L"s";
+        }
+
+        if (!spec.is_free) {
+            return (dayUsed > 0) ? (L"Paid \u00B7 " + std::to_wstring(dayUsed) + L" today") : L"Paid";
+        }
+
+        std::wstring rpmStr = (spec.rpm > 0)
+            ? (std::to_wstring(rpmUsed) + L"/" + std::to_wstring(spec.rpm) + L"m")
+            : (std::to_wstring(rpmUsed) + L"/m");
+        std::wstring dayStr = (spec.rpd > 0)
+            ? (std::to_wstring(dayUsed) + L"/" + std::to_wstring(spec.rpd) + L"d")
+            : (std::to_wstring(dayUsed) + L"/d");
+        return rpmStr + L" \u00B7 " + dayStr;
+    }
+
+    // ==================== PERSISTENT SESSION STORAGE (ai_sessions.dat) ====================
     static void saveSessionsLocked(const std::shared_ptr<SharedState>& st) {
         auto target = getSessionsFilePath();
         auto tmp = target;
@@ -561,7 +798,7 @@ class QuickAnswerPlugin : public IPlugin {
 
     static void appendChatHistoryTxt(const std::shared_ptr<SharedState>& st,
                                      const std::wstring& model, const std::wstring& promptText,
-                                     size_t userImgCount, const std::string& answerUtf8, size_t aiImgCount) {
+                                     size_t userImgCount, const std::string& answerUtf8) {
         std::lock_guard<std::mutex> lock(st->history_mtx);
 
         std::time_t now = std::time(nullptr);
@@ -579,18 +816,10 @@ class QuickAnswerPlugin : public IPlugin {
 
         f << "============================================================\r\n";
         f << "[" << timeBuf << "] Model: " << AppConfig::toUtf8(model) << "\r\n";
-        if (userImgCount > 0) {
-            f << "Attached Images: " << userImgCount << "\r\n";
-        }
-        if (!quote.empty()) {
-            f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
-        }
+        if (userImgCount > 0) f << "Attached Images: " << userImgCount << "\r\n";
+        if (!quote.empty())   f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
         f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
-        f << "A: " << answerUtf8;
-        if (aiImgCount > 0) {
-            f << (answerUtf8.empty() ? "" : "\r\n") << "[Generated " << aiImgCount << " image(s)]";
-        }
-        f << "\r\n\r\n";
+        f << "A: " << answerUtf8 << "\r\n\r\n";
     }
 
     void openSavedSession(uint64_t chatId) {
@@ -601,25 +830,18 @@ class QuickAnswerPlugin : public IPlugin {
         {
             std::lock_guard<std::mutex> lock(state_->history_mtx);
             for (const auto& s : state_->saved_sessions) {
-                if (s.id == chatId) {
-                    found = s;
-                    ok = true;
-                    break;
-                }
+                if (s.id == chatId) { found = s; ok = true; break; }
             }
         }
         if (!ok || found.turns.empty()) return;
 
+        std::wstring activeModel = resolveActiveModelId();
         {
             std::lock_guard<std::mutex> lock(state_->session_mtx);
             state_->active_chat_id = found.id;
             state_->turns = found.turns;
+            state_->session_model = activeModel;
         }
-
-        std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
-            ? ctx_->config->gemini_model
-            : (found.model.empty() ? L"gemini-3.5-flash-lite" : found.model);
-
         ctx_->show_answer_card(shortModelTag(activeModel), formatTranscript(found.turns));
     }
 
@@ -646,59 +868,155 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    static std::string buildRequestJson(const std::vector<ChatTurn>& list, bool isImageGen) {
-        std::string body = "{";
-        if (isImageGen) {
-            body += "\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"]},";
-        } else {
-            const std::string sysPrompt =
-                "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
-            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
+    // Ultra-lean single-turn payload: current query + uploaded images only, ~16-token systemInstruction every turn
+    static std::string buildSingleTurnRequestJson(const std::wstring& storedText,
+                                                  const std::vector<std::wstring>& images,
+                                                  bool useWebSearch) {
+        const std::string sysPrompt =
+            "Concise. Markdown & LaTeX ($/$$) only; no HTML. Date: " + currentDateIso() + ".";
+
+        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
+        if (useWebSearch) {
+            body += "\"tools\":[{\"google_search\":{}}],";
         }
 
-        body += "\"contents\":[";
-        // Include full image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
-        size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
-        bool wroteTurn = false;
-
-        for (size_t i = 0; i < list.size(); ++i) {
-            const auto& t = list[i];
-            std::string partsJson;
-            bool firstPart = true;
-
-            if (i >= imgStartIdx && !t.images.empty()) {
-                for (const auto& imgPath : t.images) {
-                    std::string b64 = readFileAsBase64(imgPath);
-                    if (b64.empty()) continue;
-                    if (!firstPart) partsJson += ",";
-                    firstPart = false;
-                    partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
-                                 "\",\"data\":\"" + b64 + "\"}}";
-                }
-            }
-
-            std::wstring contentW = t.is_user
-                ? formatPromptForModel(t.text, isImageGen && (i + 1 == list.size()))
-                : t.text;
-            if (contentW.empty() && t.is_user && !t.images.empty()) {
-                contentW = isImageGen ? L"Edit or recreate this image." : L"Analyze this image.";
-            }
-
-            if (!contentW.empty()) {
-                if (!firstPart) partsJson += ",";
-                firstPart = false;
-                partsJson += "{\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
-            }
-
-            if (partsJson.empty()) continue;
-            if (wroteTurn) body += ",";
-            wroteTurn = true;
-            std::string role = t.is_user ? "user" : "model";
-            body += "{\"role\":\"" + role + "\",\"parts\":[" + partsJson + "]}";
+        std::string partsJson;
+        bool firstPart = true;
+        for (const auto& imgPath : images) {
+            std::string b64 = readFileAsBase64(imgPath);
+            if (b64.empty()) continue;
+            if (!firstPart) partsJson += ",";
+            firstPart = false;
+            partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
+                         "\",\"data\":\"" + b64 + "\"}}";
         }
 
-        body += "]}";
+        std::wstring contentW = formatPromptForModel(storedText);
+        if (contentW.empty() && !images.empty()) contentW = L"Analyze this image.";
+        if (!contentW.empty()) {
+            if (!firstPart) partsJson += ",";
+            partsJson += "{\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+        }
+
+        body += "\"contents\":[{\"role\":\"user\",\"parts\":[" + partsJson + "]}]}";
         return body;
+    }
+
+    std::wstring resolveActiveModelId() const {
+        std::wstring sessM;
+        {
+            std::lock_guard<std::mutex> lock(state_->session_mtx);
+            sessM = state_->session_model;
+        }
+        if (!sessM.empty()) return sanitizeModelSegment(sessM, L"gemini-4-hydrogen");
+        if (ctx_ && ctx_->config && !ctx_->config->gemini_model.empty()) {
+            return sanitizeModelSegment(ctx_->config->gemini_model, L"gemini-4-hydrogen");
+        }
+        return L"gemini-4-hydrogen";
+    }
+
+    std::vector<std::wstring> buildCandidateModels(const std::wstring& primaryModel) const {
+        std::vector<std::wstring> ordered;
+        std::set<std::wstring> seen;
+        auto pushUnique = [&](const std::wstring& m) {
+            std::wstring clean = sanitizeModelSegment(AppConfig::normalizeModelId(m), L"");
+            if (!clean.empty() && seen.insert(clean).second) ordered.push_back(std::move(clean));
+        };
+
+        pushUnique(primaryModel);
+        if (ctx_ && ctx_->config && ctx_->config->ai_auto_fallback) {
+            for (const auto& fb : ctx_->config->ai_fallback_models) {
+                if (ctx_->config->isModelAllowedByTier(fb)) pushUnique(fb);
+            }
+        }
+
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        std::vector<std::wstring> ready;
+        std::vector<std::wstring> cooling;
+        {
+            std::lock_guard<std::mutex> lock(state_->usage_mtx);
+            for (const auto& m : ordered) {
+                bool onCd = false;
+                auto it = state_->usage.find(m);
+                if (it != state_->usage.end()) {
+                    ModelUsageRecord copy = it->second;
+                    pruneUsageRecordLocked(copy, nowUtc);
+                    if (copy.cooldown_reason == L"Paid" || copy.cooldown_until > nowUtc) onCd = true;
+                }
+                if (onCd) cooling.push_back(m);
+                else ready.push_back(m);
+            }
+        }
+        ready.insert(ready.end(), cooling.begin(), cooling.end());
+        return ready;
+    }
+
+    std::vector<AiModelMenuItem> buildModelMenu() const {
+        std::vector<AiModelMenuItem> items;
+        if (!ctx_ || !ctx_->config) return items;
+
+        std::wstring activeId = AppConfig::normalizeModelId(resolveActiveModelId());
+        std::vector<std::wstring> pool;
+        std::set<std::wstring> seen;
+        auto addIfAllowed = [&](const std::wstring& raw, bool forceInclude = false) {
+            std::wstring m = AppConfig::normalizeModelId(raw);
+            if (m.empty()) return;
+            if (!forceInclude && !ctx_->config->isModelAllowedByTier(m)) return;
+            if (seen.insert(m).second) pool.push_back(std::move(m));
+        };
+
+        addIfAllowed(activeId, true);
+        addIfAllowed(ctx_->config->gemini_model, false);
+        for (const auto& fb : ctx_->config->ai_fallback_models) addIfAllowed(fb, false);
+
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        std::lock_guard<std::mutex> lock(state_->usage_mtx);
+        for (const auto& [mId, rec] : state_->usage) {
+            (void)rec;
+            addIfAllowed(mId, false);
+        }
+
+        for (const auto& m : pool) {
+            AiModelMenuItem it;
+            it.id = m;
+            it.label = shortModelTag(m);
+            it.is_active = (m == activeId);
+            it.is_free = ctx_->config->getModelQuotaSpec(m).is_free;
+            it.meta = formatUsageMetaLocked(m, nowUtc, it.on_cooldown);
+            items.push_back(std::move(it));
+        }
+        return items;
+    }
+
+    void selectModelFromChat(const std::wstring& modelId) {
+        std::wstring clean = sanitizeModelSegment(AppConfig::normalizeModelId(modelId), L"");
+        if (clean.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(state_->session_mtx);
+            state_->session_model = clean;
+        }
+        if (ctx_ && ctx_->config) {
+            ctx_->config->gemini_model = clean;
+            ctx_->config->save();
+        }
+    }
+
+    std::wstring getUsageSummaryForModel(const std::wstring& modelId) const {
+        std::wstring m = AppConfig::normalizeModelId(modelId.empty() ? resolveActiveModelId() : modelId);
+        int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+        std::lock_guard<std::mutex> lock(state_->usage_mtx);
+        bool cd = false;
+        return formatUsageMetaLocked(m, nowUtc, cd);
+    }
+
+    static bool isSearchToolRejection(DWORD statusCode, const std::string& resp) {
+        if (statusCode != 400 && statusCode != 404) return false;
+        std::string low = resp;
+        for (char& c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        return (low.find("google_search") != std::string::npos ||
+                low.find("search") != std::string::npos ||
+                low.find("grounding") != std::string::npos ||
+                low.find("tools") != std::string::npos);
     }
 
     void fetchGeminiAnswer(const std::wstring& rawPayload) {
@@ -708,7 +1026,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (apiKey.empty()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"Open QuickPalette Settings (click the gear icon or press Ctrl+,) -> AI & Clipboard -> paste your Gemini API key and click Save & Apply.");
+                L"Open QuickPalette Settings (gear icon or Ctrl+,) -> AI & Clipboard -> paste your Gemini API key and click Save & Apply.");
             ctx_->show_answer_card(L"API Key Needed", msg);
             return;
         }
@@ -716,19 +1034,6 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<std::wstring> rawImages;
         std::wstring quote, question;
         parseIncomingPayload(rawPayload, rawImages, quote, question);
-
-        std::wstring imgGenPrompt;
-        bool isImageGen = parseImageGenCommand(question, imgGenPrompt);
-        if (isImageGen && imgGenPrompt.empty() && rawImages.empty()) {
-            std::wstring msg;
-            appendTaggedBlock(msg, L"INFO", L"Usage: /img <describe the image to generate>");
-            ctx_->show_answer_card(L"Image Prompt Needed", msg);
-            return;
-        }
-
-        std::wstring model = isImageGen
-            ? sanitizeModelSegment(ctx_->config->gemini_image_model, L"gemini-2.5-flash-image")
-            : sanitizeModelSegment(ctx_->config->gemini_model, L"gemini-3.5-flash-lite");
 
         std::wstring storedText;
         if (!quote.empty()) {
@@ -739,6 +1044,12 @@ class QuickAnswerPlugin : public IPlugin {
         storedText += question.empty()
             ? ((rawImages.size() == 1) ? L"Analyze this image." : L"Analyze these images.")
             : question;
+
+        std::wstring primaryModel = resolveActiveModelId();
+        std::vector<std::wstring> candidates = buildCandidateModels(primaryModel);
+        bool autoFallback = ctx_->config->ai_auto_fallback;
+        bool webSearchEnabled = ctx_->config->ai_web_search;
+        if (candidates.empty()) candidates.push_back(primaryModel);
 
         auto st = state_;
         uint64_t chatId = 0;
@@ -774,47 +1085,22 @@ class QuickAnswerPlugin : public IPlugin {
             snapshot = st->turns;
         }
 
-        upsertSavedSession(st, chatId, model, snapshot);
-
-        std::wstring waitLabel = isImageGen ? L"Generating image..." : L"Thinking...";
+        std::wstring firstModel = candidates[0];
+        upsertSavedSession(st, chatId, firstModel, snapshot);
         ctx_->show_answer_card(
-            shortModelTag(model) + L" \u00B7 " + waitLabel,
-            formatTranscript(snapshot, waitLabel)
+            shortModelTag(firstModel) + L" \u00B7 Thinking...",
+            formatTranscript(snapshot, L"Thinking...")
         );
 
         auto showCardFn = ctx_->show_answer_card;
         HWND mainHwnd = ctx_->main_hwnd;
 
-        std::thread([st, storedText, savedImages, apiKey, model, chatId, snapshot, isImageGen, showCardFn, mainHwnd]() {
+        std::thread([st, storedText, savedImages, apiKey, candidates, autoFallback, webSearchEnabled,
+                     chatId, snapshot, showCardFn, mainHwnd]() {
             auto canPostUi = [&]() -> bool {
                 return st->alive.load(std::memory_order_acquire) &&
-                       showCardFn &&
-                       (mainHwnd == nullptr || IsWindow(mainHwnd));
+                       showCardFn && (mainHwnd == nullptr || IsWindow(mainHwnd));
             };
-
-            std::wstring path = L"/v1beta/models/" + model + L":generateContent";
-            std::vector<std::string> headers = {
-                "Content-Type: application/json",
-                "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
-            };
-            std::string body = buildRequestJson(snapshot, isImageGen);
-
-            std::string response;
-            DWORD statusCode = 0;
-            std::wstring netErr;
-
-            bool ok = HttpUtils::httpsRequest(
-                L"POST",
-                L"generativelanguage.googleapis.com",
-                path,
-                headers,
-                body,
-                isImageGen ? 120 : 60,
-                response,
-                statusCode,
-                netErr
-            );
-
             auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
                 if (!st->alive.load(std::memory_order_acquire)) return;
                 bool stillActive = false;
@@ -834,69 +1120,138 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            if (!ok) {
-                showError(L"Connection Error", netErr);
-                return;
-            }
+            size_t maxAttempts = autoFallback
+                ? std::min<size_t>(candidates.size(), static_cast<size_t>(1 + kMaxFallbackHops))
+                : 1;
+            std::wstring lastErrTitle = L"API Error";
+            std::wstring lastErrMsg = L"Request failed.";
 
-            if (statusCode != 200) {
-                std::string err = extractJsonStringField(response, "message");
-                std::wstring errW = err.empty() ? (L"HTTP Error " + std::to_wstring(statusCode)) : AppConfig::fromUtf8(err);
-                showError(L"API Error", errW);
-                return;
-            }
+            for (size_t attempt = 0; attempt < maxAttempts; ++attempt) {
+                if (!st->alive.load(std::memory_order_acquire)) return;
+                const std::wstring& model = candidates[attempt];
+                bool trySearch = webSearchEnabled;
 
-            ExtractedReply rep = extractGeminiReplyParts(response);
-            if (rep.text.empty() && rep.inline_images.empty()) {
-                showError(L"Empty Reply", L"Model returned an empty response.");
-                return;
-            }
+                std::string response;
+                DWORD statusCode = 0;
+                std::wstring netErr;
+                bool ok = false;
 
-            std::vector<std::wstring> generatedPaths;
-            if (!rep.inline_images.empty()) {
-                std::error_code ec;
-                auto dir = getAiImagesDir();
-                std::filesystem::create_directories(dir, ec);
-                ULONGLONG gTick = GetTickCount64();
-                for (size_t i = 0; i < rep.inline_images.size(); ++i) {
-                    std::vector<uint8_t> bytes;
-                    if (!ShellUtils::base64Decode(rep.inline_images[i].second, bytes) || bytes.empty())
-                        continue;
-                    std::wstring outPath = (dir / (L"gen_" + std::to_wstring(chatId) + L"_" +
-                        std::to_wstring(gTick) + L"_" + std::to_wstring(i) + extFromMime(rep.inline_images[i].first))).wstring();
-                    std::ofstream imgF(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
-                    if (imgF.is_open()) {
-                        imgF.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                        imgF.close();
-                        generatedPaths.push_back(std::move(outPath));
+                for (int searchPass = 0; searchPass < 2; ++searchPass) {
+                    std::wstring path = L"/v1beta/models/" + model + L":generateContent";
+                    std::vector<std::string> headers = {
+                        "Content-Type: application/json",
+                        "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+                    };
+                    std::string body = buildSingleTurnRequestJson(storedText, savedImages, trySearch);
+                    response.clear();
+                    statusCode = 0;
+                    netErr.clear();
+
+                    ok = HttpUtils::httpsRequest(
+                        L"POST", L"generativelanguage.googleapis.com",
+                        path, headers, body, 60, response, statusCode, netErr
+                    );
+
+                    if (ok && trySearch && isSearchToolRejection(statusCode, response)) {
+                        trySearch = false;
+                        continue; // Retry same model cleanly without google_search tool
                     }
+                    break;
                 }
-            }
 
-            appendChatHistoryTxt(st, model, storedText, savedImages.size(), rep.text, generatedPaths.size());
-            std::wstring ansW = AppConfig::fromUtf8(rep.text);
-
-            bool stillActive = false;
-            std::vector<ChatTurn> updated;
-            {
-                std::lock_guard<std::mutex> lock(st->session_mtx);
-                if (st->active_chat_id == chatId) {
-                    stillActive = true;
-                    st->turns.push_back({ false, ansW, generatedPaths });
-                    updated = st->turns;
+                if (!ok) {
+                    showError(L"Connection Error", netErr);
+                    return;
                 }
-            }
 
-            if (stillActive) {
-                upsertSavedSession(st, chatId, model, updated);
-                if (canPostUi()) {
-                    showCardFn(shortModelTag(model), formatTranscript(updated));
+                if (statusCode == 200) {
+                    std::string replyUtf8 = extractGeminiReplyText(response);
+                    if (replyUtf8.empty()) {
+                        lastErrTitle = L"Empty Reply";
+                        lastErrMsg = L"Model returned an empty response.";
+                        if (attempt + 1 < maxAttempts) continue;
+                        showError(lastErrTitle, lastErrMsg);
+                        return;
+                    }
+
+                    auto sources = extractGroundingSources(response);
+                    if (!sources.empty()) {
+                        replyUtf8 += "\n\n**Sources:** ";
+                        for (size_t si = 0; si < sources.size(); ++si) {
+                            if (si > 0) replyUtf8 += " \xC2\xB7 ";
+                            replyUtf8 += "[" + sources[si].first + "](" + sources[si].second + ")";
+                        }
+                    }
+
+                    recordModelSuccess(st, model);
+                    appendChatHistoryTxt(st, model, storedText, savedImages.size(), replyUtf8);
+                    std::wstring ansW = AppConfig::fromUtf8(replyUtf8);
+
+                    bool stillActive = false;
+                    std::vector<ChatTurn> updated;
+                    {
+                        std::lock_guard<std::mutex> lock(st->session_mtx);
+                        if (st->active_chat_id == chatId) {
+                            stillActive = true;
+                            st->session_model = model;
+                            st->turns.push_back({ false, ansW, {} });
+                            updated = st->turns;
+                        }
+                    }
+
+                    if (stillActive) {
+                        upsertSavedSession(st, chatId, model, updated);
+                        if (canPostUi()) {
+                            showCardFn(shortModelTag(model), formatTranscript(updated));
+                        }
+                    } else {
+                        std::vector<ChatTurn> bgCompleted = snapshot;
+                        bgCompleted.push_back({ false, ansW, {} });
+                        upsertSavedSession(st, chatId, model, bgCompleted);
+                    }
+                    return;
                 }
-            } else {
-                std::vector<ChatTurn> bgCompleted = snapshot;
-                bgCompleted.push_back({ false, ansW, generatedPaths });
-                upsertSavedSession(st, chatId, model, bgCompleted);
+
+                std::string errMsg = extractJsonStringField(response, "message");
+                std::wstring errW = errMsg.empty() ? (L"HTTP Error " + std::to_wstring(statusCode)) : AppConfig::fromUtf8(errMsg);
+                lastErrTitle = L"API Error";
+                lastErrMsg = errW;
+
+                std::string lowResp = response;
+                for (char& c : lowResp) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+
+                int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
+                bool retryable = false;
+                if (statusCode == 503 || statusCode == 500 || statusCode == 502 || statusCode == 504 ||
+                    lowResp.find("high demand") != std::string::npos || lowResp.find("overloaded") != std::string::npos) {
+                    setModelCooldown(st, model, nowUtc + 60, L"Busy");
+                    retryable = true;
+                } else if (statusCode == 429) {
+                    if (lowResp.find("limit: 0") != std::string::npos || lowResp.find("limit\": 0") != std::string::npos ||
+                        lowResp.find("limit\":0") != std::string::npos) {
+                        setModelCooldown(st, model, nextPacificMidnightUtc(nowUtc), L"Paid");
+                    } else if (lowResp.find("perday") != std::string::npos || lowResp.find("daily") != std::string::npos) {
+                        setModelCooldown(st, model, nextPacificMidnightUtc(nowUtc), L"Daily");
+                    } else {
+                        int delaySec = extractRetryDelaySeconds(response, 60);
+                        setModelCooldown(st, model, nowUtc + delaySec, L"RPM");
+                    }
+                    retryable = true;
+                }
+
+                if (retryable && attempt + 1 < maxAttempts) {
+                    const std::wstring& nextModel = candidates[attempt + 1];
+                    if (canPostUi()) {
+                        std::wstring note = shortModelTag(model) + L" unavailable \u2192 trying " + shortModelTag(nextModel) + L"...";
+                        showCardFn(shortModelTag(nextModel) + L" \u00B7 Retrying...", formatTranscript(snapshot, note));
+                    }
+                    continue;
+                }
+
+                showError(lastErrTitle, lastErrMsg);
+                return;
             }
+            showError(lastErrTitle, lastErrMsg);
         }).detach();
     }
 
@@ -910,23 +1265,32 @@ public:
     void init(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
+        loadUsage();
+        ctx.get_ai_model_menu = [this]() { return buildModelMenu(); };
+        ctx.select_ai_model = [this](const std::wstring& id) { selectModelFromChat(id); };
+        ctx.get_active_ai_model_tag = [this]() { return shortModelTag(resolveActiveModelId()); };
+        ctx.get_ai_model_usage_summary = [this](const std::wstring& id) { return getUsageSummaryForModel(id); };
     }
 
     void onConfigReload(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
+        loadUsage();
+        std::lock_guard<std::mutex> lock(state_->session_mtx);
+        if (ctx_ && ctx_->config && !ctx_->config->gemini_model.empty()) {
+            state_->session_model = AppConfig::normalizeModelId(ctx_->config->gemini_model);
+        }
     }
 
     void onPaletteHide() override {
         std::lock_guard<std::mutex> lock(state_->session_mtx);
         state_->turns.clear();
         state_->active_chat_id = 0;
+        state_->session_model.clear();
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
-        if (trigger == L"?") {
-            return ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
-        }
+        if (trigger == L"?") return ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
         return std::nullopt;
     }
 
@@ -939,27 +1303,19 @@ public:
         parseIncomingPayload(text, imgs, quote, question);
 
         if (!question.empty() || !imgs.empty()) {
-            std::wstring genPrompt;
-            bool isImgGen = parseImageGenCommand(question, genPrompt);
-
             SearchResult r;
             r.id = L"qa:ask";
-            if (isImgGen) {
-                r.title = genPrompt.empty()
-                    ? L"Generate Image: type a description..."
-                    : (L"Generate Image: \"" + genPrompt + L"\"");
-                r.subtitle = L"Uses Image Gen model" + (imgs.empty() ? std::wstring(L"") : (L" \u00B7 " + std::to_wstring(imgs.size()) + L" ref image(s)"));
-            } else if (!imgs.empty() && question.empty()) {
+            if (!imgs.empty() && question.empty()) {
                 r.title = (imgs.size() == 1)
                     ? L"Ask AI about attached image"
                     : (L"Ask AI about " + std::to_wstring(imgs.size()) + L" attached images");
-                r.subtitle = L"Press Enter to analyze, or type a question (or /img ...)";
+                r.subtitle = L"Press Enter to analyze, or type a question";
             } else {
                 r.title = quote.empty() ? (L"Ask: \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
                 r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + L" image(s) attached");
             }
             r.category = L"Quick Answer";
-            r.badge = isImgGen ? L"IMG" : L"?";
+            r.badge = L"?";
             r.score = 3000;
             r.keep_open = true;
             r.accent = RGB(167, 139, 250);
@@ -969,7 +1325,6 @@ public:
             return;
         }
 
-        // Empty search box -> show saved recent chats right inside the palette
         std::vector<SavedSession> snap;
         {
             std::lock_guard<std::mutex> lock(state_->history_mtx);
@@ -979,7 +1334,7 @@ public:
         if (snap.empty()) {
             SearchResult r;
             r.id = L"qa:ask";
-            r.title = L"Type a question, Ctrl+V / Ctrl+O to attach images, or /img to generate";
+            r.title = L"Type a question, Ctrl+V / Ctrl+O to attach images, or Ctrl+M to switch model";
             r.subtitle = L"";
             r.category = L"Quick Answer";
             r.badge = L"?";
@@ -995,10 +1350,7 @@ public:
             const auto& sess = snap[i];
             std::wstring firstPrompt = L"Untitled Chat";
             for (const auto& t : sess.turns) {
-                if (t.is_user) {
-                    firstPrompt = makeSingleLineTitle(t);
-                    break;
-                }
+                if (t.is_user) { firstPrompt = makeSingleLineTitle(t); break; }
             }
 
             size_t msgCount = sess.turns.size();
