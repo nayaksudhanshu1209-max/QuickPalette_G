@@ -915,6 +915,7 @@ class QuickAnswerPlugin : public IPlugin {
         return L"gemini-4-hydrogen";
     }
 
+    // Single-pass ordered candidate list across ALL models in the selected tier (no loop)
     std::vector<std::wstring> buildCandidateModels(const std::wstring& primaryModel) const {
         std::vector<std::wstring> ordered;
         std::set<std::wstring> seen;
@@ -936,21 +937,26 @@ class QuickAnswerPlugin : public IPlugin {
         {
             std::lock_guard<std::mutex> lock(state_->usage_mtx);
             for (const auto& m : ordered) {
+                bool isPaidBlocked = false;
                 bool onCd = false;
                 auto it = state_->usage.find(m);
                 if (it != state_->usage.end()) {
                     ModelUsageRecord copy = it->second;
                     pruneUsageRecordLocked(copy, nowUtc);
-                    if (copy.cooldown_reason == L"Paid" || copy.cooldown_until > nowUtc) onCd = true;
+                    if (copy.cooldown_reason == L"Paid") isPaidBlocked = true;
+                    else if (copy.cooldown_until > nowUtc) onCd = true;
                 }
+                if (isPaidBlocked) continue;
                 if (onCd) cooling.push_back(m);
                 else ready.push_back(m);
             }
         }
         ready.insert(ready.end(), cooling.begin(), cooling.end());
+        if (ready.empty()) ready = ordered;
         return ready;
     }
 
+    // Dropdown order strictly matches the user's configured model sequence
     std::vector<AiModelMenuItem> buildModelMenu() const {
         std::vector<AiModelMenuItem> items;
         if (!ctx_ || !ctx_->config) return items;
@@ -965,17 +971,12 @@ class QuickAnswerPlugin : public IPlugin {
             if (seen.insert(m).second) pool.push_back(std::move(m));
         };
 
-        addIfAllowed(activeId, true);
-        addIfAllowed(ctx_->config->gemini_model, false);
         for (const auto& fb : ctx_->config->ai_fallback_models) addIfAllowed(fb, false);
+        addIfAllowed(ctx_->config->gemini_model, false);
+        addIfAllowed(activeId, true);
 
         int64_t nowUtc = static_cast<int64_t>(std::time(nullptr));
         std::lock_guard<std::mutex> lock(state_->usage_mtx);
-        for (const auto& [mId, rec] : state_->usage) {
-            (void)rec;
-            addIfAllowed(mId, false);
-        }
-
         for (const auto& m : pool) {
             AiModelMenuItem it;
             it.id = m;
@@ -1093,10 +1094,11 @@ class QuickAnswerPlugin : public IPlugin {
         );
 
         auto showCardFn = ctx_->show_answer_card;
+        auto restoreQueryFn = ctx_->restore_ai_query;
         HWND mainHwnd = ctx_->main_hwnd;
 
-        std::thread([st, storedText, savedImages, apiKey, candidates, autoFallback, webSearchEnabled,
-                     chatId, snapshot, showCardFn, mainHwnd]() {
+        std::thread([st, storedText, question, savedImages, apiKey, candidates, autoFallback, webSearchEnabled,
+                     chatId, snapshot, showCardFn, restoreQueryFn, mainHwnd]() {
             auto canPostUi = [&]() -> bool {
                 return st->alive.load(std::memory_order_acquire) &&
                        showCardFn && (mainHwnd == nullptr || IsWindow(mainHwnd));
@@ -1116,13 +1118,25 @@ class QuickAnswerPlugin : public IPlugin {
                     }
                 }
                 if (stillActive && canPostUi()) {
-                    showCardFn(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+                    std::wstring errBlock = L"[Error] " + errMsg;
+                    if (!question.empty()) {
+                        std::wstring labelQ = question;
+                        for (wchar_t& c : labelQ) {
+                            if (c == L'[' || c == L']' || c == L'(' || c == L')' || c == L'\r' || c == L'\n') c = L' ';
+                        }
+                        if (labelQ.size() > 48) labelQ = labelQ.substr(0, 46) + L"..";
+                        std::wstring webUrl = L"https://www.google.com/search?q=" + ShellUtils::urlEncode(question);
+                        errBlock += L"\n\n[Search Google for \"" + labelQ + L"\"](" + webUrl + L")";
+                    }
+                    showCardFn(errTitle, formatTranscript(cur, errBlock));
+                    if (!question.empty() && restoreQueryFn) {
+                        restoreQueryFn(question);
+                    }
                 }
             };
 
-            size_t maxAttempts = autoFallback
-                ? std::min<size_t>(candidates.size(), static_cast<size_t>(1 + kMaxFallbackHops))
-                : 1;
+            // Try every model in the active tier once (in exact configured order, zero looping)
+            size_t maxAttempts = autoFallback ? candidates.size() : 1;
             std::wstring lastErrTitle = L"API Error";
             std::wstring lastErrMsg = L"Request failed.";
 

@@ -40,6 +40,8 @@ public:
     static constexpr UINT WM_SYNC_NOFOCUS_HOOKS = WM_APP + 6;
     static constexpr UINT WM_ANSWER_READY       = WM_APP + 10;
     static constexpr UINT WM_ICON_READY         = WM_APP + 11;
+    static constexpr UINT WM_ICON_READY         = WM_APP + 11;
+    static constexpr UINT WM_RESTORE_QUERY      = WM_APP + 12;
 
     HWND hwnd = nullptr;
     AppConfig* config = nullptr;
@@ -97,6 +99,8 @@ public:
     std::wstring answer_title;
     std::wstring answer_body;
     std::wstring copied_code_snippet;
+    std::wstring copied_code_snippet;
+    std::wstring pending_restore_query_;
     mutable std::mutex answer_mtx;
     QpMarkdown::DocumentLayout md_layout;
     QpMarkdown::ViewportCache chat_cache;
@@ -319,6 +323,15 @@ public:
             }
             if (hwnd && IsWindow(hwnd)) {
                 PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+            }
+        };
+        ctx.restore_ai_query = [this](const std::wstring& q) {
+            {
+                std::lock_guard<std::mutex> lock(answer_mtx);
+                pending_restore_query_ = q;
+            }
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, WM_RESTORE_QUERY, 0, 0);
             }
         };
 
@@ -3433,6 +3446,21 @@ public:
                 self->presentLayered();
             }
             return 0;
+
+        case WM_RESTORE_QUERY: {
+            std::wstring q;
+            {
+                std::lock_guard<std::mutex> lock(self->answer_mtx);
+                q = std::move(self->pending_restore_query_);
+                self->pending_restore_query_.clear();
+            }
+            if (!q.empty() && self->is_visible && self->isChatMode() && self->input_text.empty()) {
+                self->input_text = std::move(q);
+                self->caret_pos = self->sel_anchor = self->input_text.size();
+                self->onInputEdited();
+            }
+            return 0;
+        }
 
         case WM_MOUSEWHEEL: {
             if (self->model_menu_open_ || self->menu_open) return 0;

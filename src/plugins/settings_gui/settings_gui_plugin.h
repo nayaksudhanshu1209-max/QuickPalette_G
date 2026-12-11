@@ -69,6 +69,8 @@ class SettingsGuiPlugin : public IPlugin {
     std::vector<std::wstring> all_fetched_models_;
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
+    std::vector<std::wstring> visible_order_models_;
+    int model_drag_idx_ = -1;
 
     // App Icon Studio state (Tab 4)
     std::vector<LineIcons::CachedAppInfo> studio_apps_;
@@ -228,6 +230,9 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_AI_AUTO_FALLBACK,
         IDC_AI_WEB_SEARCH,
         IDC_AI_FALLBACKS,
+        IDC_AI_FALLBACKS,
+        IDC_MODEL_UP,
+        IDC_MODEL_DOWN,
         IDC_AI_POS_BOT,
         IDC_AI_POS_TOP,
         IDC_CHAT_PILL,
@@ -472,50 +477,175 @@ private:
         SetWindowTextW(lbl, text.c_str());
     }
 
+    void mergeFetchedModelsIntoOrder() {
+        std::set<std::wstring> seen;
+        std::vector<std::wstring> merged;
+        auto push = [&](const std::wstring& raw) {
+            std::wstring m = AppConfig::normalizeModelId(raw);
+            if (!m.empty() && seen.insert(m).second) merged.push_back(std::move(m));
+        };
+        for (const auto& m : draft_.ai_fallback_models) push(m);
+        for (const auto& m : all_fetched_models_) push(m);
+        draft_.ai_fallback_models = std::move(merged);
+    }
+
+    void syncOrderListBox(HWND h, int selectIdx = -1) {
+        HWND lb = GetDlgItem(h, IDC_AI_FALLBACKS);
+        if (!lb) return;
+        SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+        for (size_t i = 0; i < visible_order_models_.size(); ++i) {
+            std::wstring row = std::to_wstring(i + 1) + L".  " + visible_order_models_[i];
+            SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+        }
+        if (selectIdx >= 0 && selectIdx < static_cast<int>(visible_order_models_.size())) {
+            SendMessageW(lb, LB_SETCURSEL, static_cast<WPARAM>(selectIdx), 0);
+        }
+        SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(lb, nullptr, FALSE);
+    }
+
+    void reorderVisibleModel(HWND h, int fromIdx, int toIdx) {
+        int n = static_cast<int>(visible_order_models_.size());
+        if (fromIdx < 0 || fromIdx >= n || toIdx < 0 || toIdx >= n || fromIdx == toIdx) return;
+
+        std::wstring moved = visible_order_models_[static_cast<size_t>(fromIdx)];
+        visible_order_models_.erase(visible_order_models_.begin() + fromIdx);
+        visible_order_models_.insert(visible_order_models_.begin() + toIdx, moved);
+
+        // Write visible order back into draft_.ai_fallback_models while preserving hidden-tier models
+        std::set<std::wstring> visSet(visible_order_models_.begin(), visible_order_models_.end());
+        std::vector<std::wstring> updated;
+        updated.reserve(draft_.ai_fallback_models.size() + visible_order_models_.size());
+        size_t visPos = 0;
+        for (const auto& m : draft_.ai_fallback_models) {
+            std::wstring norm = AppConfig::normalizeModelId(m);
+            if (visSet.count(norm) > 0) {
+                if (visPos < visible_order_models_.size()) {
+                    updated.push_back(visible_order_models_[visPos++]);
+                }
+            } else if (!norm.empty()) {
+                updated.push_back(norm);
+            }
+        }
+        while (visPos < visible_order_models_.size()) {
+            updated.push_back(visible_order_models_[visPos++]);
+        }
+        draft_.ai_fallback_models = std::move(updated);
+
+        syncOrderListBox(h, toIdx);
+
+        // Keep Active Model dropdown in the exact same order
+        HWND combo = GetDlgItem(h, IDC_AI_MODEL);
+        if (combo) {
+            std::wstring cur = AppConfig::normalizeModelId(getEditText(combo));
+            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+            int matchIdx = -1;
+            for (int i = 0; i < static_cast<int>(visible_order_models_.size()); ++i) {
+                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(visible_order_models_[static_cast<size_t>(i)].c_str()));
+                if (visible_order_models_[static_cast<size_t>(i)] == cur) matchIdx = i;
+            }
+            if (matchIdx >= 0) SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(matchIdx), 0);
+            else if (!visible_order_models_.empty()) SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        }
+    }
+
+    static LRESULT CALLBACK modelOrderListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<SettingsGuiPlugin*>(GetPropW(h, L"QPSelf"));
+        auto oldProc = reinterpret_cast<WNDPROC>(GetPropW(h, L"QPOldProc"));
+        if (!self || !oldProc) return DefWindowProcW(h, msg, wp, lp);
+
+        switch (msg) {
+        case WM_LBUTTONDOWN: {
+            LRESULT lr = CallWindowProcW(oldProc, h, msg, wp, lp);
+            DWORD pt = MAKELPARAM(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            LRESULT hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, pt);
+            if (HIWORD(hit) == 0) {
+                int idx = LOWORD(hit);
+                if (idx >= 0 && idx < static_cast<int>(self->visible_order_models_.size())) {
+                    self->model_drag_idx_ = idx;
+                    SetCapture(h);
+                }
+            }
+            return lr;
+        }
+        case WM_MOUSEMOVE: {
+            if (self->model_drag_idx_ >= 0 && (wp & MK_LBUTTON)) {
+                int count = static_cast<int>(self->visible_order_models_.size());
+                if (count > 1) {
+                    short y = static_cast<short>(HIWORD(lp));
+                    LRESULT hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(8, std::max<short>(2, y)));
+                    int target = std::clamp(static_cast<int>(LOWORD(hit)), 0, count - 1);
+                    if (target != self->model_drag_idx_) {
+                        self->reorderVisibleModel(GetParent(h), self->model_drag_idx_, target);
+                        self->model_drag_idx_ = target;
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+            if (self->model_drag_idx_ >= 0) {
+                self->model_drag_idx_ = -1;
+                if (GetCapture() == h) ReleaseCapture();
+            }
+            break;
+        case WM_NCDESTROY:
+            RemovePropW(h, L"QPSelf");
+            RemovePropW(h, L"QPOldProc");
+            break;
+        }
+        return CallWindowProcW(oldProc, h, msg, wp, lp);
+    }
+
     void rebuildModelComboForTier(HWND h, bool updateStatusLine = true) {
         HWND combo = GetDlgItem(h, IDC_AI_MODEL);
         if (!combo) return;
 
+        mergeFetchedModelsIntoOrder();
+
         std::wstring current = AppConfig::normalizeModelId(getEditText(combo));
         if (current.empty()) current = AppConfig::normalizeModelId(draft_.gemini_model);
 
-        std::vector<std::wstring> source = all_fetched_models_;
-        if (source.empty()) {
-            source = draft_.ai_fallback_models;
-            if (!draft_.gemini_model.empty()) source.insert(source.begin(), draft_.gemini_model);
-        }
-
-        std::vector<std::wstring> filtered;
+        visible_order_models_.clear();
         std::set<std::wstring> seen;
         int freeCnt = 0, paidCnt = 0;
-        for (const auto& raw : source) {
+
+        auto consider = [&](const std::wstring& raw) {
             std::wstring m = AppConfig::normalizeModelId(raw);
-            if (m.empty() || !seen.insert(m).second) continue;
+            if (m.empty() || !seen.insert(m).second) return;
             bool isFree = draft_.getModelQuotaSpec(m).is_free;
             if (isFree) freeCnt++; else paidCnt++;
             if (draft_.isModelAllowedByTier(m, draft_.ai_model_tier)) {
-                filtered.push_back(m);
+                visible_order_models_.push_back(m);
             }
-        }
+        };
+
+        for (const auto& m : draft_.ai_fallback_models) consider(m);
+        consider(draft_.gemini_model);
 
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
         int matchIdx = -1;
-        for (int i = 0; i < static_cast<int>(filtered.size()); ++i) {
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(filtered[static_cast<size_t>(i)].c_str()));
-            if (filtered[static_cast<size_t>(i)] == current) matchIdx = i;
+        for (int i = 0; i < static_cast<int>(visible_order_models_.size()); ++i) {
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(visible_order_models_[static_cast<size_t>(i)].c_str()));
+            if (visible_order_models_[static_cast<size_t>(i)] == current) matchIdx = i;
         }
         if (matchIdx >= 0) {
             SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(matchIdx), 0);
-        } else if (!filtered.empty()) {
+        } else if (!visible_order_models_.empty()) {
             SendMessageW(combo, CB_SETCURSEL, 0, 0);
         } else if (!current.empty()) {
             SetWindowTextW(combo, current.c_str());
         }
 
+        syncOrderListBox(h, (matchIdx >= 0) ? matchIdx : 0);
+
         if (updateStatusLine && !all_fetched_models_.empty()) {
             const wchar_t* tierLbl = (draft_.ai_model_tier == 0) ? L"Free Only"
                                    : (draft_.ai_model_tier == 2 ? L"Paid Only" : L"All");
-            std::wstring msg = L"Showing " + std::to_wstring(filtered.size()) + L" (" + tierLbl +
+            std::wstring msg = L"Showing " + std::to_wstring(visible_order_models_.size()) + L" (" + tierLbl +
                 L") \u00B7 " + std::to_wstring(freeCnt) + L" Free, " + std::to_wstring(paidCnt) + L" Paid from API.";
             SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), msg.c_str());
         }
@@ -1667,56 +1797,64 @@ private:
         setChk(addCtrl(6, L"BUTTON", L"Live Google Search Grounding (up-to-date answers + sources)", BS_AUTOCHECKBOX, cx + 275, 202, 375, 22, IDC_AI_WEB_SEARCH,
             L"Enables Google Search grounding for real-time facts and clickable Sources. Automatically retries without search if a model does not support it."), draft_.ai_web_search);
 
-        addCtrl(6, L"STATIC", L"Fallback Order:", 0, cx, 230, 96, 20, 0);
-        addCtrl(6, L"EDIT", AppConfig::joinFallbackModels(draft_.ai_fallback_models).c_str(),
-            WS_BORDER | ES_AUTOHSCROLL, cx + 100, 227, 525, 24, IDC_AI_FALLBACKS,
-            L"Comma-separated preferred fallback models (tried in order when the active model is busy or rate-limited; also populates Ctrl+M switcher).", true);
+        addCtrl(6, L"STATIC", L"Model Order (drag & drop to reorder \u2014 used by dropdown & auto-fallback):", 0, cx, 226, 520, 18, 0);
+        HWND ordLb = addCtrl(6, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            cx, 246, 520, 74, IDC_AI_FALLBACKS,
+            L"Drag any model up or down to change its priority. Both the Ctrl+M switcher and auto-fallback follow this exact order.", true);
+        if (ordLb) {
+            SetPropW(ordLb, L"QPSelf", this);
+            WNDPROC prevProc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(ordLb, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(modelOrderListProc)));
+            SetPropW(ordLb, L"QPOldProc", reinterpret_cast<HANDLE>(prevProc));
+        }
+        addCtrl(6, L"BUTTON", L"Move Up",   BS_OWNERDRAW, cx + 528, 246, 97, 34, IDC_MODEL_UP,   L"Move selected model higher in priority.");
+        addCtrl(6, L"BUTTON", L"Move Down", BS_OWNERDRAW, cx + 528, 286, 97, 34, IDC_MODEL_DOWN, L"Move selected model lower in priority.");
 
-        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 262, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  258, 88, 26, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
-        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 258, 88, 26, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
+        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 330, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  326, 88, 26, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
+        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 326, 88, 26, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
 
-        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 262, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 258, 86, 26, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
-        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 258, 82, 26, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
-        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 258, 82, 26, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
+        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 330, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 326, 86, 26, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
+        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 326, 82, 26, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
+        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 326, 82, 26, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
 
-        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 296, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  292, 88, 26, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
-        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 292, 88, 26, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
+        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 362, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  358, 88, 26, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
+        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 358, 88, 26, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
 
-        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 296, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 292, 86, 26, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
-        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 292, 82, 26, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
-        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 292, 82, 26, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
+        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 362, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 358, 86, 26, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
+        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 358, 82, 26, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
+        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 358, 82, 26, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
 
-        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 330, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  326, 80, 26, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
-        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 326, 80, 26, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
-        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 326, 80, 26, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
-        setChk(addCtrl(6, L"BUTTON", L"Show Model Pill in Chat", BS_AUTOCHECKBOX, cx + 376, 328, 220, 24, IDC_CHAT_SHOW_MODEL,
+        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 394, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  390, 80, 26, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
+        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 390, 80, 26, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
+        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 390, 80, 26, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
+        setChk(addCtrl(6, L"BUTTON", L"Show Model Pill in Chat", BS_AUTOCHECKBOX, cx + 376, 392, 220, 24, IDC_CHAT_SHOW_MODEL,
             L"Shows the clickable quick model-switcher pill inside the ? chat header (Ctrl+M always works)."), draft_.chat_show_model);
 
-        addColSlider(6, cx, 364, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
+        addColSlider(6, cx, 426, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
             L"Maximum chat viewport height as a percentage of your monitor height.");
-        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 362, 124, 26, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
-        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 362, 124, 26, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and uploaded AI images.");
+        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 424, 124, 26, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
+        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 424, 124, 26, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and uploaded AI images.");
 
-        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 406, cw, 20, 0);
-        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 432, 205, 24, IDC_CB_ENABLE,
+        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 462, cw, 20, 0);
+        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 486, 205, 24, IDC_CB_ENABLE,
             L"Records copied text and full-resolution screenshots via Windows WM_CLIPBOARDUPDATE (0% idle CPU)."), draft_.clipboard_enabled);
-        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 432, 200, 24, IDC_CB_PERSIST,
+        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 486, 200, 24, IDC_CB_PERSIST,
             L"Saves your clipboard history locally so clips and screenshots remain available after restarting Windows."), draft_.clipboard_persist);
-        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 430, 135, 28, IDC_CB_CLEAR,
+        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 484, 135, 28, IDC_CB_CLEAR,
             L"Deletes all saved clipboard text entries and PNG image files immediately.");
 
-        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 472, 135, 20, 0);
-        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 468, 65, 26, IDC_CB_MAX,
+        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 522, 135, 20, 0);
+        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 518, 65, 26, IDC_CB_MAX,
             L"Maximum number of recent copied text & image items kept in memory/disk.");
-        addCtrl(6, L"STATIC", L"AI Tips: Click model pill or press Ctrl+M to switch models with live RPM/Daily counts. Ctrl+V / Ctrl+O attach up to 5 images.", 0, cx + 220, 468, 420, 36, 0);
+        addCtrl(6, L"STATIC", L"AI Tips: Click model pill or Ctrl+M to switch models. Ctrl+V / Ctrl+O attach up to 5 images.", 0, cx + 220, 520, 420, 32, 0);
 
         rebuildModelComboForTier(h, false);
-
+        
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
         addCtrl(-1, L"BUTTON", L"Save & Apply",    BS_OWNERDRAW, cliW - 160, fy, 140, 34, IDC_SAVE,     L"Saves all changes to config.ini and applies them immediately.");
@@ -1872,8 +2010,7 @@ private:
 
         draft_.ai_auto_fallback = (SendMessageW(GetDlgItem(h, IDC_AI_AUTO_FALLBACK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_web_search = (SendMessageW(GetDlgItem(h, IDC_AI_WEB_SEARCH), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_fallback_models = AppConfig::parseFallbackModels(getEditText(GetDlgItem(h, IDC_AI_FALLBACKS)));
-
+        
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.clipboard_enabled = (SendMessageW(GetDlgItem(h, IDC_CB_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.clipboard_persist = (SendMessageW(GetDlgItem(h, IDC_CB_PERSIST), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2469,6 +2606,18 @@ private:
                 self->repaintButtons(h, { IDC_TIER_FREE, IDC_TIER_ALL, IDC_TIER_PAID });
                 self->rebuildModelComboForTier(h, true);
                 break;
+            case IDC_MODEL_UP: {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(h, IDC_AI_FALLBACKS), LB_GETCURSEL, 0, 0));
+                if (sel > 0) self->reorderVisibleModel(h, sel, sel - 1);
+                break;
+            }
+            case IDC_MODEL_DOWN: {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(h, IDC_AI_FALLBACKS), LB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel + 1 < static_cast<int>(self->visible_order_models_.size())) {
+                    self->reorderVisibleModel(h, sel, sel + 1);
+                }
+                break;
+            }
             case IDC_AI_POS_BOT:    self->draft_.ai_input_pos = 1; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_AI_POS_TOP:    self->draft_.ai_input_pos = 0; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_CHAT_PILL:     self->draft_.chat_style = 0; self->repaintButtons(h, { IDC_CHAT_PILL, IDC_CHAT_HAIRLINE, IDC_CHAT_INDENT }); break;

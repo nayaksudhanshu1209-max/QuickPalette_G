@@ -57,6 +57,7 @@ struct AppContext {
     std::function<void(const std::wstring& trigger)> activate_chip;
     std::function<void(const std::wstring& imagePath)> attach_ai_image;
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
+    std::function<void(const std::wstring& query)> restore_ai_query;
 
     // Quick AI model switcher & active quota callbacks (registered by QuickAnswerPlugin)
     std::function<std::vector<AiModelMenuItem>()> get_ai_model_menu;
