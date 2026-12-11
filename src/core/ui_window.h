@@ -40,7 +40,6 @@ public:
     static constexpr UINT WM_SYNC_NOFOCUS_HOOKS = WM_APP + 6;
     static constexpr UINT WM_ANSWER_READY       = WM_APP + 10;
     static constexpr UINT WM_ICON_READY         = WM_APP + 11;
-    static constexpr UINT WM_ICON_READY         = WM_APP + 11;
     static constexpr UINT WM_RESTORE_QUERY      = WM_APP + 12;
 
     HWND hwnd = nullptr;
@@ -98,7 +97,6 @@ public:
     bool preserved_chat_ = false;
     std::wstring answer_title;
     std::wstring answer_body;
-    std::wstring copied_code_snippet;
     std::wstring copied_code_snippet;
     std::wstring pending_restore_query_;
     mutable std::mutex answer_mtx;

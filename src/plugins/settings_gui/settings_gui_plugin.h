@@ -230,7 +230,6 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_AI_AUTO_FALLBACK,
         IDC_AI_WEB_SEARCH,
         IDC_AI_FALLBACKS,
-        IDC_AI_FALLBACKS,
         IDC_MODEL_UP,
         IDC_MODEL_DOWN,
         IDC_AI_POS_BOT,
