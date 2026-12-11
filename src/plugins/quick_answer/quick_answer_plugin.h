@@ -3,6 +3,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <memory>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -17,10 +18,10 @@
 #include "../../core/shell_utils.h"
 
 class QuickAnswerPlugin : public IPlugin {
-    static constexpr wchar_t kImgMark   = 0x1C;
-    static constexpr wchar_t kQuoteMark = 0x1D;
-    static constexpr wchar_t kTurnMark  = 0x1E;
-    static constexpr wchar_t kFieldMark = 0x1F;
+    static constexpr wchar_t kImgMark          = 0x1C;
+    static constexpr wchar_t kQuoteMark        = 0x1D;
+    static constexpr wchar_t kTurnMark         = 0x1E;
+    static constexpr wchar_t kFieldMark        = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 5;
 
@@ -37,12 +38,17 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<ChatTurn> turns;
     };
 
+    struct SharedState {
+        std::mutex history_mtx;
+        std::mutex session_mtx;
+        std::vector<ChatTurn> turns;
+        uint64_t active_chat_id = 0;
+        std::vector<SavedSession> saved_sessions;
+        std::atomic<bool> alive{ true };
+    };
+
     AppContext* ctx_ = nullptr;
-    std::mutex history_mtx_;
-    std::mutex session_mtx_;
-    std::vector<ChatTurn> turns_;
-    uint64_t active_chat_id_ = 0;
-    std::vector<SavedSession> saved_sessions_;
+    std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
 
     static std::filesystem::path getSessionsFilePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat";
@@ -54,6 +60,18 @@ class QuickAnswerPlugin : public IPlugin {
 
     static std::filesystem::path getAiImagesDir() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_images";
+    }
+
+    static std::wstring sanitizeModelSegment(const std::wstring& rawModel, const std::wstring& fallback) {
+        std::wstring clean;
+        clean.reserve(rawModel.size());
+        for (wchar_t c : rawModel) {
+            if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                (c >= L'0' && c <= L'9') || c == L'-' || c == L'.' || c == L'_') {
+                clean.push_back(c);
+            }
+        }
+        return clean.empty() ? fallback : clean;
     }
 
     static void parseIncomingPayload(const std::wstring& raw,
@@ -136,26 +154,26 @@ class QuickAnswerPlugin : public IPlugin {
             else if (c == '\n') out += "\\n";
             else if (c == '\r') out += "\\r";
             else if (c == '\t') out += "\\t";
-            else if (c >= 0x20) out.push_back((char)c);
+            else if (c >= 0x20) out.push_back(static_cast<char>(c));
         }
         return out;
     }
 
     static void appendUtf8Codepoint(std::string& out, unsigned int cp) {
         if (cp < 0x80) {
-            out.push_back((char)cp);
+            out.push_back(static_cast<char>(cp));
         } else if (cp < 0x800) {
-            out.push_back((char)(0xC0 | (cp >> 6)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         } else if (cp < 0x10000) {
-            out.push_back((char)(0xE0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         } else {
-            out.push_back((char)(0xF0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
     }
 
@@ -172,18 +190,21 @@ class QuickAnswerPlugin : public IPlugin {
                 else if (e == '"' || e == '\\' || e == '/') out.push_back(e);
                 else if (e == 'u' && pos + 4 <= json.size()) {
                     unsigned int cp = 0;
-                    sscanf_s(json.substr(pos, 4).c_str(), "%x", &cp);
-                    pos += 4;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= json.size() &&
-                        json[pos] == '\\' && json[pos + 1] == 'u') {
-                        unsigned int low = 0;
-                        sscanf_s(json.substr(pos + 2, 4).c_str(), "%x", &low);
-                        if (low >= 0xDC00 && low <= 0xDFFF) {
-                            pos += 6;
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                    if (sscanf_s(json.substr(pos, 4).c_str(), "%x", &cp) == 1) {
+                        pos += 4;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= json.size() &&
+                            json[pos] == '\\' && json[pos + 1] == 'u') {
+                            unsigned int low = 0;
+                            if (sscanf_s(json.substr(pos + 2, 4).c_str(), "%x", &low) == 1 &&
+                                low >= 0xDC00 && low <= 0xDFFF) {
+                                pos += 6;
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                            }
                         }
+                        appendUtf8Codepoint(out, cp);
+                    } else {
+                        pos += 4;
                     }
-                    appendUtf8Codepoint(out, cp);
                 }
             } else {
                 out.push_back(c);
@@ -225,7 +246,8 @@ class QuickAnswerPlugin : public IPlugin {
 
         size_t pos = arrStart + 1;
         while (pos < json.size()) {
-            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' ||
+                   json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
                 pos++;
             if (pos >= json.size() || json[pos] == ']') break;
             if (json[pos] != '{') { pos++; continue; }
@@ -363,21 +385,20 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static std::wstring formatRelativeTime(int64_t ts) {
-        int64_t now = (int64_t)std::time(nullptr);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
         int64_t diff = std::max<int64_t>(0, now - ts);
         if (diff < 60) return L"Just now";
         if (diff < 3600) return std::to_wstring(diff / 60) + L"m ago";
         if (diff < 86400) return std::to_wstring(diff / 3600) + L"h ago";
         if (diff < 172800) return L"Yesterday";
 
-        std::time_t t = (std::time_t)ts;
+        std::time_t t = static_cast<std::time_t>(ts);
         std::tm localTm{};
         localtime_s(&localTm, &t);
         wchar_t buf[32]{};
         wcsftime(buf, 32, L"%b %d", &localTm);
         return buf;
     }
-
     // ==================== PERSISTENT SESSION STORAGE (ai_sessions.dat) ====================
     template <typename T>
     static void writePod(std::ofstream& f, const T& v) {
@@ -405,17 +426,21 @@ class QuickAnswerPlugin : public IPlugin {
         return true;
     }
 
-    void saveSessionsLocked() {
-        std::ofstream f(getSessionsFilePath(), std::ios::binary | std::ios::trunc);
+    static void saveSessionsLocked(const std::shared_ptr<SharedState>& st) {
+        auto target = getSessionsFilePath();
+        auto tmp = target;
+        tmp += L".tmp";
+
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
 
         const char magic[4] = { 'Q', 'P', 'C', '2' };
         f.write(magic, 4);
 
-        uint32_t count = static_cast<uint32_t>(std::min(saved_sessions_.size(), kMaxSavedSessions));
+        uint32_t count = static_cast<uint32_t>(std::min(st->saved_sessions.size(), kMaxSavedSessions));
         writePod(f, count);
         for (uint32_t i = 0; i < count; ++i) {
-            const auto& s = saved_sessions_[i];
+            const auto& s = st->saved_sessions[i];
             writePod(f, s.id);
             writePod(f, s.updated_at);
             writeString(f, s.model);
@@ -432,11 +457,23 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
         }
+
+        f.flush();
+        bool ok = f.good();
+        f.close();
+        if (ok) {
+            if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmp.c_str());
+            }
+        } else {
+            DeleteFileW(tmp.c_str());
+        }
     }
 
     void loadSessions() {
-        std::lock_guard<std::mutex> lock(history_mtx_);
-        saved_sessions_.clear();
+        std::lock_guard<std::mutex> lock(state_->history_mtx);
+        state_->saved_sessions.clear();
 
         std::ifstream f(getSessionsFilePath(), std::ios::binary);
         if (!f.is_open()) return;
@@ -476,21 +513,21 @@ class QuickAnswerPlugin : public IPlugin {
                 s.turns.push_back({ u != 0, std::move(txt), std::move(imgs) });
             }
             if (!ok) break;
-            if (!s.turns.empty()) saved_sessions_.push_back(std::move(s));
+            if (!s.turns.empty()) state_->saved_sessions.push_back(std::move(s));
         }
 
-        std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
-            return a.updated_at > b.updated_at;
-        });
+        std::sort(state_->saved_sessions.begin(), state_->saved_sessions.end(),
+            [](const SavedSession& a, const SavedSession& b) { return a.updated_at > b.updated_at; });
     }
 
-    void upsertSavedSession(uint64_t chatId, const std::wstring& model, const std::vector<ChatTurn>& thread) {
+    static void upsertSavedSession(const std::shared_ptr<SharedState>& st, uint64_t chatId,
+                                   const std::wstring& model, const std::vector<ChatTurn>& thread) {
         if (thread.empty()) return;
-        std::lock_guard<std::mutex> lock(history_mtx_);
+        std::lock_guard<std::mutex> lock(st->history_mtx);
 
-        int64_t now = (int64_t)std::time(nullptr);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
         bool updated = false;
-        for (auto& s : saved_sessions_) {
+        for (auto& s : st->saved_sessions) {
             if (s.id == chatId) {
                 s.updated_at = now;
                 s.model = model;
@@ -505,27 +542,27 @@ class QuickAnswerPlugin : public IPlugin {
             s.updated_at = now;
             s.model = model;
             s.turns = thread;
-            saved_sessions_.insert(saved_sessions_.begin(), std::move(s));
+            st->saved_sessions.insert(st->saved_sessions.begin(), std::move(s));
         }
 
-        std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
-            return a.updated_at > b.updated_at;
-        });
-        while (saved_sessions_.size() > kMaxSavedSessions) {
-            for (const auto& t : saved_sessions_.back().turns) {
+        std::sort(st->saved_sessions.begin(), st->saved_sessions.end(),
+            [](const SavedSession& a, const SavedSession& b) { return a.updated_at > b.updated_at; });
+        while (st->saved_sessions.size() > kMaxSavedSessions) {
+            for (const auto& t : st->saved_sessions.back().turns) {
                 for (const auto& ip : t.images) {
                     std::error_code ec;
                     std::filesystem::remove(std::filesystem::path(ip), ec);
                 }
             }
-            saved_sessions_.pop_back();
+            st->saved_sessions.pop_back();
         }
-        saveSessionsLocked();
+        saveSessionsLocked(st);
     }
 
-    void appendChatHistoryTxt(const std::wstring& model, const std::wstring& promptText,
-                              size_t userImgCount, const std::string& answerUtf8, size_t aiImgCount) {
-        std::lock_guard<std::mutex> lock(history_mtx_);
+    static void appendChatHistoryTxt(const std::shared_ptr<SharedState>& st,
+                                     const std::wstring& model, const std::wstring& promptText,
+                                     size_t userImgCount, const std::string& answerUtf8, size_t aiImgCount) {
+        std::lock_guard<std::mutex> lock(st->history_mtx);
 
         std::time_t now = std::time(nullptr);
         std::tm localTm{};
@@ -562,8 +599,8 @@ class QuickAnswerPlugin : public IPlugin {
         SavedSession found;
         bool ok = false;
         {
-            std::lock_guard<std::mutex> lock(history_mtx_);
-            for (const auto& s : saved_sessions_) {
+            std::lock_guard<std::mutex> lock(state_->history_mtx);
+            for (const auto& s : state_->saved_sessions) {
                 if (s.id == chatId) {
                     found = s;
                     ok = true;
@@ -574,9 +611,9 @@ class QuickAnswerPlugin : public IPlugin {
         if (!ok || found.turns.empty()) return;
 
         {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            active_chat_id_ = found.id;
-            turns_ = found.turns;
+            std::lock_guard<std::mutex> lock(state_->session_mtx);
+            state_->active_chat_id = found.id;
+            state_->turns = found.turns;
         }
 
         std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
@@ -588,8 +625,8 @@ class QuickAnswerPlugin : public IPlugin {
 
     void deleteSavedSession(uint64_t chatId) {
         {
-            std::lock_guard<std::mutex> lock(history_mtx_);
-            for (const auto& s : saved_sessions_) {
+            std::lock_guard<std::mutex> lock(state_->history_mtx);
+            for (const auto& s : state_->saved_sessions) {
                 if (s.id == chatId) {
                     for (const auto& t : s.turns) {
                         for (const auto& ip : t.images) {
@@ -599,12 +636,12 @@ class QuickAnswerPlugin : public IPlugin {
                     }
                 }
             }
-            saved_sessions_.erase(
-                std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
+            state_->saved_sessions.erase(
+                std::remove_if(state_->saved_sessions.begin(), state_->saved_sessions.end(),
                     [chatId](const SavedSession& s) { return s.id == chatId; }),
-                saved_sessions_.end()
+                state_->saved_sessions.end()
             );
-            saveSessionsLocked();
+            saveSessionsLocked(state_);
         }
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
@@ -690,10 +727,9 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         std::wstring model = isImageGen
-            ? (ctx_->config->gemini_image_model.empty() ? L"gemini-2.5-flash-image" : ctx_->config->gemini_image_model)
-            : (ctx_->config->gemini_model.empty() ? L"gemini-3.5-flash-lite" : ctx_->config->gemini_model);
+            ? sanitizeModelSegment(ctx_->config->gemini_image_model, L"gemini-2.5-flash-image")
+            : sanitizeModelSegment(ctx_->config->gemini_model, L"gemini-3.5-flash-lite");
 
-        // Rebuild stored text without the leading \x1C image block (images live cleanly in turn.images)
         std::wstring storedText;
         if (!quote.empty()) {
             storedText.push_back(kQuoteMark);
@@ -704,16 +740,16 @@ class QuickAnswerPlugin : public IPlugin {
             ? ((rawImages.size() == 1) ? L"Analyze this image." : L"Analyze these images.")
             : question;
 
+        auto st = state_;
         uint64_t chatId = 0;
         {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            if (active_chat_id_ == 0) {
-                active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
+            std::lock_guard<std::mutex> lock(st->session_mtx);
+            if (st->active_chat_id == 0) {
+                st->active_chat_id = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
             }
-            chatId = active_chat_id_;
+            chatId = st->active_chat_id;
         }
 
-        // Persist & resize attached images into ai_images/ so Recent Chats keep them safely
         std::vector<std::wstring> savedImages;
         ULONGLONG tick = GetTickCount64();
         auto aiImgDir = getAiImagesDir();
@@ -722,18 +758,23 @@ class QuickAnswerPlugin : public IPlugin {
                 std::to_wstring(tick) + L"_" + std::to_wstring(i) + L".jpg")).wstring();
             if (ShellUtils::prepareImageForAi(rawImages[i], dst, 1600)) {
                 savedImages.push_back(std::move(dst));
+                std::wstring lowSrc = toLower(rawImages[i]);
+                if (lowSrc.find(L"\\ai_images\\paste_") != std::wstring::npos ||
+                    lowSrc.find(L"/ai_images/paste_") != std::wstring::npos) {
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::path(rawImages[i]), ec);
+                }
             }
         }
 
         std::vector<ChatTurn> snapshot;
         {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            turns_.push_back({ true, storedText, savedImages });
-            snapshot = turns_;
+            std::lock_guard<std::mutex> lock(st->session_mtx);
+            st->turns.push_back({ true, storedText, savedImages });
+            snapshot = st->turns;
         }
 
-        // Persist the query right away so it is never lost even if the palette closes mid-request
-        upsertSavedSession(chatId, model, snapshot);
+        upsertSavedSession(st, chatId, model, snapshot);
 
         std::wstring waitLabel = isImageGen ? L"Generating image..." : L"Thinking...";
         ctx_->show_answer_card(
@@ -741,7 +782,16 @@ class QuickAnswerPlugin : public IPlugin {
             formatTranscript(snapshot, waitLabel)
         );
 
-        std::thread([this, storedText, savedImages, apiKey, model, chatId, snapshot, isImageGen]() {
+        auto showCardFn = ctx_->show_answer_card;
+        HWND mainHwnd = ctx_->main_hwnd;
+
+        std::thread([st, storedText, savedImages, apiKey, model, chatId, snapshot, isImageGen, showCardFn, mainHwnd]() {
+            auto canPostUi = [&]() -> bool {
+                return st->alive.load(std::memory_order_acquire) &&
+                       showCardFn &&
+                       (mainHwnd == nullptr || IsWindow(mainHwnd));
+            };
+
             std::wstring path = L"/v1beta/models/" + model + L":generateContent";
             std::vector<std::string> headers = {
                 "Content-Type: application/json",
@@ -766,20 +816,21 @@ class QuickAnswerPlugin : public IPlugin {
             );
 
             auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
+                if (!st->alive.load(std::memory_order_acquire)) return;
                 bool stillActive = false;
                 std::vector<ChatTurn> cur;
                 {
-                    std::lock_guard<std::mutex> lock(session_mtx_);
-                    if (active_chat_id_ == chatId) {
+                    std::lock_guard<std::mutex> lock(st->session_mtx);
+                    if (st->active_chat_id == chatId) {
                         stillActive = true;
-                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
-                            turns_.pop_back();
+                        if (!st->turns.empty() && st->turns.back().is_user && st->turns.back().text == storedText) {
+                            st->turns.pop_back();
                         }
-                        cur = turns_;
+                        cur = st->turns;
                     }
                 }
-                if (stillActive && ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+                if (stillActive && canPostUi()) {
+                    showCardFn(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
                 }
             };
 
@@ -801,7 +852,6 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            // Decode any AI-generated images to disk under ai_images/
             std::vector<std::wstring> generatedPaths;
             if (!rep.inline_images.empty()) {
                 std::error_code ec;
@@ -823,34 +873,38 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
 
-            appendChatHistoryTxt(model, storedText, savedImages.size(), rep.text, generatedPaths.size());
+            appendChatHistoryTxt(st, model, storedText, savedImages.size(), rep.text, generatedPaths.size());
             std::wstring ansW = AppConfig::fromUtf8(rep.text);
 
             bool stillActive = false;
             std::vector<ChatTurn> updated;
             {
-                std::lock_guard<std::mutex> lock(session_mtx_);
-                if (active_chat_id_ == chatId) {
+                std::lock_guard<std::mutex> lock(st->session_mtx);
+                if (st->active_chat_id == chatId) {
                     stillActive = true;
-                    turns_.push_back({ false, ansW, generatedPaths });
-                    updated = turns_;
+                    st->turns.push_back({ false, ansW, generatedPaths });
+                    updated = st->turns;
                 }
             }
 
             if (stillActive) {
-                upsertSavedSession(chatId, model, updated);
-                if (ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
+                upsertSavedSession(st, chatId, model, updated);
+                if (canPostUi()) {
+                    showCardFn(shortModelTag(model), formatTranscript(updated));
                 }
             } else {
                 std::vector<ChatTurn> bgCompleted = snapshot;
                 bgCompleted.push_back({ false, ansW, generatedPaths });
-                upsertSavedSession(chatId, model, bgCompleted);
+                upsertSavedSession(st, chatId, model, bgCompleted);
             }
         }).detach();
     }
 
 public:
+    ~QuickAnswerPlugin() override {
+        state_->alive.store(false, std::memory_order_release);
+    }
+
     std::wstring name() const override { return L"Quick Answer"; }
 
     void init(AppContext& ctx) override {
@@ -864,9 +918,9 @@ public:
     }
 
     void onPaletteHide() override {
-        std::lock_guard<std::mutex> lock(session_mtx_);
-        turns_.clear();
-        active_chat_id_ = 0;
+        std::lock_guard<std::mutex> lock(state_->session_mtx);
+        state_->turns.clear();
+        state_->active_chat_id = 0;
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -918,8 +972,8 @@ public:
         // Empty search box -> show saved recent chats right inside the palette
         std::vector<SavedSession> snap;
         {
-            std::lock_guard<std::mutex> lock(history_mtx_);
-            snap = saved_sessions_;
+            std::lock_guard<std::mutex> lock(state_->history_mtx);
+            snap = state_->saved_sessions;
         }
 
         if (snap.empty()) {

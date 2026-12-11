@@ -90,6 +90,13 @@ inline wchar_t fastLowerChar(wchar_t c) {
     return static_cast<wchar_t>(towlower(c));
 }
 
+inline bool fastIsAlnum(wchar_t c) {
+    if (c < 128) {
+        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
+    }
+    return iswalnum(c) != 0;
+}
+
 inline std::wstring toLower(std::wstring s) {
     for (auto& c : s) c = fastLowerChar(c);
     return s;
@@ -99,14 +106,14 @@ inline std::vector<std::wstring> splitWords(const std::wstring& s) {
     std::vector<std::wstring> out;
     std::wstring cur;
     for (wchar_t c : s) {
-        if (iswalnum(c)) {
+        if (fastIsAlnum(c)) {
             cur.push_back(fastLowerChar(c));
         } else if (!cur.empty()) {
-            out.push_back(cur);
+            out.push_back(std::move(cur));
             cur.clear();
         }
     }
-    if (!cur.empty()) out.push_back(cur);
+    if (!cur.empty()) out.push_back(std::move(cur));
     return out;
 }
 
@@ -115,10 +122,10 @@ inline size_t splitWordsView(std::wstring_view s, std::wstring_view* out, size_t
     size_t i = 0;
     const size_t n = s.size();
     while (i < n && count < maxOut) {
-        while (i < n && !iswalnum(s[i])) ++i;
+        while (i < n && !fastIsAlnum(s[i])) ++i;
         if (i >= n) break;
         size_t start = i;
-        while (i < n && iswalnum(s[i])) ++i;
+        while (i < n && fastIsAlnum(s[i])) ++i;
         out[count++] = s.substr(start, i - start);
     }
     return count;
@@ -181,10 +188,29 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     std::wstring_view t(tData, tLen);
 
     if (t == q) return 1000;
-    if (tLen >= qLen && t.compare(0, qLen, q) == 0) return 820 - static_cast<int>(tLen);
+    if (tLen >= qLen && t.compare(0, qLen, q) == 0) {
+        return 820 - std::min<int>(static_cast<int>(tLen), 180);
+    }
 
     size_t pos = t.find(q);
-    if (pos != std::wstring_view::npos) return 550 - static_cast<int>(pos) * 4;
+    if (pos != std::wstring_view::npos) {
+        int boundaryBonus = (pos > 0 && !fastIsAlnum(t[pos - 1])) ? 35 : 0;
+        int posPenalty = std::min<int>(static_cast<int>(pos) * 2, 240);
+        return 550 + boundaryBonus - posPenalty;
+    }
+
+    // For very long texts (e.g., multi-paragraph clipboard clips), avoid noisy single-char subsequences
+    if (tLen > 256) {
+        std::wstring_view qWords[12];
+        size_t qCnt = splitWordsView(q, qWords, 12);
+        if (qCnt > 1) {
+            for (size_t wi = 0; wi < qCnt; ++wi) {
+                if (t.find(qWords[wi]) == std::wstring_view::npos) return 0;
+            }
+            return 280;
+        }
+        return 0;
+    }
 
     if (qLen <= tLen) {
         size_t qi = 0;
@@ -195,7 +221,10 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
                 ++qi;
             }
         }
-        if (qi == qLen) return 260 + bonus - static_cast<int>(tLen);
+        if (qi == qLen) {
+            int lenPenalty = std::min<int>(static_cast<int>(tLen), 160);
+            return std::max(80, 260 + std::min(bonus, 120) - lenPenalty);
+        }
     }
 
     if (qLen >= 3) {

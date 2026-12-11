@@ -16,6 +16,7 @@
 #include "clipboard/clipboard_plugin.h"
 
 inline void registerAllPlugins(std::vector<std::unique_ptr<IPlugin>>& registry) {
+    registry.reserve(10);
     registry.push_back(std::make_unique<CalcPlugin>());
     registry.push_back(std::make_unique<AppsPlugin>());
     registry.push_back(std::make_unique<FilesPlugin>());

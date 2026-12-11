@@ -7,9 +7,11 @@
 #include <set>
 #include <fstream>
 #include <sstream>
+#include <filesystem>
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <cwctype>
 
 struct BangDef {
     std::wstring trigger;
@@ -45,6 +47,9 @@ struct ThemePreset {
 };
 
 struct AppConfig {
+    static constexpr size_t kMaxFrecencyEntries = 400;
+    static constexpr size_t kMaxHabitEntries    = 200;
+
     std::wstring ini_path;
 
     // [General]
@@ -177,26 +182,42 @@ struct AppConfig {
     }
 
     static std::wstring getExeDir() {
-        wchar_t buf[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
-        std::wstring p(buf);
-        size_t pos = p.find_last_of(L"\\/");
-        return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
+        static const std::wstring cached = []() -> std::wstring {
+            std::wstring buf(MAX_PATH, L'\0');
+            for (;;) {
+                DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+                if (len == 0) return L".";
+                if (len < buf.size() - 1) {
+                    buf.resize(len);
+                    break;
+                }
+                if (buf.size() >= 32768) {
+                    buf.resize(len);
+                    break;
+                }
+                buf.resize(buf.size() * 2);
+            }
+            size_t pos = buf.find_last_of(L"\\/");
+            return (pos == std::wstring::npos) ? L"." : buf.substr(0, pos);
+        }();
+        return cached;
     }
 
     static std::string toUtf8(const std::wstring& w) {
         if (w.empty()) return {};
-        int sz = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(sz, 0);
-        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), out.data(), sz, nullptr, nullptr);
+        int sz = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (sz <= 0) return {};
+        std::string out(static_cast<size_t>(sz), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), sz, nullptr, nullptr);
         return out;
     }
 
     static std::wstring fromUtf8(const std::string& s) {
         if (s.empty()) return {};
-        int sz = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-        std::wstring out(sz, 0);
-        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), sz);
+        int sz = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (sz <= 0) return {};
+        std::wstring out(static_cast<size_t>(sz), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), sz);
         return out;
     }
 
@@ -207,37 +228,61 @@ struct AppConfig {
         return s.substr(a, b - a + 1);
     }
 
+    static std::wstring sanitizeIniField(const std::wstring& raw, bool stripEq = false) {
+        std::wstring out;
+        out.reserve(raw.size());
+        for (wchar_t c : raw) {
+            if (c == L'\r' || c == L'\n' || c == L'\0') continue;
+            if (stripEq && c == L'=') continue;
+            out.push_back(c);
+        }
+        return out;
+    }
+
     static bool parseBool(const std::wstring& val) {
-        return (val == L"1" || val == L"true" || val == L"True" || val == L"yes");
+        std::wstring low = trim(val);
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
+        return (low == L"1" || low == L"true" || low == L"yes" || low == L"on");
+    }
+
+    static COLORREF defaultBangColor(const std::wstring& trigger) {
+        std::wstring low = trim(trigger);
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
+        if (low == L"g")   return RGB(66, 133, 244);
+        if (low == L"yt")  return RGB(239, 68, 68);
+        if (low == L"w")   return RGB(156, 163, 175);
+        if (low == L"gh")  return RGB(139, 92, 246);
+        if (low == L"ddg") return RGB(249, 115, 22);
+        return RGB(59, 130, 246);
     }
 
     bool hasDockAction(const std::wstring& action) const {
         std::wstring target = trim(action);
-        for (auto& c : target) c = (wchar_t)towlower(c);
+        for (auto& c : target) c = static_cast<wchar_t>(towlower(c));
         if (target.empty()) return false;
         for (const auto& d : dock_items) {
             std::wstring cur = trim(d.action);
-            for (auto& c : cur) c = (wchar_t)towlower(c);
+            for (auto& c : cur) c = static_cast<wchar_t>(towlower(c));
             if (cur == target) return true;
         }
         return false;
     }
 
     bool toggleDockItem(const std::wstring& label, const std::wstring& action) {
-        std::wstring target = trim(action);
+        std::wstring target = sanitizeIniField(trim(action));
         std::wstring targetLow = target;
-        for (auto& c : targetLow) c = (wchar_t)towlower(c);
+        for (auto& c : targetLow) c = static_cast<wchar_t>(towlower(c));
         if (targetLow.empty()) return false;
 
         for (auto it = dock_items.begin(); it != dock_items.end(); ++it) {
             std::wstring cur = trim(it->action);
-            for (auto& c : cur) c = (wchar_t)towlower(c);
+            for (auto& c : cur) c = static_cast<wchar_t>(towlower(c));
             if (cur == targetLow) {
                 dock_items.erase(it);
                 return false;
             }
         }
-        std::wstring cleanLbl = trim(label);
+        std::wstring cleanLbl = sanitizeIniField(trim(label));
         if (cleanLbl.size() > 26) cleanLbl = cleanLbl.substr(0, 24) + L"..";
         for (auto& c : cleanLbl) if (c == L'|') c = L'-';
         dock_items.push_back({ cleanLbl.empty() ? target : cleanLbl, target });
@@ -247,19 +292,23 @@ struct AppConfig {
     static std::wstring encryptSecret(const std::wstring& plain) {
         if (plain.empty()) return L"";
         std::string utf8 = toUtf8(plain);
-        DATA_BLOB in{ (DWORD)utf8.size(), reinterpret_cast<BYTE*>(utf8.data()) };
-        DATA_BLOB out{};
-        if (!CryptProtectData(&in, L"QuickPaletteKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
-            return L"";
+        if (utf8.empty()) return L"";
+
+        DATA_BLOB inBlob{ static_cast<DWORD>(utf8.size()), reinterpret_cast<BYTE*>(utf8.data()) };
+        DATA_BLOB outBlob{};
+        BOOL ok = CryptProtectData(&inBlob, L"QuickPaletteKey", nullptr, nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN, &outBlob);
+        SecureZeroMemory(utf8.data(), utf8.size());
+        if (!ok) return L"";
 
         static const wchar_t* hex = L"0123456789ABCDEF";
         std::wstring res;
-        res.reserve(out.cbData * 2);
-        for (DWORD i = 0; i < out.cbData; ++i) {
-            res.push_back(hex[out.pbData[i] >> 4]);
-            res.push_back(hex[out.pbData[i] & 0x0F]);
+        res.reserve(static_cast<size_t>(outBlob.cbData) * 2);
+        for (DWORD i = 0; i < outBlob.cbData; ++i) {
+            res.push_back(hex[outBlob.pbData[i] >> 4]);
+            res.push_back(hex[outBlob.pbData[i] & 0x0F]);
         }
-        LocalFree(out.pbData);
+        LocalFree(outBlob.pbData);
         return res;
     }
 
@@ -277,22 +326,26 @@ struct AppConfig {
             int hi = hexVal(hexStr[i]);
             int lo = hexVal(hexStr[i + 1]);
             if (hi < 0 || lo < 0) return L"";
-            bytes.push_back((BYTE)((hi << 4) | lo));
+            bytes.push_back(static_cast<BYTE>((hi << 4) | lo));
         }
 
-        DATA_BLOB in{ (DWORD)bytes.size(), bytes.data() };
-        DATA_BLOB out{};
-        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        DATA_BLOB inBlob{ static_cast<DWORD>(bytes.size()), bytes.data() };
+        DATA_BLOB outBlob{};
+        if (!CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob))
             return L"";
 
-        std::string utf8(reinterpret_cast<char*>(out.pbData), out.cbData);
-        LocalFree(out.pbData);
-        return fromUtf8(utf8);
+        std::string utf8(reinterpret_cast<char*>(outBlob.pbData), outBlob.cbData);
+        SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+        LocalFree(outBlob.pbData);
+
+        std::wstring plain = fromUtf8(utf8);
+        if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
+        return plain;
     }
 
     static std::wstring normalizePrefix(std::wstring q) {
         q = trim(q);
-        for (auto& c : q) c = (wchar_t)towlower(c);
+        for (auto& c : q) c = static_cast<wchar_t>(towlower(c));
         if (q.size() > 12) q = q.substr(0, 12);
         return q;
     }
@@ -305,12 +358,43 @@ struct AppConfig {
         return 1;
     }
 
+    void pruneFrecency() {
+        if (frecency.size() <= kMaxFrecencyEntries) return;
+        std::vector<std::pair<std::wstring, FrecencyEntry>> items(frecency.begin(), frecency.end());
+        long long now = static_cast<long long>(std::time(nullptr));
+        auto rank = [now](const FrecencyEntry& e) -> long long {
+            return static_cast<long long>(e.count) * calcRecencyMultiplier(e.last_used, now) * 1000LL +
+                   (e.last_used / 3600LL);
+        };
+        std::sort(items.begin(), items.end(), [&](const auto& a, const auto& b) {
+            return rank(a.second) > rank(b.second);
+        });
+        size_t keep = kMaxFrecencyEntries - 40;
+        frecency.clear();
+        for (size_t i = 0; i < std::min(keep, items.size()); ++i) {
+            frecency.emplace(std::move(items[i].first), items[i].second);
+        }
+    }
+
+    void pruneHabits() {
+        if (url_habits.size() <= kMaxHabitEntries) return;
+        std::vector<std::pair<std::wstring, int>> items(url_habits.begin(), url_habits.end());
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        size_t keep = kMaxHabitEntries - 20;
+        url_habits.clear();
+        for (size_t i = 0; i < std::min(keep, items.size()); ++i) {
+            url_habits.emplace(std::move(items[i].first), items[i].second);
+        }
+    }
+
     void recordUsage(const std::wstring& queryText, const std::wstring& itemId) {
         if (itemId.empty() || itemId == L"fallback:web" || itemId == L"calc:result" ||
             itemId == L"qa:ask" || itemId.rfind(L"qa:hist:", 0) == 0 ||
             itemId.rfind(L"cb:", 0) == 0)
             return;
-        long long now = (long long)std::time(nullptr);
+        long long now = static_cast<long long>(std::time(nullptr));
 
         auto& g = frecency[L"g|" + itemId];
         g.count++;
@@ -322,11 +406,12 @@ struct AppConfig {
             p.count++;
             p.last_used = now;
         }
+        if (frecency.size() > kMaxFrecencyEntries) pruneFrecency();
     }
 
     int getFrecencyBoost(const std::wstring& queryText, const std::wstring& itemId) const {
         if (itemId.empty()) return 0;
-        long long now = (long long)std::time(nullptr);
+        long long now = static_cast<long long>(std::time(nullptr));
         int boost = 0;
 
         auto git = frecency.find(L"g|" + itemId);
@@ -351,7 +436,13 @@ struct AppConfig {
         if (!s.empty() && s[0] == L'#') s = s.substr(1);
         if (s.size() != 6) return fallback;
         unsigned int rgb = 0;
-        if (swscanf_s(s.c_str(), L"%x", &rgb) != 1) return fallback;
+        for (wchar_t c : s) {
+            rgb <<= 4;
+            if (c >= L'0' && c <= L'9') rgb |= static_cast<unsigned int>(c - L'0');
+            else if (c >= L'A' && c <= L'F') rgb |= static_cast<unsigned int>(10 + (c - L'A'));
+            else if (c >= L'a' && c <= L'f') rgb |= static_cast<unsigned int>(10 + (c - L'a'));
+            else return fallback;
+        }
         return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
     }
 
@@ -470,7 +561,7 @@ struct AppConfig {
 
     void load() {
         ini_path = getExeDir() + L"\\config.ini";
-        std::ifstream f(ini_path);
+        std::ifstream f(std::filesystem::path(ini_path), std::ios::binary);
         if (!f.is_open()) {
             setDefaults();
             save();
@@ -489,9 +580,20 @@ struct AppConfig {
         frecency.clear();
 
         bool sawDockSection = false;
+        bool firstLine = true;
         std::string line_utf8;
         std::wstring section;
         while (std::getline(f, line_utf8)) {
+            if (firstLine) {
+                firstLine = false;
+                if (line_utf8.size() >= 3 &&
+                    static_cast<unsigned char>(line_utf8[0]) == 0xEF &&
+                    static_cast<unsigned char>(line_utf8[1]) == 0xBB &&
+                    static_cast<unsigned char>(line_utf8[2]) == 0xBF) {
+                    line_utf8.erase(0, 3);
+                }
+            }
+
             std::wstring line = trim(fromUtf8(line_utf8));
             if (line.empty() || line[0] == L';' || line[0] == L'#') continue;
             if (line.front() == L'[' && line.back() == L']') {
@@ -505,7 +607,7 @@ struct AppConfig {
             std::wstring val = trim(line.substr(eq + 1));
 
             if (section == L"General") {
-                if (key == L"hotkey") hotkey = val;
+                if (key == L"hotkey" && !val.empty()) hotkey = val;
                 else if (key == L"open_with_win_key") open_with_win_key = parseBool(val);
                 else if (key == L"run_at_startup") run_at_startup = parseBool(val);
                 else if (key == L"animations") animations = parseBool(val);
@@ -585,23 +687,21 @@ struct AppConfig {
                 if (!val.empty()) search_folders.push_back(val);
             } else if (section == L"Bangs") {
                 size_t pipe = val.find(L'|');
-                if (pipe != std::wstring::npos) {
+                if (pipe != std::wstring::npos && !key.empty()) {
                     BangDef b;
                     b.trigger = key;
                     b.label = trim(val.substr(0, pipe));
                     b.url_template = trim(val.substr(pipe + 1));
-                    if (key == L"yt") b.color = RGB(239, 68, 68);
-                    else if (key == L"w") b.color = RGB(148, 163, 184);
-                    else if (key == L"gh") b.color = RGB(139, 92, 246);
-                    else b.color = RGB(59, 130, 246);
-                    bangs.push_back(b);
+                    b.color = defaultBangColor(key);
+                    if (!b.label.empty() && !b.url_template.empty()) bangs.push_back(std::move(b));
                 }
             } else if (section == L"Commands") {
-                if (!key.empty() && !val.empty()) custom_commands.push_back({key, val});
+                if (!key.empty() && !val.empty()) custom_commands.push_back({ key, val });
             } else if (section == L"Hidden") {
                 if (!val.empty()) hidden_ids.insert(val);
             } else if (section == L"Habits") {
-                if (!key.empty()) url_habits[key] = _wtoi(val.c_str());
+                int cnt = _wtoi(val.c_str());
+                if (!key.empty() && cnt > 0) url_habits[key] = cnt;
             } else if (section == L"Frecency") {
                 size_t comma = val.find(L',');
                 if (comma != std::wstring::npos && !key.empty()) {
@@ -614,16 +714,23 @@ struct AppConfig {
         }
 
         if (!sawDockSection) setDefaultDock();
+        if (frecency.size() > kMaxFrecencyEntries) pruneFrecency();
+        if (url_habits.size() > kMaxHabitEntries) pruneHabits();
     }
 
     void save() const {
-        std::ofstream f(ini_path, std::ios::trunc);
+        std::wstring targetPath = ini_path.empty() ? (getExeDir() + L"\\config.ini") : ini_path;
+        std::wstring tmpPath = targetPath + L".tmp";
+
+        std::ofstream f(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
 
         auto bStr = [](bool v) { return v ? "true" : "false"; };
+        auto sVal = [](const std::wstring& w) { return toUtf8(sanitizeIniField(w, false)); };
+        auto sKey = [](const std::wstring& w) { return toUtf8(sanitizeIniField(w, true)); };
 
         f << "[General]\n";
-        f << "hotkey=" << toUtf8(hotkey) << "\n";
+        f << "hotkey=" << sVal(hotkey) << "\n";
         f << "open_with_win_key=" << bStr(open_with_win_key) << "\n";
         f << "run_at_startup=" << bStr(run_at_startup) << "\n";
         f << "animations=" << bStr(animations) << "\n";
@@ -635,8 +742,8 @@ struct AppConfig {
         f << "max_results=" << max_results << "\n\n";
 
         f << "[AI]\n";
-        f << "model=" << toUtf8(gemini_model) << "\n";
-        f << "image_model=" << toUtf8(gemini_image_model) << "\n";
+        f << "model=" << sVal(gemini_model) << "\n";
+        f << "image_model=" << sVal(gemini_image_model) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -664,7 +771,7 @@ struct AppConfig {
         f << "border_style=" << border_style << "\n";
         f << "padding_mode=" << padding_mode << "\n";
         f << "row_gap=" << row_gap << "\n";
-        f << "font_family=" << toUtf8(font_family) << "\n";
+        f << "font_family=" << sVal(font_family) << "\n";
         f << "font_size=" << font_size << "\n";
         f << "y_offset_percent=" << y_offset_percent << "\n";
         f << "bg_color=" << toUtf8(colorToHex(bg_color)) << "\n";
@@ -677,7 +784,7 @@ struct AppConfig {
         f << "chip_replaces_search_icon=" << bStr(chip_replaces_search_icon) << "\n";
         f << "chip_style=" << chip_style << "\n";
         f << "show_placeholder=" << bStr(show_placeholder) << "\n";
-        f << "placeholder_text=" << toUtf8(placeholder_text) << "\n";
+        f << "placeholder_text=" << sVal(placeholder_text) << "\n";
         f << "caret_style=" << caret_style << "\n";
         f << "caret_blink=" << bStr(caret_blink) << "\n";
         f << "header_divider=" << header_divider << "\n";
@@ -697,61 +804,119 @@ struct AppConfig {
 
         f << "[QuickDock]\n";
         for (size_t i = 0; i < dock_items.size(); ++i)
-            f << "btn" << (i + 1) << "=" << toUtf8(dock_items[i].label) << "|" << toUtf8(dock_items[i].action) << "\n";
+            f << "btn" << (i + 1) << "=" << sVal(dock_items[i].label) << "|" << sVal(dock_items[i].action) << "\n";
         f << "\n";
 
         f << "[IconPresets]\n";
         for (const auto& [k, v] : icon_presets)
-            f << toUtf8(k) << "=" << v << "\n";
+            f << sKey(k) << "=" << v << "\n";
         f << "\n";
 
         f << "[Folders]\n";
         for (size_t i = 0; i < search_folders.size(); ++i)
-            f << "dir" << (i + 1) << "=" << toUtf8(search_folders[i]) << "\n";
+            f << "dir" << (i + 1) << "=" << sVal(search_folders[i]) << "\n";
         f << "\n";
 
         f << "[Bangs]\n";
         for (const auto& b : bangs)
-            f << toUtf8(b.trigger) << "=" << toUtf8(b.label) << "|" << toUtf8(b.url_template) << "\n";
+            f << sKey(b.trigger) << "=" << sVal(b.label) << "|" << sVal(b.url_template) << "\n";
         f << "\n";
 
         f << "[Commands]\n";
         for (const auto& c : custom_commands)
-            f << toUtf8(c.name) << "=" << toUtf8(c.command) << "\n";
+            f << sKey(c.name) << "=" << sVal(c.command) << "\n";
         f << "\n";
 
         f << "[Hidden]\n";
         int idx = 1;
         for (const auto& h : hidden_ids)
-            f << "item" << idx++ << "=" << toUtf8(h) << "\n";
+            f << "item" << idx++ << "=" << sVal(h) << "\n";
         f << "\n";
 
         f << "[Habits]\n";
-        for (const auto& [domain, count] : url_habits)
-            f << toUtf8(domain) << "=" << count << "\n";
+        size_t habWritten = 0;
+        for (const auto& [domain, count] : url_habits) {
+            if (++habWritten > kMaxHabitEntries) break;
+            f << sKey(domain) << "=" << count << "\n";
+        }
         f << "\n";
 
         f << "[Frecency]\n";
-        for (const auto& [k, e] : frecency)
-            f << toUtf8(k) << "=" << e.count << "," << e.last_used << "\n";
+        size_t freWritten = 0;
+        for (const auto& [k, e] : frecency) {
+            if (++freWritten > kMaxFrecencyEntries) break;
+            f << sKey(k) << "=" << e.count << "," << e.last_used << "\n";
+        }
+
+        f.flush();
+        bool writeOk = f.good();
+        f.close();
+
+        if (writeOk) {
+            if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmpPath.c_str());
+            }
+        } else {
+            DeleteFileW(tmpPath.c_str());
+        }
     }
 
     bool parseHotkey(UINT& mods, UINT& vk) const {
         mods = 0;
-        vk = VK_SPACE;
+        vk = 0;
         std::wstring s = hotkey;
         std::wstringstream ss(s);
         std::wstring tok;
         while (std::getline(ss, tok, L'+')) {
             tok = trim(tok);
-            for (auto& c : tok) c = (wchar_t)towlower(c);
+            for (auto& c : tok) c = static_cast<wchar_t>(towlower(c));
+            if (tok.empty()) continue;
+
             if (tok == L"ctrl" || tok == L"control") mods |= MOD_CONTROL;
             else if (tok == L"alt") mods |= MOD_ALT;
             else if (tok == L"shift") mods |= MOD_SHIFT;
-            else if (tok == L"win") mods |= MOD_WIN;
+            else if (tok == L"win" || tok == L"super") mods |= MOD_WIN;
             else if (tok == L"space") vk = VK_SPACE;
-            else if (tok.size() == 1) vk = (UINT)towupper(tok[0]);
+            else if (tok == L"tab") vk = VK_TAB;
+            else if (tok == L"enter" || tok == L"return") vk = VK_RETURN;
+            else if (tok == L"esc" || tok == L"escape") vk = VK_ESCAPE;
+            else if (tok == L"backspace") vk = VK_BACK;
+            else if (tok == L"delete" || tok == L"del") vk = VK_DELETE;
+            else if (tok == L"insert" || tok == L"ins") vk = VK_INSERT;
+            else if (tok == L"home") vk = VK_HOME;
+            else if (tok == L"end") vk = VK_END;
+            else if (tok == L"pgup" || tok == L"pageup") vk = VK_PRIOR;
+            else if (tok == L"pgdn" || tok == L"pagedown") vk = VK_NEXT;
+            else if (tok == L"up") vk = VK_UP;
+            else if (tok == L"down") vk = VK_DOWN;
+            else if (tok == L"left") vk = VK_LEFT;
+            else if (tok == L"right") vk = VK_RIGHT;
+            else if (tok.size() >= 2 && tok[0] == L'f' && iswdigit(tok[1])) {
+                int fNum = _wtoi(tok.c_str() + 1);
+                if (fNum >= 1 && fNum <= 24) vk = static_cast<UINT>(VK_F1 + (fNum - 1));
+            } else if (tok.size() == 1) {
+                wchar_t ch = tok[0];
+                if ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9')) {
+                    vk = static_cast<UINT>(towupper(ch));
+                } else {
+                    switch (ch) {
+                    case L';':  vk = VK_OEM_1; break;
+                    case L'=':  vk = VK_OEM_PLUS; break;
+                    case L',':  vk = VK_OEM_COMMA; break;
+                    case L'-':  vk = VK_OEM_MINUS; break;
+                    case L'.':  vk = VK_OEM_PERIOD; break;
+                    case L'/':  vk = VK_OEM_2; break;
+                    case L'`':  vk = VK_OEM_3; break;
+                    case L'[':  vk = VK_OEM_4; break;
+                    case L'\\': vk = VK_OEM_5; break;
+                    case L']':  vk = VK_OEM_6; break;
+                    case L'\'': vk = VK_OEM_7; break;
+                    default: break;
+                    }
+                }
+            }
         }
-        return mods != 0;
+        return (mods != 0 && vk != 0);
     }
 };

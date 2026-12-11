@@ -3,9 +3,13 @@
 #include <winhttp.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include "config.h"
 
 namespace HttpUtils {
+
+    static constexpr size_t kMaxResponseBytes = 48u * 1024u * 1024u; // 48 MB cap (safe for multi-image Base64)
+    static constexpr size_t kMaxRequestBytes  = 64u * 1024u * 1024u;
 
     inline std::wstring sanitizeApiKey(const std::wstring& raw) {
         std::wstring clean;
@@ -18,15 +22,26 @@ namespace HttpUtils {
         return clean;
     }
 
+    inline std::wstring sanitizeHeaderLine(const std::string& rawUtf8) {
+        std::wstring w = AppConfig::fromUtf8(rawUtf8);
+        std::wstring out;
+        out.reserve(w.size());
+        for (wchar_t c : w) {
+            if (c != L'\r' && c != L'\n' && c != L'\0') out.push_back(c);
+        }
+        return out;
+    }
+
     inline std::wstring describeWinHttpError(DWORD err, const wchar_t* stage) {
-        if (err == 12007) return L"DNS failed (12007) - cannot resolve generativelanguage.googleapis.com.";
+        if (err == 12007) return L"DNS failed (12007) - cannot resolve API host.";
         if (err == 12002) return L"Connection timed out (12002) at " + std::wstring(stage) + L".";
         if (err == 12029) return L"Cannot connect (12029) - check firewall, VPN, or internet.";
         if (err == 12175) return L"TLS/SSL error (12175) - check system date/time or VPN.";
+        if (err == ERROR_FILE_TOO_LARGE) return L"Response exceeded maximum allowed size.";
         return L"Network error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
     }
 
-    // Simple, native HTTPS request with IPv6 Fast Fallback (Happy Eyeballs)
+    // Native HTTPS request with IPv6 Fast Fallback, gzip/deflate decompression, redirect lock, and OOM guard
     inline bool httpsRequest(const std::wstring& method,
                              const std::wstring& host,
                              const std::wstring& path,
@@ -40,22 +55,36 @@ namespace HttpUtils {
         static constexpr DWORD kTls12 = 0x00000800;
         static constexpr DWORD kTls13 = 0x00002000;
 
-        // Try direct connection first (avoids slow WPAD auto-proxy hangs), then system proxy if needed
-        const DWORD accessModes[2] = { WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
-
-        std::wstring winHeaders;
-        for (const auto& h : headersUtf8) {
-            winHeaders += AppConfig::fromUtf8(h) + L"\r\n";
-        }
-
         outBody.clear();
         outStatus = 0;
         outErr.clear();
 
+        if (bodyUtf8.size() > kMaxRequestBytes) {
+            outErr = L"Request payload is too large.";
+            return false;
+        }
+
+        // Direct connection first (avoids slow WPAD auto-proxy stalls); fallback to system proxy only on connect failures
+        const DWORD accessModes[2] = { WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+
+        std::wstring winHeaders;
+        for (const auto& hdr : headersUtf8) {
+            std::wstring clean = sanitizeHeaderLine(hdr);
+            if (!clean.empty()) {
+                winHeaders += clean;
+                winHeaders += L"\r\n";
+            }
+        }
+
         DWORD lastErr = 0;
         const wchar_t* stage = L"Open";
+        int recvMs = std::clamp(receiveTimeoutSec, 5, 180) * 1000;
 
         for (int attempt = 0; attempt < 2; ++attempt) {
+            outBody.clear();
+            outStatus = 0;
+            bool shouldTryProxyFallback = false;
+
             HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", accessModes[attempt],
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hSession) {
@@ -64,7 +93,6 @@ namespace HttpUtils {
                 continue;
             }
 
-            // Enable Happy Eyeballs IPv4 fallback so broken IPv6 routes don't cause 12002 timeouts
             BOOL fastFallback = TRUE;
             WinHttpSetOption(hSession, kOptionIpv6FastFallback, &fastFallback, sizeof(fastFallback));
 
@@ -73,13 +101,18 @@ namespace HttpUtils {
                 prot = kTls12;
                 WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
             }
-            WinHttpSetTimeouts(hSession, 5000, 8000, 15000, receiveTimeoutSec * 1000);
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+            DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            WinHttpSetOption(hSession, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+#endif
+            WinHttpSetTimeouts(hSession, 5000, 8000, 15000, recvMs);
 
             bool ok = false;
             HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
             if (!hConnect) {
                 lastErr = GetLastError();
                 stage = L"Connect";
+                shouldTryProxyFallback = true;
             } else {
                 HINTERNET hRequest = WinHttpOpenRequest(hConnect, method.c_str(), path.c_str(),
                     nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
@@ -87,15 +120,21 @@ namespace HttpUtils {
                     lastErr = GetLastError();
                     stage = L"OpenRequest";
                 } else {
-                    LPVOID pBody = (method == L"POST" && !bodyUtf8.empty())
-                        ? (LPVOID)bodyUtf8.data()
-                        : WINHTTP_NO_REQUEST_DATA;
-                    DWORD bodyLen = (method == L"POST") ? (DWORD)bodyUtf8.size() : 0;
+                    // Never forward API keys across unexpected redirects
+                    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
 
-                    if (!WinHttpSendRequest(hRequest, winHeaders.c_str(), (DWORD)-1L,
-                            pBody, bodyLen, bodyLen, 0)) {
+                    LPCWSTR hdrPtr = winHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : winHeaders.c_str();
+                    DWORD hdrLen   = winHeaders.empty() ? 0 : static_cast<DWORD>(winHeaders.size());
+                    LPVOID pBody   = (method == L"POST" && !bodyUtf8.empty())
+                        ? const_cast<char*>(bodyUtf8.data())
+                        : WINHTTP_NO_REQUEST_DATA;
+                    DWORD bodyLen  = (method == L"POST") ? static_cast<DWORD>(bodyUtf8.size()) : 0;
+
+                    if (!WinHttpSendRequest(hRequest, hdrPtr, hdrLen, pBody, bodyLen, bodyLen, 0)) {
                         lastErr = GetLastError();
                         stage = L"SendRequest";
+                        shouldTryProxyFallback = (lastErr == 12007 || lastErr == 12029 || lastErr == 12002);
                     } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
                         lastErr = GetLastError();
                         stage = L"ReceiveResponse";
@@ -104,15 +143,39 @@ namespace HttpUtils {
                         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
 
-                        DWORD avail = 0;
-                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                            std::string chunk(avail, '\0');
-                            DWORD read = 0;
-                            if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
-                                outBody.append(chunk.data(), read);
+                        bool readOk = true;
+                        std::vector<char> chunkBuf;
+                        for (;;) {
+                            DWORD avail = 0;
+                            if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+                                lastErr = GetLastError();
+                                stage = L"QueryData";
+                                readOk = false;
+                                break;
                             }
+                            if (avail == 0) break;
+
+                            DWORD toRead = std::min<DWORD>(avail, 64u * 1024u);
+                            if (chunkBuf.size() < toRead) chunkBuf.resize(toRead);
+
+                            DWORD bytesRead = 0;
+                            if (!WinHttpReadData(hRequest, chunkBuf.data(), toRead, &bytesRead)) {
+                                lastErr = GetLastError();
+                                stage = L"ReadData";
+                                readOk = false;
+                                break;
+                            }
+                            if (bytesRead == 0) break;
+
+                            if (outBody.size() + bytesRead > kMaxResponseBytes) {
+                                lastErr = ERROR_FILE_TOO_LARGE;
+                                stage = L"ReadData";
+                                readOk = false;
+                                break;
+                            }
+                            outBody.append(chunkBuf.data(), bytesRead);
                         }
-                        ok = true;
+                        ok = readOk;
                     }
                     WinHttpCloseHandle(hRequest);
                 }
@@ -120,8 +183,10 @@ namespace HttpUtils {
             }
             WinHttpCloseHandle(hSession);
             if (ok) return true;
+            if (!shouldTryProxyFallback) break;
         }
 
+        outBody.clear();
         outErr = describeWinHttpError(lastErr, stage);
         return false;
     }

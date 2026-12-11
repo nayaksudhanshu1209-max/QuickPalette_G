@@ -22,6 +22,7 @@
 #include "../../core/shell_utils.h"
 #include "../../core/http_utils.h"
 #include "../../core/line_icons.h"
+#include "../../core/markdown_renderer.h"
 
 class SettingsGuiPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
@@ -57,11 +58,14 @@ class SettingsGuiPlugin : public IPlugin {
     // Live draft config synced with controls & live preview (committed on Save & Apply)
     AppConfig draft_;
 
-    // Live model dropdown fetch state
-    std::shared_ptr<std::atomic<bool>> dlg_alive_;
-    std::mutex models_mtx_;
-    std::vector<std::wstring> fetched_models_;
-    std::wstring fetched_model_status_;
+    // Exit-safe live model dropdown fetch state (prevents use-after-free on exit mid-fetch)
+    struct ModelsState {
+        std::mutex mtx;
+        std::vector<std::wstring> models;
+        std::wstring status;
+        std::atomic<bool> alive{ true };
+    };
+    std::shared_ptr<ModelsState> models_state_;
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
 
@@ -254,13 +258,38 @@ class SettingsGuiPlugin : public IPlugin {
     RECT nav_rects_[7]{};
     RECT icon_preview_box_{};
 
+    static RECT getWorkAreaForWindow(HWND ref) {
+        HMONITOR mon = ref ? MonitorFromWindow(ref, MONITOR_DEFAULTTONEAREST)
+                           : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+        return RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    }
+
+    static void openInNotepadQuoted(const std::wstring& path) {
+        if (path.empty()) return;
+        std::wstring args = L"\"" + path + L"\"";
+        ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
 public:
+    ~SettingsGuiPlugin() override {
+        if (models_state_) models_state_->alive.store(false, std::memory_order_release);
+        if (dlg_ && IsWindow(dlg_)) {
+            DestroyWindow(dlg_);
+        }
+        destroyPreviewWindow();
+        destroyDlgBuffer();
+        cleanupThemeResources();
+    }
+
     std::wstring name() const override { return L"Settings GUI"; }
     void init(AppContext& ctx) override { ctx_ = &ctx; }
 
     void query(const std::wstring& text, const std::optional<ChipInfo>& active_chip,
                std::vector<SearchResult>& out) override {
-        if (active_chip.has_value() || text.empty()) return;
+        if (active_chip.has_value() || text.empty() || !ctx_ || !ctx_->config) return;
         int sc = fuzzyScore(toLower(text), L"QuickPalette Settings");
         if (sc > 0) {
             SearchResult r;
@@ -281,8 +310,10 @@ private:
     static std::wstring getEditText(HWND h) {
         if (!h) return L"";
         int len = GetWindowTextLengthW(h);
-        std::wstring s(len, L'\0');
-        GetWindowTextW(h, s.data(), len + 1);
+        if (len <= 0) return L"";
+        std::wstring s(static_cast<size_t>(len), L'\0');
+        int got = GetWindowTextW(h, s.data(), len + 1);
+        if (got >= 0 && static_cast<size_t>(got) < s.size()) s.resize(static_cast<size_t>(got));
         return s;
     }
 
@@ -307,9 +338,9 @@ private:
     }
 
     static COLORREF shadeColor(COLORREF c, int delta) {
-        int r = std::clamp((int)GetRValue(c) + delta, 0, 255);
-        int g = std::clamp((int)GetGValue(c) + delta, 0, 255);
-        int b = std::clamp((int)GetBValue(c) + delta, 0, 255);
+        int r = std::clamp(static_cast<int>(GetRValue(c)) + delta, 0, 255);
+        int g = std::clamp(static_cast<int>(GetGValue(c)) + delta, 0, 255);
+        int b = std::clamp(static_cast<int>(GetBValue(c)) + delta, 0, 255);
         return RGB(r, g, b);
     }
 
@@ -410,7 +441,7 @@ private:
     }
 
     void refreshAvailableModels(HWND h) {
-        if (!h || models_loading_) return;
+        if (!h || models_loading_ || !ctx_ || !ctx_->config) return;
 
         std::wstring apiKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         if (apiKey.empty()) apiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
@@ -420,11 +451,12 @@ private:
             return;
         }
 
+        if (!models_state_) models_state_ = std::make_shared<ModelsState>();
         models_loading_ = true;
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching available models from Gemini API...");
-        auto alive = dlg_alive_;
+        auto mState = models_state_;
 
-        std::thread([this, h, apiKey, alive]() {
+        std::thread([h, apiKey, mState]() {
             std::vector<std::string> headers = {
                 "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
             };
@@ -443,6 +475,7 @@ private:
                 statusCode,
                 netErr
             );
+            if (!mState || !mState->alive.load(std::memory_order_acquire)) return;
 
             std::vector<std::wstring> parsed;
             std::wstring msg;
@@ -457,20 +490,18 @@ private:
                 msg = L"Empty response from Gemini API (HTTP 200).";
             } else {
                 parsed = parseAvailableModels(response);
-                if (parsed.empty()) {
-                    msg = L"No generateContent models returned for this API key.";
-                } else {
-                    msg = L"Loaded " + std::to_wstring(parsed.size()) + L" available models from your API.";
-                }
+                msg = parsed.empty()
+                    ? L"No generateContent models returned for this API key."
+                    : (L"Loaded " + std::to_wstring(parsed.size()) + L" available models from your API.");
             }
 
             {
-                std::lock_guard<std::mutex> lock(models_mtx_);
-                fetched_models_ = std::move(parsed);
-                fetched_model_status_ = std::move(msg);
+                std::lock_guard<std::mutex> lock(mState->mtx);
+                mState->models = std::move(parsed);
+                mState->status = std::move(msg);
             }
 
-            if (alive && alive->load()) {
+            if (mState->alive.load(std::memory_order_acquire) && IsWindow(h)) {
                 PostMessageW(h, WM_MODELS_LOADED, 0, 0);
             }
         }).detach();
@@ -479,28 +510,29 @@ private:
     void applyLoadedModelsToCombo(HWND h) {
         models_loading_ = false;
         models_loaded_once_ = true;
+        if (!models_state_) return;
 
         std::vector<std::wstring> list;
         std::wstring status;
         {
-            std::lock_guard<std::mutex> lock(models_mtx_);
-            list = fetched_models_;
-            status = fetched_model_status_;
+            std::lock_guard<std::mutex> lock(models_state_->mtx);
+            list = models_state_->models;
+            status = models_state_->status;
         }
 
         HWND combo = GetDlgItem(h, IDC_AI_MODEL);
         if (combo && !list.empty()) {
             std::wstring current = AppConfig::trim(getEditText(combo));
-            if (current.empty()) current = ctx_->config->gemini_model;
+            if (current.empty() && ctx_ && ctx_->config) current = ctx_->config->gemini_model;
 
             SendMessageW(combo, CB_RESETCONTENT, 0, 0);
             int matchIdx = -1;
-            for (int i = 0; i < (int)list.size(); ++i) {
-                SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
-                if (list[i] == current) matchIdx = i;
+            for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(list[static_cast<size_t>(i)].c_str()));
+                if (list[static_cast<size_t>(i)] == current) matchIdx = i;
             }
             if (matchIdx >= 0) {
-                SendMessageW(combo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
+                SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(matchIdx), 0);
             } else if (!current.empty()) {
                 SetWindowTextW(combo, current.c_str());
             } else {
@@ -509,7 +541,6 @@ private:
         }
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
-
     // ==================== APP ICON STUDIO HELPERS ====================
     static std::wstring formatStudioRow(const LineIcons::CachedAppInfo& app) {
         std::wstring row = app.title + L"  [" + LineIcons::AppIconCache::presetName(app.preset);
@@ -554,7 +585,7 @@ private:
         SendMessageW(lb, LB_RESETCONTENT, 0, 0);
         for (const auto& app : studio_apps_) {
             std::wstring row = formatStudioRow(app);
-            SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)row.c_str());
+            SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
         }
         if (!studio_apps_.empty()) {
             studio_selected_ = 0;
@@ -566,25 +597,26 @@ private:
     }
 
     void updateStudioListRow(HWND h, int idx) {
-        if (idx < 0 || idx >= (int)studio_apps_.size()) return;
+        if (idx < 0 || idx >= static_cast<int>(studio_apps_.size())) return;
         HWND lb = GetDlgItem(h, IDC_ICON_LIST);
         if (!lb) return;
-        std::wstring row = formatStudioRow(studio_apps_[idx]);
+        std::wstring row = formatStudioRow(studio_apps_[static_cast<size_t>(idx)]);
         SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(lb, LB_DELETESTRING, (WPARAM)idx, 0);
-        SendMessageW(lb, LB_INSERTSTRING, (WPARAM)idx, (LPARAM)row.c_str());
-        SendMessageW(lb, LB_SETCURSEL, (WPARAM)idx, 0);
+        SendMessageW(lb, LB_DELETESTRING, static_cast<WPARAM>(idx), 0);
+        SendMessageW(lb, LB_INSERTSTRING, static_cast<WPARAM>(idx), reinterpret_cast<LPARAM>(row.c_str()));
+        SendMessageW(lb, LB_SETCURSEL, static_cast<WPARAM>(idx), 0);
         SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(lb, nullptr, FALSE);
         InvalidateRect(h, &icon_preview_box_, FALSE);
     }
 
     void applyStudioAppPreset(HWND h, int newPreset) {
-        if (studio_selected_ < 0 || studio_selected_ >= (int)studio_apps_.size()) {
+        if (!ctx_ || !ctx_->config) return;
+        if (studio_selected_ < 0 || studio_selected_ >= static_cast<int>(studio_apps_.size())) {
             setStatus(h, L"Select an app in the list first (or search for an app name).");
             return;
         }
-        auto& app = studio_apps_[studio_selected_];
+        auto& app = studio_apps_[static_cast<size_t>(studio_selected_)];
         app.preset = std::clamp(newPreset, 0, 4);
         LineIcons::AppIconCache::instance().retryAppIcon(app.title, app.shell_path, app.preset);
 
@@ -597,14 +629,15 @@ private:
     }
 
     void importCustomStudioImage(HWND h) {
-        if (studio_selected_ < 0 || studio_selected_ >= (int)studio_apps_.size()) {
+        if (!ctx_ || !ctx_->config) return;
+        if (studio_selected_ < 0 || studio_selected_ >= static_cast<int>(studio_apps_.size())) {
             setStatus(h, L"Select an app in the list first, then click Load Image...");
             return;
         }
         std::wstring imgPath = ShellUtils::pickImageFileDialog(h);
         if (imgPath.empty()) return;
 
-        auto& app = studio_apps_[studio_selected_];
+        auto& app = studio_apps_[static_cast<size_t>(studio_selected_)];
         int usePreset = (app.preset == 4) ? 0 : app.preset;
         if (LineIcons::AppIconCache::instance().importCustomImage(app.title, app.shell_path, imgPath, usePreset)) {
             app.preset = usePreset;
@@ -620,11 +653,12 @@ private:
     }
 
     void resetCustomStudioImage(HWND h) {
-        if (studio_selected_ < 0 || studio_selected_ >= (int)studio_apps_.size()) {
+        if (!ctx_ || !ctx_->config) return;
+        if (studio_selected_ < 0 || studio_selected_ >= static_cast<int>(studio_apps_.size())) {
             setStatus(h, L"Select an app in the list first.");
             return;
         }
-        auto& app = studio_apps_[studio_selected_];
+        auto& app = studio_apps_[static_cast<size_t>(studio_selected_)];
         app.preset = 0;
         app.has_custom_image = false;
         LineIcons::AppIconCache::instance().resetCustomImage(app.title, app.shell_path, 0);
@@ -652,8 +686,13 @@ private:
         if (dlg_buf_dc_ && dlg_buf_bmp_ && dlg_buf_w_ == w && dlg_buf_h_ == h) return dlg_buf_dc_;
         destroyDlgBuffer();
         dlg_buf_dc_ = CreateCompatibleDC(refDC);
+        if (!dlg_buf_dc_) return nullptr;
         dlg_buf_bmp_ = CreateCompatibleBitmap(refDC, w, h);
-        dlg_buf_old_ = (HBITMAP)SelectObject(dlg_buf_dc_, dlg_buf_bmp_);
+        if (!dlg_buf_bmp_) {
+            destroyDlgBuffer();
+            return nullptr;
+        }
+        dlg_buf_old_ = static_cast<HBITMAP>(SelectObject(dlg_buf_dc_, dlg_buf_bmp_));
         dlg_buf_w_ = w;
         dlg_buf_h_ = h;
         return dlg_buf_dc_;
@@ -678,6 +717,7 @@ private:
         HDC screenDC = GetDC(nullptr);
         prev_buf_dc_ = CreateCompatibleDC(screenDC);
         ReleaseDC(nullptr, screenDC);
+        if (!prev_buf_dc_) return false;
 
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -691,7 +731,7 @@ private:
             destroyPrevBuffer();
             return false;
         }
-        prev_buf_old_ = (HBITMAP)SelectObject(prev_buf_dc_, prev_buf_bmp_);
+        prev_buf_old_ = static_cast<HBITMAP>(SelectObject(prev_buf_dc_, prev_buf_bmp_));
         prev_buf_w_ = w;
         prev_buf_h_ = h;
         return true;
@@ -765,18 +805,18 @@ private:
 
     void syncDraftFromControls(HWND h) {
         if (!h) return;
-        draft_.anim_speed = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ANIMSPEED), TBM_GETPOS, 0, 0), 1, 10);
-        draft_.win_width = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_WIDTH), TBM_GETPOS, 0, 0), 450, 1000);
-        draft_.header_height = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_HDR_H), TBM_GETPOS, 0, 0), 42, 80);
-        draft_.row_height = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
-        draft_.row_gap = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROWGAP), TBM_GETPOS, 0, 0), 0, 8);
-        draft_.corner_radius = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_RADIUS), TBM_GETPOS, 0, 0), 0, 24);
-        draft_.item_radius = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ITEMRAD), TBM_GETPOS, 0, 0), 0, 18);
-        draft_.opacity = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_OPACITY), TBM_GETPOS, 0, 0), 140, 255);
-        draft_.y_offset_percent = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_YPOS), TBM_GETPOS, 0, 0), 0, 45);
-        draft_.font_size = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_FONTSIZE), TBM_GETPOS, 0, 0), 12, 22);
-        draft_.icon_size = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
-        draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
+        draft_.anim_speed = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_ANIMSPEED), TBM_GETPOS, 0, 0)), 1, 10);
+        draft_.win_width = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_WIDTH), TBM_GETPOS, 0, 0)), 450, 1000);
+        draft_.header_height = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_HDR_H), TBM_GETPOS, 0, 0)), 42, 80);
+        draft_.row_height = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0)), 34, 64);
+        draft_.row_gap = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_ROWGAP), TBM_GETPOS, 0, 0)), 0, 8);
+        draft_.corner_radius = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_RADIUS), TBM_GETPOS, 0, 0)), 0, 24);
+        draft_.item_radius = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_ITEMRAD), TBM_GETPOS, 0, 0)), 0, 18);
+        draft_.opacity = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_OPACITY), TBM_GETPOS, 0, 0)), 140, 255);
+        draft_.y_offset_percent = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_YPOS), TBM_GETPOS, 0, 0)), 0, 45);
+        draft_.font_size = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_FONTSIZE), TBM_GETPOS, 0, 0)), 12, 22);
+        draft_.icon_size = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0)), 12, 22);
+        draft_.chat_max_height_pct = std::clamp(static_cast<int>(SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0)), 35, 80);
 
         draft_.glass_blur = (SendMessageW(GetDlgItem(h, IDC_BLUR), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.bg_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
@@ -786,10 +826,10 @@ private:
 
         HWND ffCombo = GetDlgItem(h, IDC_FONT_FAMILY);
         if (ffCombo) {
-            int sel = (int)SendMessageW(ffCombo, CB_GETCURSEL, 0, 0);
+            int sel = static_cast<int>(SendMessageW(ffCombo, CB_GETCURSEL, 0, 0));
             if (sel >= 0) {
                 wchar_t buf[128]{};
-                if (SendMessageW(ffCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                if (SendMessageW(ffCombo, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(buf)) != CB_ERR) {
                     std::wstring picked = AppConfig::trim(buf);
                     if (!picked.empty()) draft_.font_family = picked;
                 }
@@ -834,27 +874,31 @@ private:
         ensurePreviewWindow();
         if (!preview_hwnd_) return;
 
+        RECT workRc = getWorkAreaForWindow(h);
+        int workW = std::max(360, static_cast<int>(workRc.right - workRc.left));
+        int workH = std::max(240, static_cast<int>(workRc.bottom - workRc.top));
+
         int dockExtra = (draft_.launcher_style == 1) ? 46 : 0;
         int catExtra = draft_.categorize_results ? 48 : 0;
         int rowStep = draft_.row_height + draft_.row_gap;
-        int w = draft_.win_width;
+        int w = std::min(draft_.win_width, std::max(360, workW - 16));
         int totalH = draft_.header_height + dockExtra + catExtra + (rowStep * 3) + 26;
         if (!ensurePrevBuffer(w, totalH)) return;
 
         renderPreviewToBuffer(w, totalH);
 
-        int sx = GetSystemMetrics(SM_CXSCREEN);
-        int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - w) / 2;
-        int offsetPx = (sy * std::clamp(draft_.y_offset_percent, 0, 45)) / 100;
+        int x = workRc.left + (workW - w) / 2;
+        int offsetPx = (workH * std::clamp(draft_.y_offset_percent, 0, 45)) / 100;
+        int minY = static_cast<int>(workRc.top);
+        int maxY = std::max(minY, static_cast<int>(workRc.bottom) - totalH);
         int y = (draft_.search_box_pos == 1)
-            ? std::clamp(sy - offsetPx - totalH, 0, std::max(0, sy - totalH))
-            : std::clamp(offsetPx, 0, std::max(0, sy - totalH));
+            ? std::clamp(static_cast<int>(workRc.bottom) - offsetPx - totalH, minY, maxY)
+            : std::clamp(minY + offsetPx, minY, maxY);
 
         POINT ptDst{ x, y };
         SIZE szWnd{ w, totalH };
         POINT ptSrc{ 0, 0 };
-        BLENDFUNCTION bf{ AC_SRC_OVER, 0, (BYTE)draft_.opacity, AC_SRC_ALPHA };
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, static_cast<BYTE>(draft_.opacity), AC_SRC_ALPHA };
 
         HDC screenDC = GetDC(nullptr);
         UpdateLayeredWindow(preview_hwnd_, screenDC, &ptDst, &szWnd, prev_buf_dc_, &ptSrc, 0, &bf, ULW_ALPHA);
@@ -862,7 +906,7 @@ private:
         ShowWindow(preview_hwnd_, SW_SHOWNOACTIVATE);
 
         if (autoHideMs > 0) {
-            SetTimer(h, TIMER_PREVIEW_HIDE, autoHideMs, nullptr);
+            SetTimer(h, TIMER_PREVIEW_HIDE, static_cast<UINT>(autoHideMs), nullptr);
         }
     }
 
@@ -879,10 +923,10 @@ private:
         COLORREF mutCol = draft_.effectiveMutedColor();
         BYTE bgR = GetRValue(draft_.bg_color), bgG = GetGValue(draft_.bg_color), bgB = GetBValue(draft_.bg_color);
         BYTE acR = GetRValue(draft_.accent_color), acG = GetGValue(draft_.accent_color), acB = GetBValue(draft_.accent_color);
-        float rad = std::min((float)draft_.corner_radius, (float)std::min(w, hh) * 0.48f);
+        float rad = std::min(static_cast<float>(draft_.corner_radius), static_cast<float>(std::min(w, hh)) * 0.48f);
 
         Gdiplus::GraphicsPath borderPath;
-        addRoundedRect(borderPath, 0.5f, 0.5f, (float)w - 1.0f, (float)hh - 1.0f, rad);
+        addRoundedRect(borderPath, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(hh) - 1.0f, rad);
         Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, bgR, bgG, bgB));
         g.FillPath(&bgBrush, &borderPath);
         g.SetClip(&borderPath);
@@ -892,7 +936,7 @@ private:
         Gdiplus::FontFamily fallbackFam(L"Segoe UI");
         const Gdiplus::FontFamily* pFam = reqFam.IsAvailable() ? &reqFam : &fallbackFam;
 
-        float fInput = (float)draft_.font_size;
+        float fInput = static_cast<float>(draft_.font_size);
         float fTitle = std::max(12.0f, fInput - 1.5f);
         Gdiplus::Font inputFont(pFam, fInput, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font focusFont(pFam, fInput + 3.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -909,10 +953,10 @@ private:
         int hdrH = draft_.header_height;
         bool bottomBox = (draft_.search_box_pos == 1);
         int hdrTopY = bottomBox ? std::max(0, hh - hdrH) : 0;
-        float midY = (float)hdrTopY + hdrH * 0.5f;
+        float midY = static_cast<float>(hdrTopY) + hdrH * 0.5f;
         float textY = midY - (fInput * 0.68f);
 
-        float cursorX = draft_.show_search_icon ? 50.0f : (float)(pad + 10);
+        float cursorX = draft_.show_search_icon ? 50.0f : static_cast<float>(pad + 10);
         if (draft_.show_search_icon) {
             LineIcons::draw(g, LineIcons::IconKind::Search, 20.0f, midY - 9.0f, 18.0f,
                 Gdiplus::Color(235, acR, acG, acB), 1.7f);
@@ -931,15 +975,15 @@ private:
         }
 
         if (draft_.show_settings_icon) {
-            LineIcons::draw(g, LineIcons::IconKind::Gear, (float)w - 37.0f, midY - 8.5f, 17.0f,
+            LineIcons::draw(g, LineIcons::IconKind::Gear, static_cast<float>(w) - 37.0f, midY - 8.5f, 17.0f,
                 Gdiplus::Color(200, GetRValue(mutCol), GetGValue(mutCol), GetBValue(mutCol)), 1.4f);
         }
 
         if (draft_.header_divider > 0) {
-            float divY = bottomBox ? (float)hdrTopY : (float)hdrH;
-            float inset = (draft_.header_divider == 2) ? 0.0f : (float)(pad + 4);
+            float divY = bottomBox ? static_cast<float>(hdrTopY) : static_cast<float>(hdrH);
+            float inset = (draft_.header_divider == 2) ? 0.0f : static_cast<float>(pad + 4);
             Gdiplus::Pen divPen(Gdiplus::Color(light ? 26 : 24, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
-            g.DrawLine(&divPen, inset, divY, (float)w - inset, divY);
+            g.DrawLine(&divPen, inset, divY, static_cast<float>(w) - inset, divY);
         }
 
         const wchar_t* titles[3] = { L"Microsoft Edge", L"Visual Studio Code", L"Desktop Notes.txt" };
@@ -950,28 +994,28 @@ private:
         };
 
         float rowYs[3]{};
-        float dockY = bottomBox ? 10.0f : ((float)hdrH + 10.0f);
+        float dockY = bottomBox ? 10.0f : (static_cast<float>(hdrH) + 10.0f);
         int rowH = draft_.row_height;
         int step = rowH + draft_.row_gap;
 
         if (bottomBox) {
-            float bc = (float)hdrTopY - 8.0f;
+            float bc = static_cast<float>(hdrTopY) - 8.0f;
             if (draft_.launcher_style == 1 && draft_.dock_position == 0) {
                 dockY = bc - 34.0f;
                 bc = dockY - 8.0f;
             }
             for (int i = 0; i < 3; ++i) {
-                bc -= (float)step;
+                bc -= static_cast<float>(step);
                 rowYs[i] = bc;
                 if (draft_.categorize_results && (i == 2 || std::wstring(cats[i]) != cats[i + 1])) {
                     bc -= 22.0f;
                     std::wstring cu = cats[i];
-                    for (auto& c : cu) c = (wchar_t)towupper(c);
-                    g.DrawString(cu.c_str(), -1, &catFont, Gdiplus::PointF((float)(pad + 10), bc + 3.0f), &mutBr);
+                    for (auto& c : cu) c = static_cast<wchar_t>(towupper(c));
+                    g.DrawString(cu.c_str(), -1, &catFont, Gdiplus::PointF(static_cast<float>(pad + 10), bc + 3.0f), &mutBr);
                 }
             }
         } else {
-            float y = (float)hdrH + 10.0f;
+            float y = static_cast<float>(hdrH) + 10.0f;
             if (draft_.launcher_style == 1 && draft_.dock_position == 1) {
                 dockY = y;
                 y += 42.0f;
@@ -980,13 +1024,13 @@ private:
             for (int i = 0; i < 3; ++i) {
                 if (draft_.categorize_results && lastCat != cats[i]) {
                     std::wstring cu = cats[i];
-                    for (auto& c : cu) c = (wchar_t)towupper(c);
-                    g.DrawString(cu.c_str(), -1, &catFont, Gdiplus::PointF((float)(pad + 10), y + 2.0f), &mutBr);
+                    for (auto& c : cu) c = static_cast<wchar_t>(towupper(c));
+                    g.DrawString(cu.c_str(), -1, &catFont, Gdiplus::PointF(static_cast<float>(pad + 10), y + 2.0f), &mutBr);
                     y += 22.0f;
                     lastCat = cats[i];
                 }
                 rowYs[i] = y;
-                y += (float)step;
+                y += static_cast<float>(step);
             }
             if (draft_.launcher_style == 1 && draft_.dock_position == 0) {
                 dockY = y + 2.0f;
@@ -999,7 +1043,7 @@ private:
                 LineIcons::IconKind::Sparkles, LineIcons::IconKind::Clipboard,
                 LineIcons::IconKind::Gear, LineIcons::IconKind::Lock
             };
-            float dx = (float)(pad + 4);
+            float dx = static_cast<float>(pad + 4);
             for (int i = 0; i < 4; ++i) {
                 bool iconOnly = (draft_.dock_style == 2);
                 float cw = 34.0f;
@@ -1008,7 +1052,7 @@ private:
                     g.MeasureString(dLabels[i], -1, &dockFont, Gdiplus::PointF(0, 0), &lb);
                     cw = std::round(lb.Width) + 38.0f;
                 }
-                if (dx + cw > (float)w - (float)(pad + 4)) break;
+                if (dx + cw > static_cast<float>(w - (pad + 4))) break;
                 if (draft_.dock_style != 1) {
                     Gdiplus::GraphicsPath cp;
                     addRoundedRect(cp, dx, dockY, cw, 30.0f, 15.0f);
@@ -1037,11 +1081,11 @@ private:
         rightSf.SetAlignment(Gdiplus::StringAlignmentFar);
         rightSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-        float pillRad = std::min((float)draft_.item_radius, (float)rowH * 0.45f);
-        float icSz = (float)draft_.icon_size;
+        float pillRad = std::min(static_cast<float>(draft_.item_radius), static_cast<float>(rowH) * 0.45f);
+        float icSz = static_cast<float>(draft_.icon_size);
 
         for (int i = 0; i < 3; ++i) {
-            Gdiplus::RectF rowBox((float)pad, rowYs[i], (float)(w - pad * 2), (float)rowH);
+            Gdiplus::RectF rowBox(static_cast<float>(pad), rowYs[i], static_cast<float>(w - pad * 2), static_cast<float>(rowH));
             bool sel = (i == 0);
             if (sel) {
                 Gdiplus::GraphicsPath sp;
@@ -1074,7 +1118,7 @@ private:
                     ? Gdiplus::Color(255, acR, acG, acB)
                     : (sel ? Gdiplus::Color(255, GetRValue(fgCol), GetGValue(fgCol), GetBValue(fgCol))
                            : Gdiplus::Color(200, GetRValue(mutCol), GetGValue(mutCol), GetBValue(mutCol)));
-                LineIcons::draw(g, ik, lx, rowBox.Y + ((float)rowH - icSz) * 0.5f, icSz, icCol, 1.45f);
+                LineIcons::draw(g, ik, lx, rowBox.Y + (static_cast<float>(rowH) - icSz) * 0.5f, icSz, icCol, 1.45f);
                 lx += icSz + 12.0f;
             }
 
@@ -1084,7 +1128,7 @@ private:
             float rm = (sel && draft_.show_selection_arrow) ? 32.0f : 12.0f;
             if (sel && draft_.show_selection_arrow) {
                 LineIcons::draw(g, LineIcons::IconKind::ArrowRight,
-                    rowBox.X + rowBox.Width - 26.0f, rowBox.Y + ((float)rowH - 13.0f) * 0.5f,
+                    rowBox.X + rowBox.Width - 26.0f, rowBox.Y + (static_cast<float>(rowH) - 13.0f) * 0.5f,
                     13.0f, Gdiplus::Color(225, acR, acG, acB), 1.5f);
             }
             if (draft_.show_type_labels) {
@@ -1097,12 +1141,12 @@ private:
         g.ResetClip();
         if (draft_.border_style == 1) {
             Gdiplus::GraphicsPath bp;
-            addRoundedRect(bp, 0.75f, 0.75f, (float)w - 1.5f, (float)hh - 1.5f, rad);
+            addRoundedRect(bp, 0.75f, 0.75f, static_cast<float>(w) - 1.5f, static_cast<float>(hh) - 1.5f, rad);
             Gdiplus::Pen borderPen(Gdiplus::Color(light ? 45 : 62, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255), 1.0f);
             g.DrawPath(&borderPen, &bp);
         } else if (draft_.border_style == 2) {
             Gdiplus::GraphicsPath bp;
-            addRoundedRect(bp, 0.85f, 0.85f, (float)w - 1.7f, (float)hh - 1.7f, rad);
+            addRoundedRect(bp, 0.85f, 0.85f, static_cast<float>(w) - 1.7f, static_cast<float>(hh) - 1.7f, rad);
             Gdiplus::Pen borderPen(Gdiplus::Color(135, acR, acG, acB), 1.25f);
             g.DrawPath(&borderPen, &bp);
         }
@@ -1118,8 +1162,9 @@ private:
         }
         return DefWindowProcW(h, msg, wp, lp);
     }
-// ==================== MAIN SETTINGS WINDOW ====================
+    // ==================== MAIN SETTINGS WINDOW ====================
     void openWindow() {
+        if (!ctx_ || !ctx_->config) return;
         if (dlg_ && IsWindow(dlg_)) {
             SetForegroundWindow(dlg_);
             return;
@@ -1138,12 +1183,13 @@ private:
         wc.lpszClassName = L"QuickPaletteModernSettingsClass";
         RegisterClassExW(&wc);
 
-        int sx = GetSystemMetrics(SM_CXSCREEN);
-        int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - WIN_W) / 2;
-        int y = std::max(40, (sy - WIN_H) / 2 + 20);
+        RECT workRc = getWorkAreaForWindow(ctx_->main_hwnd);
+        int workW = static_cast<int>(workRc.right - workRc.left);
+        int workH = static_cast<int>(workRc.bottom - workRc.top);
+        int x = workRc.left + std::max(0, (workW - WIN_W) / 2);
+        int y = workRc.top + std::max(16, (workH - WIN_H) / 2);
 
-        dlg_alive_ = std::make_shared<std::atomic<bool>>(true);
+        models_state_ = std::make_shared<ModelsState>();
         models_loaded_once_ = false;
         models_loading_ = false;
 
@@ -1171,7 +1217,7 @@ private:
 
         if (active_tab_ != 1 && active_tab_ != 2) hidePreviewWindow();
         if (active_tab_ == 4) populateIconList(dlg_, getEditText(GetDlgItem(dlg_, IDC_ICON_SEARCH)));
-        if (active_tab_ == 6 && !models_loaded_once_ && !ctx_->config->gemini_api_key.empty()) {
+        if (active_tab_ == 6 && !models_loaded_once_ && ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
             refreshAvailableModels(dlg_);
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1201,8 +1247,8 @@ private:
         auto addCtrl = [&](int tab, const wchar_t* cls, const wchar_t* txt, DWORD style,
                            int x, int y, int w, int ht, int id, const wchar_t* hint = nullptr, bool mono = false) {
             HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | style,
-                x, y, w, ht, h, (HMENU)(INT_PTR)id, nullptr, nullptr);
-            SendMessageW(c, WM_SETFONT, (WPARAM)(mono ? font_mono_ : font_ui_), TRUE);
+                x, y, w, ht, h, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+            SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(mono ? font_mono_ : font_ui_), TRUE);
             if (hint) addTooltip(h, c, hint);
             if (tab >= 0) tab_controls_.push_back({ tab, c });
             else ShowWindow(c, SW_SHOW);
@@ -1270,10 +1316,10 @@ private:
         // ==================== TAB 1: THEMES & LOOK ====================
         addCtrl(1, L"STATIC", L"Built-in Minimalist Themes (click any card to preview):", 0, cx, 54, cw, 18, 0);
         const auto& themes = AppConfig::getBuiltInThemes();
-        for (int i = 0; i < (int)themes.size() && i < 8; ++i) {
+        for (int i = 0; i < static_cast<int>(themes.size()) && i < 8; ++i) {
             int col = i % 4;
             int row = i / 4;
-            addCtrl(1, L"BUTTON", themes[i].name, BS_OWNERDRAW,
+            addCtrl(1, L"BUTTON", themes[static_cast<size_t>(i)].name, BS_OWNERDRAW,
                 cx + col * 168, 76 + row * 46, 160, 38, IDC_THEME_BASE + i,
                 L"Applies this minimalist color, corner radius, border, and selection preset.");
         }
@@ -1301,7 +1347,7 @@ private:
         HWND ffCombo = addCtrl(1, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL, cx + 90, 302, 185, 160, IDC_FONT_FAMILY,
             L"Typeface used for the search input, suggestions, and AI chat.");
         const wchar_t* fonts[4] = { L"Segoe UI", L"Segoe UI Variable", L"Consolas", L"Cascadia Mono" };
-        for (const wchar_t* f : fonts) SendMessageW(ffCombo, CB_ADDSTRING, 0, (LPARAM)f);
+        for (const wchar_t* f : fonts) SendMessageW(ffCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f));
         SetWindowTextW(ffCombo, draft_.font_family.c_str());
 
         addColSlider(1, rCol, 304, L"Font Size:", 12, 22, draft_.font_size, IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE,
@@ -1510,22 +1556,24 @@ private:
             L"Define custom launch commands searchable by name.", true);
 
         // ==================== TAB 6: AI & CLIPBOARD ====================
+        bool hasSavedKey = (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty());
+
         addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 52, cw, 18, 0);
         addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 72, 480, 26, IDC_API_KEY,
             L"Paste your Google AI Studio Gemini API key. Encrypted securely per Windows user.");
         addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 71, 135, 28, IDC_CLEAR_KEY,
             L"Erases your saved API key from config.ini.");
 
-        const wchar_t* keyStat = ctx_->config->gemini_api_key.empty()
-            ? L"Status: No API key saved yet"
-            : L"Status: API key saved (leave box blank to keep current key)";
+        const wchar_t* keyStat = hasSavedKey
+            ? L"Status: API key saved (leave box blank to keep current key)"
+            : L"Status: No API key saved yet";
         addCtrl(6, L"STATIC", keyStat, 0, cx, 102, cw, 18, IDC_API_STATUS);
 
         addCtrl(6, L"STATIC", L"Chat & Vision Model:", 0, cx, 124, 245, 18, 0);
         HWND combo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 144, 255, 210, IDC_AI_MODEL,
             L"Gemini model used for text Q&A and analyzing up to 5 attached images in ? mode.", true);
         if (!draft_.gemini_model.empty()) {
-            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str());
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(draft_.gemini_model.c_str()));
             SendMessageW(combo, CB_SETCURSEL, 0, 0);
         }
 
@@ -1536,9 +1584,9 @@ private:
         addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 143, 135, 28, IDC_REFRESH_MODELS,
             L"Queries Gemini API for the live list of models supported by your key.");
 
-        const wchar_t* modStat = ctx_->config->gemini_api_key.empty()
-            ? L"Enter your API key and click 'Refresh Models' to load available models."
-            : L"Click 'Refresh Models' to reload currently available models.";
+        const wchar_t* modStat = hasSavedKey
+            ? L"Click 'Refresh Models' to reload currently available models."
+            : L"Enter your API key and click 'Refresh Models' to load available models.";
         addCtrl(6, L"STATIC", modStat, 0, cx, 178, cw, 22, IDC_MODEL_STATUS);
 
         addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 212, 86, 20, 0);
@@ -1596,8 +1644,8 @@ private:
 
     void applyBuiltInTheme(HWND h, int idx) {
         const auto& themes = AppConfig::getBuiltInThemes();
-        if (idx < 0 || idx >= (int)themes.size()) return;
-        const auto& t = themes[idx];
+        if (idx < 0 || idx >= static_cast<int>(themes.size())) return;
+        const auto& t = themes[static_cast<size_t>(idx)];
 
         draft_.bg_color = t.bg_color;
         draft_.accent_color = t.accent_color;
@@ -1655,11 +1703,13 @@ private:
     }
 
     void saveFromControls(HWND h) {
+        if (!ctx_ || !ctx_->config) return;
         syncDraftFromControls(h);
         auto* cfg = ctx_->config;
 
         // Tab 0
-        draft_.hotkey = AppConfig::trim(getEditText(GetDlgItem(h, IDC_HOTKEY)));
+        std::wstring hk = AppConfig::trim(getEditText(GetDlgItem(h, IDC_HOTKEY)));
+        if (!hk.empty()) draft_.hotkey = hk;
         draft_.open_with_win_key = (SendMessageW(GetDlgItem(h, IDC_WIN_KEY), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.max_results = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_MAXRES)).c_str()), 3, 15);
         draft_.run_at_startup = (SendMessageW(GetDlgItem(h, IDC_STARTUP), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1698,12 +1748,12 @@ private:
             size_t eq = line.find(L'=');
             size_t pipe = line.find(L'|');
             if (eq != std::wstring::npos && pipe != std::wstring::npos && pipe > eq) {
-                draft_.bangs.push_back({
-                    AppConfig::trim(line.substr(0, eq)),
-                    AppConfig::trim(line.substr(eq + 1, pipe - eq - 1)),
-                    AppConfig::trim(line.substr(pipe + 1)),
-                    RGB(59, 130, 246)
-                });
+                std::wstring trig = AppConfig::trim(line.substr(0, eq));
+                std::wstring lbl  = AppConfig::trim(line.substr(eq + 1, pipe - eq - 1));
+                std::wstring tmpl = AppConfig::trim(line.substr(pipe + 1));
+                if (!trig.empty() && !lbl.empty() && !tmpl.empty()) {
+                    draft_.bangs.push_back({ trig, lbl, tmpl, AppConfig::defaultBangColor(trig) });
+                }
             }
         }
 
@@ -1713,10 +1763,11 @@ private:
             line = AppConfig::trim(line);
             size_t eq = line.find(L'=');
             if (eq != std::wstring::npos) {
-                draft_.custom_commands.push_back({
-                    AppConfig::trim(line.substr(0, eq)),
-                    AppConfig::trim(line.substr(eq + 1))
-                });
+                std::wstring cname = AppConfig::trim(line.substr(0, eq));
+                std::wstring cexec = AppConfig::trim(line.substr(eq + 1));
+                if (!cname.empty() && !cexec.empty()) {
+                    draft_.custom_commands.push_back({ cname, cexec });
+                }
             }
         }
 
@@ -1756,7 +1807,9 @@ private:
         DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
 
         if (ctx_->reload_config) ctx_->reload_config();
-        PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
+        if (ctx_->main_hwnd && IsWindow(ctx_->main_hwnd)) {
+            PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
+        }
         setStatus(h, L"Saved to config.ini & applied!");
 
         if (keyUpdated) {
@@ -1764,16 +1817,16 @@ private:
             refreshAvailableModels(h);
         }
     }
-
     // Double-buffered paint -> eliminates settings window flicker completely
     void paintWindow(HWND h, HDC hdc) {
-        RECT rc;
+        RECT rc{};
         GetClientRect(h, &rc);
         int w = rc.right - rc.left;
         int hh = rc.bottom - rc.top;
         if (w <= 0 || hh <= 0) return;
 
         HDC memDC = ensureDlgBuffer(hdc, w, hh);
+        if (!memDC) return;
 
         {
             Gdiplus::Graphics g(memDC);
@@ -1814,22 +1867,18 @@ private:
                 L"Quick-Dock", L"Icons", L"Search & Rules", L"AI & Clipboard"
             };
             static const LineIcons::IconKind tabIcons[7] = {
-                LineIcons::IconKind::Gear,
-                LineIcons::IconKind::Sliders,
-                LineIcons::IconKind::App,
-                LineIcons::IconKind::Command,
-                LineIcons::IconKind::Image,
-                LineIcons::IconKind::Folder,
+                LineIcons::IconKind::Gear, LineIcons::IconKind::Sliders, LineIcons::IconKind::App,
+                LineIcons::IconKind::Command, LineIcons::IconKind::Image, LineIcons::IconKind::Folder,
                 LineIcons::IconKind::Sparkles
             };
 
             for (int i = 0; i < 7; ++i) {
                 float y = 66.0f + i * 42.0f;
-                nav_rects_[i] = { 12, (LONG)y, SIDEBAR_W - 12, (LONG)(y + 35) };
+                nav_rects_[i] = { 12, static_cast<LONG>(y), SIDEBAR_W - 12, static_cast<LONG>(y + 35) };
                 bool sel = (i == active_tab_);
                 if (sel) {
                     Gdiplus::GraphicsPath p;
-                    addRoundedRect(p, 12.0f, y, (float)(SIDEBAR_W - 24), 35.0f, 8.0f);
+                    addRoundedRect(p, 12.0f, y, static_cast<float>(SIDEBAR_W - 24), 35.0f, 8.0f);
                     Gdiplus::SolidBrush selBr(Gdiplus::Color(45, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
                     g.FillPath(&selBr, &p);
                     Gdiplus::Pen selPen(Gdiplus::Color(85, GetRValue(acc), GetGValue(acc), GetBValue(acc)), 1.0f);
@@ -1839,13 +1888,11 @@ private:
                     sel ? Gdiplus::Color(255, GetRValue(acc), GetGValue(acc), GetBValue(acc))
                         : Gdiplus::Color(200, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.4f);
 
-                g.DrawString(tabs[i], -1, &navF, Gdiplus::PointF(44.0f, y + 8.0f),
-                    sel ? &fgBr : &mutBr);
+                g.DrawString(tabs[i], -1, &navF, Gdiplus::PointF(44.0f, y + 8.0f), sel ? &fgBr : &mutBr);
             }
 
-            g.DrawString(tabs[active_tab_], -1, &headF, Gdiplus::PointF((float)(SIDEBAR_W + 24), 16.0f), &fgBr);
+            g.DrawString(tabs[active_tab_], -1, &headF, Gdiplus::PointF(static_cast<float>(SIDEBAR_W + 24), 16.0f), &fgBr);
 
-            // Color swatches on Tab 1
             if (active_tab_ == 1) {
                 int cx = SIDEBAR_W + 24;
                 COLORREF cBg = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), bg);
@@ -1862,11 +1909,10 @@ private:
                 drawSw(cx + 464, cTx);
             }
 
-            // Live Icon Preview box on Tab 4 (App Icon Studio)
             if (active_tab_ == 4) {
-                Gdiplus::RectF box((float)icon_preview_box_.left, (float)icon_preview_box_.top,
-                    (float)(icon_preview_box_.right - icon_preview_box_.left),
-                    (float)(icon_preview_box_.bottom - icon_preview_box_.top));
+                Gdiplus::RectF box(static_cast<float>(icon_preview_box_.left), static_cast<float>(icon_preview_box_.top),
+                    static_cast<float>(icon_preview_box_.right - icon_preview_box_.left),
+                    static_cast<float>(icon_preview_box_.bottom - icon_preview_box_.top));
                 Gdiplus::GraphicsPath p;
                 addRoundedRect(p, box.X, box.Y, box.Width, box.Height, 10.0f);
                 COLORREF cardCol = shadeColor(bg, light ? -6 : 10);
@@ -1875,8 +1921,8 @@ private:
                 g.FillPath(&cb, &p);
                 g.DrawPath(&cp, &p);
 
-                if (studio_selected_ >= 0 && studio_selected_ < (int)studio_apps_.size()) {
-                    const auto& app = studio_apps_[studio_selected_];
+                if (studio_selected_ >= 0 && studio_selected_ < static_cast<int>(studio_apps_.size())) {
+                    const auto& app = studio_apps_[static_cast<size_t>(studio_selected_)];
                     Gdiplus::Color icCol = (draft_.icon_tint == 1)
                         ? Gdiplus::Color(255, GetRValue(acc), GetGValue(acc), GetBValue(acc))
                         : Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg));
@@ -1910,8 +1956,8 @@ private:
                 stSf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
                 stSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
                 g.DrawString(status_msg_.c_str(), -1, &statF,
-                    Gdiplus::RectF((float)(SIDEBAR_W + 18), (float)(hh - FOOTER_H + 19),
-                        std::max(100.0f, (float)(w - SIDEBAR_W - 470)), 22.0f), &stSf, &accBr);
+                    Gdiplus::RectF(static_cast<float>(SIDEBAR_W + 18), static_cast<float>(hh - FOOTER_H + 19),
+                        std::max(100.0f, static_cast<float>(w - SIDEBAR_W - 470)), 22.0f), &stSf, &accBr);
             }
         }
 
@@ -1985,8 +2031,13 @@ private:
         if (bw <= 0 || bh <= 0) return;
 
         HDC memDC = CreateCompatibleDC(dis->hDC);
+        if (!memDC) return;
         HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
-        HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
+        if (!memBmp) {
+            DeleteDC(memDC);
+            return;
+        }
+        HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
 
         {
             Gdiplus::Graphics g(memDC);
@@ -2002,12 +2053,12 @@ private:
             g.FillRectangle(&outerBr, 0, 0, bw, bh);
 
             if (dis->CtlID >= IDC_THEME_BASE && dis->CtlID < IDC_THEME_BASE + 8) {
-                int tIdx = (int)(dis->CtlID - IDC_THEME_BASE);
-                const auto& t = AppConfig::getBuiltInThemes()[tIdx];
+                int tIdx = static_cast<int>(dis->CtlID - IDC_THEME_BASE);
+                const auto& t = AppConfig::getBuiltInThemes()[static_cast<size_t>(tIdx)];
                 bool active = (draft_.bg_color == t.bg_color && draft_.accent_color == t.accent_color);
 
                 Gdiplus::GraphicsPath path;
-                addRoundedRect(path, 1.0f, 1.0f, (float)(bw - 2), (float)(bh - 2), 8.0f);
+                addRoundedRect(path, 1.0f, 1.0f, static_cast<float>(bw - 2), static_cast<float>(bh - 2), 8.0f);
                 Gdiplus::SolidBrush fillBr(Gdiplus::Color(255, GetRValue(t.bg_color), GetGValue(t.bg_color), GetBValue(t.bg_color)));
                 g.FillPath(&fillBr, &path);
 
@@ -2017,7 +2068,7 @@ private:
                 g.DrawPath(&borderPen, &path);
 
                 Gdiplus::SolidBrush dotBr(Gdiplus::Color(255, GetRValue(t.accent_color), GetGValue(t.accent_color), GetBValue(t.accent_color)));
-                g.FillEllipse(&dotBr, 11.0f, (float)bh * 0.5f - 5.0f, 10.0f, 10.0f);
+                g.FillEllipse(&dotBr, 11.0f, static_cast<float>(bh) * 0.5f - 5.0f, 10.0f, 10.0f);
 
                 bool tLight = ShellUtils::isLightColor(t.bg_color);
                 Gdiplus::SolidBrush txtBr(tLight ? Gdiplus::Color(255, 24, 26, 32) : Gdiplus::Color(255, 238, 242, 248));
@@ -2025,14 +2076,14 @@ private:
                 Gdiplus::Font f(&fam, 12.5f, active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
                 Gdiplus::StringFormat sf;
                 sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                g.DrawString(t.name, -1, &f, Gdiplus::RectF(27.0f, 0.0f, (float)(bw - 32), (float)bh), &sf, &txtBr);
+                g.DrawString(t.name, -1, &f, Gdiplus::RectF(27.0f, 0.0f, static_cast<float>(bw - 32), static_cast<float>(bh)), &sf, &txtBr);
             } else {
                 bool primary = (dis->CtlID == IDC_SAVE);
                 bool activeToggle = isToggleActive(dis->CtlID);
                 bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 
                 Gdiplus::GraphicsPath path;
-                addRoundedRect(path, 1.0f, 1.0f, (float)(bw - 2), (float)(bh - 2), 7.0f);
+                addRoundedRect(path, 1.0f, 1.0f, static_cast<float>(bw - 2), static_cast<float>(bh - 2), 7.0f);
 
                 if (primary) {
                     COLORREF fill = shadeColor(acc, pressed ? -25 : 0);
@@ -2062,7 +2113,7 @@ private:
                 Gdiplus::SolidBrush txtBr(primary
                     ? (ShellUtils::isLightColor(acc) ? Gdiplus::Color(255, 16, 18, 24) : Gdiplus::Color(255, 250, 252, 255))
                     : Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg)));
-                g.DrawString(text, -1, &f, Gdiplus::RectF(0.0f, 0.0f, (float)bw, (float)bh), &sf, &txtBr);
+                g.DrawString(text, -1, &f, Gdiplus::RectF(0.0f, 0.0f, static_cast<float>(bw), static_cast<float>(bh)), &sf, &txtBr);
             }
         }
 
@@ -2086,14 +2137,11 @@ private:
         case WM_CREATE:
             self->populateControls(h);
             return 0;
-
         case WM_MODELS_LOADED:
             self->applyLoadedModelsToCombo(h);
             return 0;
-
         case WM_ERASEBKGND:
             return 1;
-
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(h, &ps);
@@ -2101,7 +2149,6 @@ private:
             EndPaint(h, &ps);
             return 0;
         }
-
         case WM_HSCROLL: {
             UINT code = LOWORD(wp);
             bool previewTab = (self->active_tab_ == 1 || self->active_tab_ == 2);
@@ -2125,36 +2172,31 @@ private:
             if (self->active_tab_ == 4) InvalidateRect(h, &self->icon_preview_box_, FALSE);
             return 0;
         }
-
         case WM_TIMER:
             if (wp == TIMER_PREVIEW_HIDE) {
                 KillTimer(h, TIMER_PREVIEW_HIDE);
                 self->hidePreviewWindow();
             }
             return 0;
-
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN: {
-            HDC hdc = (HDC)wp;
+            HDC hdc = reinterpret_cast<HDC>(wp);
             SetTextColor(hdc, self->draft_.effectiveTextColor());
             SetBkColor(hdc, self->draft_.bg_color);
-            return (LRESULT)self->br_bg_;
+            return reinterpret_cast<LRESULT>(self->br_bg_);
         }
-
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
-            HDC hdc = (HDC)wp;
+            HDC hdc = reinterpret_cast<HDC>(wp);
             SetTextColor(hdc, self->draft_.effectiveTextColor());
             SetBkColor(hdc, shadeColor(self->draft_.bg_color, self->draft_.isLightTheme() ? -12 : 18));
-            return (LRESULT)self->br_input_;
+            return reinterpret_cast<LRESULT>(self->br_input_);
         }
-
         case WM_DRAWITEM:
             self->drawOwnerButton(reinterpret_cast<LPDRAWITEMSTRUCT>(lp));
             return TRUE;
-
         case WM_LBUTTONDOWN: {
-            POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
             for (int i = 0; i < 7; ++i) {
                 if (PtInRect(&self->nav_rects_[i], pt)) {
                     if (i != self->active_tab_) self->switchTab(i);
@@ -2163,7 +2205,6 @@ private:
             }
             return 0;
         }
-
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
@@ -2172,19 +2213,15 @@ private:
                 self->applyBuiltInTheme(h, id - IDC_THEME_BASE);
                 return 0;
             }
-
             if (id == IDC_ICON_LIST && code == LBN_SELCHANGE) {
-                int sel = (int)SendMessageW(GetDlgItem(h, IDC_ICON_LIST), LB_GETCURSEL, 0, 0);
-                self->studio_selected_ = sel;
+                self->studio_selected_ = static_cast<int>(SendMessageW(GetDlgItem(h, IDC_ICON_LIST), LB_GETCURSEL, 0, 0));
                 InvalidateRect(h, &self->icon_preview_box_, FALSE);
                 return 0;
             }
-
             if (id == IDC_FONT_FAMILY && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE) && self->active_tab_ == 1) {
                 self->showLivePreview(h, 1400);
                 return 0;
             }
-
             if ((id == IDC_BGCOLOR || id == IDC_ACCENT || id == IDC_TXTCOLOR) && code == EN_CHANGE && self->active_tab_ == 1) {
                 self->showLivePreview(h, 1400);
                 RECT swRc{ SIDEBAR_W + 24, 450, WIN_W - 20, 464 };
@@ -2194,23 +2231,15 @@ private:
 
             switch (id) {
             case IDC_SHOW_PREVIEW_1:
-            case IDC_SHOW_PREVIEW_2:
-                self->showLivePreview(h, 2500);
-                break;
-
-            // Tab 1 toggles
+            case IDC_SHOW_PREVIEW_2: self->showLivePreview(h, 2500); break;
             case IDC_BLUR:
-            case IDC_CUSTOM_TXT_CHK:
-                self->showLivePreview(h, 1400);
-                break;
+            case IDC_CUSTOM_TXT_CHK: self->showLivePreview(h, 1400); break;
             case IDC_BORDER_OFF:    self->draft_.border_style = 0; self->repaintButtons(h, { IDC_BORDER_OFF, IDC_BORDER_SUBTLE, IDC_BORDER_ACCENT }); self->showLivePreview(h, 1400); break;
             case IDC_BORDER_SUBTLE: self->draft_.border_style = 1; self->repaintButtons(h, { IDC_BORDER_OFF, IDC_BORDER_SUBTLE, IDC_BORDER_ACCENT }); self->showLivePreview(h, 1400); break;
             case IDC_BORDER_ACCENT: self->draft_.border_style = 2; self->repaintButtons(h, { IDC_BORDER_OFF, IDC_BORDER_SUBTLE, IDC_BORDER_ACCENT }); self->showLivePreview(h, 1400); break;
             case IDC_PAD_COMPACT:   self->draft_.padding_mode = 0; self->repaintButtons(h, { IDC_PAD_COMPACT, IDC_PAD_BALANCED, IDC_PAD_SPACIOUS }); self->showLivePreview(h, 1400); break;
             case IDC_PAD_BALANCED:  self->draft_.padding_mode = 1; self->repaintButtons(h, { IDC_PAD_COMPACT, IDC_PAD_BALANCED, IDC_PAD_SPACIOUS }); self->showLivePreview(h, 1400); break;
             case IDC_PAD_SPACIOUS:  self->draft_.padding_mode = 2; self->repaintButtons(h, { IDC_PAD_COMPACT, IDC_PAD_BALANCED, IDC_PAD_SPACIOUS }); self->showLivePreview(h, 1400); break;
-
-            // Tab 2 toggles
             case IDC_STYLE_ZEN:
                 self->draft_.launcher_style = 0;
                 SendMessageW(GetDlgItem(h, IDC_DOCK_ENABLE), BM_SETCHECK, BST_UNCHECKED, 0);
@@ -2223,13 +2252,13 @@ private:
                 self->repaintButtons(h, { IDC_STYLE_ZEN, IDC_STYLE_DOCK });
                 self->showLivePreview(h, 1400);
                 break;
-            case IDC_SEARCH_TOP: self->draft_.search_box_pos = 0; self->repaintButtons(h, { IDC_SEARCH_TOP, IDC_SEARCH_BOT }); self->showLivePreview(h, 1400); break;
-            case IDC_SEARCH_BOT: self->draft_.search_box_pos = 1; self->repaintButtons(h, { IDC_SEARCH_TOP, IDC_SEARCH_BOT }); self->showLivePreview(h, 1400); break;
-            case IDC_CAT_FLAT:   self->draft_.categorize_results = false; self->repaintButtons(h, { IDC_CAT_FLAT, IDC_CAT_GROUP }); self->showLivePreview(h, 1400); break;
-            case IDC_CAT_GROUP:  self->draft_.categorize_results = true;  self->repaintButtons(h, { IDC_CAT_FLAT, IDC_CAT_GROUP }); self->showLivePreview(h, 1400); break;
-            case IDC_DIV_NONE:   self->draft_.header_divider = 0; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
-            case IDC_DIV_SUBTLE: self->draft_.header_divider = 1; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
-            case IDC_DIV_FULL:   self->draft_.header_divider = 2; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
+            case IDC_SEARCH_TOP:  self->draft_.search_box_pos = 0; self->repaintButtons(h, { IDC_SEARCH_TOP, IDC_SEARCH_BOT }); self->showLivePreview(h, 1400); break;
+            case IDC_SEARCH_BOT:  self->draft_.search_box_pos = 1; self->repaintButtons(h, { IDC_SEARCH_TOP, IDC_SEARCH_BOT }); self->showLivePreview(h, 1400); break;
+            case IDC_CAT_FLAT:    self->draft_.categorize_results = false; self->repaintButtons(h, { IDC_CAT_FLAT, IDC_CAT_GROUP }); self->showLivePreview(h, 1400); break;
+            case IDC_CAT_GROUP:   self->draft_.categorize_results = true;  self->repaintButtons(h, { IDC_CAT_FLAT, IDC_CAT_GROUP }); self->showLivePreview(h, 1400); break;
+            case IDC_DIV_NONE:    self->draft_.header_divider = 0; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
+            case IDC_DIV_SUBTLE:  self->draft_.header_divider = 1; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
+            case IDC_DIV_FULL:    self->draft_.header_divider = 2; self->repaintButtons(h, { IDC_DIV_NONE, IDC_DIV_SUBTLE, IDC_DIV_FULL }); self->showLivePreview(h, 1400); break;
             case IDC_SEL_PILL:    self->draft_.selection_style = 0; self->repaintButtons(h, { IDC_SEL_PILL, IDC_SEL_TINT, IDC_SEL_OUTLINE, IDC_SEL_STRIPE, IDC_SEL_GLOW }); self->showLivePreview(h, 1400); break;
             case IDC_SEL_TINT:    self->draft_.selection_style = 1; self->repaintButtons(h, { IDC_SEL_PILL, IDC_SEL_TINT, IDC_SEL_OUTLINE, IDC_SEL_STRIPE, IDC_SEL_GLOW }); self->showLivePreview(h, 1400); break;
             case IDC_SEL_OUTLINE: self->draft_.selection_style = 2; self->repaintButtons(h, { IDC_SEL_PILL, IDC_SEL_TINT, IDC_SEL_OUTLINE, IDC_SEL_STRIPE, IDC_SEL_GLOW }); self->showLivePreview(h, 1400); break;
@@ -2249,11 +2278,7 @@ private:
             case IDC_SHOW_TYPELABELS:
             case IDC_SHOW_ARROW:
             case IDC_SHOW_QUICKNUMS:
-            case IDC_SHOW_PLACEHOLDER:
-                self->showLivePreview(h, 1400);
-                break;
-
-            // Tab 3 Quick-Dock
+            case IDC_SHOW_PLACEHOLDER: self->showLivePreview(h, 1400); break;
             case IDC_DOCK_ENABLE: {
                 bool on = (SendMessageW(GetDlgItem(h, IDC_DOCK_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
                 self->draft_.launcher_style = on ? 1 : 0;
@@ -2279,32 +2304,27 @@ private:
                 SetWindowTextW(GetDlgItem(h, IDC_DOCK_EDIT), txt.c_str());
                 break;
             }
-
-            // Tab 4 Icons (App Icon Studio)
             case IDC_ICON_MODE_BRAND: self->draft_.icon_mode = 0; self->repaintButtons(h, { IDC_ICON_MODE_BRAND, IDC_ICON_MODE_GEN, IDC_ICON_MODE_SIL, IDC_ICON_MODE_HIDE }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
             case IDC_ICON_MODE_GEN:   self->draft_.icon_mode = 1; self->repaintButtons(h, { IDC_ICON_MODE_BRAND, IDC_ICON_MODE_GEN, IDC_ICON_MODE_SIL, IDC_ICON_MODE_HIDE }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
             case IDC_ICON_MODE_SIL:   self->draft_.icon_mode = 2; self->repaintButtons(h, { IDC_ICON_MODE_BRAND, IDC_ICON_MODE_GEN, IDC_ICON_MODE_SIL, IDC_ICON_MODE_HIDE }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
             case IDC_ICON_MODE_HIDE:  self->draft_.icon_mode = 3; self->repaintButtons(h, { IDC_ICON_MODE_BRAND, IDC_ICON_MODE_GEN, IDC_ICON_MODE_SIL, IDC_ICON_MODE_HIDE }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
             case IDC_ICON_TINT_MONO:  self->draft_.icon_tint = 0; self->repaintButtons(h, { IDC_ICON_TINT_MONO, IDC_ICON_TINT_ACC }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
             case IDC_ICON_TINT_ACC:   self->draft_.icon_tint = 1; self->repaintButtons(h, { IDC_ICON_TINT_MONO, IDC_ICON_TINT_ACC }); InvalidateRect(h, &self->icon_preview_box_, FALSE); break;
-            case IDC_ICON_FIND_BTN:
-                self->populateIconList(h, getEditText(GetDlgItem(h, IDC_ICON_SEARCH)));
-                break;
-            case IDC_ICON_CACHED_BTN:
-                SetWindowTextW(GetDlgItem(h, IDC_ICON_SEARCH), L"");
-                self->populateIconList(h, L"");
-                break;
+            case IDC_ICON_FIND_BTN:   self->populateIconList(h, getEditText(GetDlgItem(h, IDC_ICON_SEARCH))); break;
+            case IDC_ICON_CACHED_BTN: SetWindowTextW(GetDlgItem(h, IDC_ICON_SEARCH), L""); self->populateIconList(h, L""); break;
             case IDC_ICON_CLEAR_BTN:
                 LineIcons::AppIconCache::instance().clearAll();
                 self->draft_.icon_presets.clear();
-                self->ctx_->config->icon_presets.clear();
-                self->ctx_->config->save();
+                if (self->ctx_ && self->ctx_->config) {
+                    self->ctx_->config->icon_presets.clear();
+                    self->ctx_->config->save();
+                }
                 self->populateIconList(h, L"");
                 self->setStatus(h, L"Icon cache cleared. Icons will regenerate lazily on next use.");
                 break;
             case IDC_ICON_RETRY_BTN:
-                if (self->studio_selected_ >= 0 && self->studio_selected_ < (int)self->studio_apps_.size()) {
-                    int nextP = (self->studio_apps_[self->studio_selected_].preset + 1) % 5;
+                if (self->studio_selected_ >= 0 && self->studio_selected_ < static_cast<int>(self->studio_apps_.size())) {
+                    int nextP = (self->studio_apps_[static_cast<size_t>(self->studio_selected_)].preset + 1) % 5;
                     self->applyStudioAppPreset(h, nextP);
                 } else {
                     self->setStatus(h, L"Select an app in the list first to retry its line-art icon.");
@@ -2317,8 +2337,6 @@ private:
             case IDC_ICON_PRESET_4:      self->applyStudioAppPreset(h, 4); break;
             case IDC_ICON_IMPORT_BTN:    self->importCustomStudioImage(h); break;
             case IDC_ICON_RESET_IMG_BTN: self->resetCustomStudioImage(h); break;
-
-            // Tab 6 AI & Clipboard
             case IDC_AI_POS_BOT:    self->draft_.ai_input_pos = 1; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_AI_POS_TOP:    self->draft_.ai_input_pos = 0; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_CHAT_PILL:     self->draft_.chat_style = 0; self->repaintButtons(h, { IDC_CHAT_PILL, IDC_CHAT_HAIRLINE, IDC_CHAT_INDENT }); break;
@@ -2332,85 +2350,83 @@ private:
             case IDC_SPACE_COMPACT: self->draft_.chat_line_spacing = 0; self->repaintButtons(h, { IDC_SPACE_COMPACT, IDC_SPACE_COMFY, IDC_SPACE_AIRY }); break;
             case IDC_SPACE_COMFY:   self->draft_.chat_line_spacing = 1; self->repaintButtons(h, { IDC_SPACE_COMPACT, IDC_SPACE_COMFY, IDC_SPACE_AIRY }); break;
             case IDC_SPACE_AIRY:    self->draft_.chat_line_spacing = 2; self->repaintButtons(h, { IDC_SPACE_COMPACT, IDC_SPACE_COMFY, IDC_SPACE_AIRY }); break;
-
             case IDC_CLEAR_KEY:
-                self->ctx_->config->gemini_api_key.clear();
+                if (self->ctx_ && self->ctx_->config) {
+                    self->ctx_->config->gemini_api_key.clear();
+                    self->ctx_->config->save();
+                }
                 self->draft_.gemini_api_key.clear();
-                self->ctx_->config->save();
                 self->models_loaded_once_ = false;
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
                 SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: No API key saved yet");
                 SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter your API key and click 'Refresh Models' to load available models.");
                 self->setStatus(h, L"Saved API key cleared.");
                 break;
-
             case IDC_REFRESH_MODELS:
                 self->refreshAvailableModels(h);
                 break;
-
             case IDC_OPEN_HISTORY: {
                 std::wstring histPath = getHistoryPath();
                 std::error_code ec;
                 if (!std::filesystem::exists(std::filesystem::path(histPath), ec)) {
                     std::ofstream createF(std::filesystem::path(histPath), std::ios::app);
                 }
-                ShellExecuteW(nullptr, L"open", L"notepad.exe", histPath.c_str(), nullptr, SW_SHOWNORMAL);
+                openInNotepadQuoted(histPath);
                 break;
             }
-
             case IDC_CLEAR_HISTORY: {
                 std::ofstream clearF(std::filesystem::path(getHistoryPath()), std::ios::trunc);
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
                 std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
-                if (self->ctx_->reload_config) self->ctx_->reload_config();
+                QpMarkdown::ImageCache::instance().clear();
+                if (self->ctx_ && self->ctx_->reload_config) self->ctx_->reload_config();
                 self->setStatus(h, L"AI chat history, recent chats & AI images cleared.");
                 break;
             }
-
             case IDC_CB_CLEAR: {
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::path(getClipboardPath()), ec);
                 std::filesystem::remove_all(std::filesystem::path(getClipboardImagesDirPath()), ec);
-                if (self->ctx_->reload_config) self->ctx_->reload_config();
+                QpMarkdown::ImageCache::instance().clear();
+                if (self->ctx_ && self->ctx_->reload_config) self->ctx_->reload_config();
                 self->setStatus(h, L"Clipboard history & saved images cleared.");
                 break;
             }
-
-            // General / Rules / Footer
             case IDC_ADD_FOLDER:
                 self->browseAndAddFolder(h);
                 break;
-
             case IDC_UNHIDE:
-                self->ctx_->config->hidden_ids.clear();
+                if (self->ctx_ && self->ctx_->config) {
+                    self->ctx_->config->hidden_ids.clear();
+                    self->ctx_->config->save();
+                }
                 self->draft_.hidden_ids.clear();
-                self->ctx_->config->save();
                 self->setStatus(h, L"All hidden items restored.");
                 break;
-
             case IDC_SAVE:
                 self->saveFromControls(h);
                 break;
-
             case IDC_OPEN_INI:
-                ShellExecuteW(nullptr, L"open", L"notepad.exe", self->ctx_->config->ini_path.c_str(), nullptr, SW_SHOWNORMAL);
+                if (self->ctx_ && self->ctx_->config) openInNotepadQuoted(self->ctx_->config->ini_path);
                 break;
-
             case IDC_RESET:
-                self->ctx_->config->setDefaults();
-                self->ctx_->config->save();
-                if (self->ctx_->reload_config) self->ctx_->reload_config();
-                PostMessageW(self->ctx_->main_hwnd, WM_APP + 2, 0, 0);
+                if (self->ctx_ && self->ctx_->config) {
+                    self->ctx_->config->setDefaults();
+                    self->ctx_->config->save();
+                    if (self->ctx_->reload_config) self->ctx_->reload_config();
+                    if (self->ctx_->main_hwnd && IsWindow(self->ctx_->main_hwnd)) {
+                        PostMessageW(self->ctx_->main_hwnd, WM_APP + 2, 0, 0);
+                    }
+                }
                 DestroyWindow(h);
                 self->openWindow();
                 break;
             }
             return 0;
         }
-
         case WM_DESTROY:
-            if (self->dlg_alive_) self->dlg_alive_->store(false);
+            if (self->models_state_) self->models_state_->alive.store(false, std::memory_order_release);
             KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->destroyDlgBuffer();

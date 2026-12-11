@@ -8,6 +8,7 @@
 #include <gdiplus.h>
 #include <wincrypt.h>
 #include <uiautomation.h>
+#include <memory>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -21,6 +22,9 @@
 #include "config.h"
 
 namespace ShellUtils {
+
+    static constexpr int    kMaxClipboardImgDim   = 16384;
+    static constexpr size_t kMaxClipboardImgBytes = 256u * 1024u * 1024u;
 
     inline bool isLightColor(COLORREF c) {
         double luma = 0.299 * GetRValue(c) + 0.587 * GetGValue(c) + 0.114 * GetBValue(c);
@@ -37,6 +41,15 @@ namespace ShellUtils {
         if (path.empty()) return false;
         DWORD attrs = GetFileAttributesW(path.c_str());
         return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    }
+
+    // Retries OpenClipboard briefly to survive short locks held by Snipping Tool, browsers, or Office
+    inline bool openClipboardRetry(HWND hwnd, int maxAttempts = 4) {
+        for (int i = 0; i < maxAttempts; ++i) {
+            if (OpenClipboard(hwnd)) return true;
+            if (i + 1 < maxAttempts) Sleep(8);
+        }
+        return false;
     }
 
     inline void preparePerPixelLayeredWindow(HWND hwnd) {
@@ -69,7 +82,9 @@ namespace ShellUtils {
     inline void applyRoundedRegion(HWND hwnd, int w, int h, int radius, bool redraw = false) {
         if (radius > 0) {
             HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-            SetWindowRgn(hwnd, rgn, redraw ? TRUE : FALSE);
+            if (rgn && SetWindowRgn(hwnd, rgn, redraw ? TRUE : FALSE) == 0) {
+                DeleteObject(rgn);
+            }
         } else {
             SetWindowRgn(hwnd, nullptr, redraw ? TRUE : FALSE);
         }
@@ -81,7 +96,7 @@ namespace ShellUtils {
 
     // ==================== BASE64 & IMAGE HELPERS ====================
     inline std::string base64Encode(const uint8_t* data, size_t len) {
-        if (!data || len == 0) return {};
+        if (!data || len == 0 || len > kMaxClipboardImgBytes) return {};
         DWORD outLen = 0;
         if (!CryptBinaryToStringA(data, static_cast<DWORD>(len),
                 CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &outLen) || outLen == 0)
@@ -97,7 +112,7 @@ namespace ShellUtils {
 
     inline bool base64Decode(const std::string& b64, std::vector<uint8_t>& out) {
         out.clear();
-        if (b64.empty()) return false;
+        if (b64.empty() || b64.size() > 64u * 1024u * 1024u) return false;
         DWORD outLen = 0;
         if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()),
                 CRYPT_STRING_BASE64, nullptr, &outLen, nullptr, nullptr) || outLen == 0)
@@ -113,18 +128,38 @@ namespace ShellUtils {
     }
 
     inline bool getImageEncoderClsid(const wchar_t* mimeType, CLSID& outClsid) {
-        UINT num = 0, size = 0;
-        if (Gdiplus::GetImageEncodersSize(&num, &size) != Gdiplus::Ok || size == 0) return false;
-        std::vector<uint8_t> buf(size);
-        auto* pInfo = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
-        if (Gdiplus::GetImageEncoders(num, size, pInfo) != Gdiplus::Ok) return false;
-        for (UINT i = 0; i < num; ++i) {
-            if (pInfo[i].MimeType && wcscmp(pInfo[i].MimeType, mimeType) == 0) {
-                outClsid = pInfo[i].Clsid;
-                return true;
+        if (!mimeType) return false;
+
+        auto lookupUncached = [](const wchar_t* mime, CLSID& clsid) -> bool {
+            UINT num = 0, size = 0;
+            if (Gdiplus::GetImageEncodersSize(&num, &size) != Gdiplus::Ok || size == 0) return false;
+            std::vector<uint8_t> buf(size);
+            auto* pInfo = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+            if (Gdiplus::GetImageEncoders(num, size, pInfo) != Gdiplus::Ok) return false;
+            for (UINT i = 0; i < num; ++i) {
+                if (pInfo[i].MimeType && wcscmp(pInfo[i].MimeType, mime) == 0) {
+                    clsid = pInfo[i].Clsid;
+                    return true;
+                }
             }
+            return false;
+        };
+
+        if (wcscmp(mimeType, L"image/png") == 0) {
+            static bool s_init = false, s_ok = false;
+            static CLSID s_clsid{};
+            if (!s_init) { s_ok = lookupUncached(L"image/png", s_clsid); s_init = true; }
+            if (s_ok) outClsid = s_clsid;
+            return s_ok;
         }
-        return false;
+        if (wcscmp(mimeType, L"image/jpeg") == 0) {
+            static bool s_init = false, s_ok = false;
+            static CLSID s_clsid{};
+            if (!s_init) { s_ok = lookupUncached(L"image/jpeg", s_clsid); s_init = true; }
+            if (s_ok) outClsid = s_clsid;
+            return s_ok;
+        }
+        return lookupUncached(mimeType, outClsid);
     }
 
     inline uint64_t computeBitmapVisualHash(Gdiplus::Bitmap& bmp) {
@@ -172,14 +207,14 @@ namespace ShellUtils {
         std::vector<uint8_t> rawPng;
         std::unique_ptr<Gdiplus::Bitmap> bmp;
 
-        if (!OpenClipboard(hwnd)) return false;
+        if (!openClipboardRetry(hwnd)) return false;
 
         if (cfPng != 0 && IsClipboardFormatAvailable(cfPng)) {
             HANDLE hPng = GetClipboardData(cfPng);
             if (hPng) {
                 SIZE_T sz = GlobalSize(hPng);
                 const void* ptr = GlobalLock(hPng);
-                if (ptr && sz > 16 && sz <= 50 * 1024 * 1024) {
+                if (ptr && sz > 16 && sz <= 50u * 1024u * 1024u) {
                     rawPng.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
                 }
                 if (ptr) GlobalUnlock(hPng);
@@ -189,18 +224,26 @@ namespace ShellUtils {
         if (rawPng.empty() && IsClipboardFormatAvailable(CF_DIB)) {
             HANDLE hDib = GetClipboardData(CF_DIB);
             if (hDib) {
+                SIZE_T dibSz = GlobalSize(hDib);
                 const auto* bih = static_cast<const BITMAPINFOHEADER*>(GlobalLock(hDib));
-                if (bih && bih->biWidth > 0 && bih->biHeight != 0) {
+                if (bih && dibSz >= sizeof(BITMAPINFOHEADER) &&
+                    bih->biSize >= sizeof(BITMAPINFOHEADER) &&
+                    bih->biWidth > 0 && bih->biWidth <= kMaxClipboardImgDim &&
+                    bih->biHeight != 0 && std::abs(bih->biHeight) <= kMaxClipboardImgDim) {
                     size_t paletteBytes = 0;
                     if (bih->biBitCount <= 8) {
-                        DWORD colors = bih->biClrUsed ? bih->biClrUsed : (1u << bih->biBitCount);
-                        paletteBytes = colors * sizeof(RGBQUAD);
+                        DWORD colors = bih->biClrUsed ? std::min<DWORD>(bih->biClrUsed, 256u) : (1u << bih->biBitCount);
+                        paletteBytes = static_cast<size_t>(colors) * sizeof(RGBQUAD);
                     } else if (bih->biCompression == BI_BITFIELDS && bih->biSize == sizeof(BITMAPINFOHEADER)) {
-                        paletteBytes = 3 * sizeof(DWORD);
+                        paletteBytes = 3u * sizeof(DWORD);
                     }
-                    const uint8_t* bits = reinterpret_cast<const uint8_t*>(bih) + bih->biSize + paletteBytes;
-                    bmp.reset(Gdiplus::Bitmap::FromBITMAPINFO(reinterpret_cast<const BITMAPINFO*>(bih), const_cast<uint8_t*>(bits)));
-                    if (bmp && bmp->GetLastStatus() != Gdiplus::Ok) bmp.reset();
+                    size_t headerOffset = static_cast<size_t>(bih->biSize) + paletteBytes;
+                    if (headerOffset < dibSz) {
+                        const uint8_t* bits = reinterpret_cast<const uint8_t*>(bih) + headerOffset;
+                        bmp.reset(Gdiplus::Bitmap::FromBITMAPINFO(
+                            reinterpret_cast<const BITMAPINFO*>(bih), const_cast<uint8_t*>(bits)));
+                        if (bmp && bmp->GetLastStatus() != Gdiplus::Ok) bmp.reset();
+                    }
                 }
                 if (bih) GlobalUnlock(hDib);
             }
@@ -223,10 +266,18 @@ namespace ShellUtils {
             std::ofstream f(std::filesystem::path(outPngPath), std::ios::binary | std::ios::trunc);
             if (!f.is_open()) return false;
             f.write(reinterpret_cast<const char*>(rawPng.data()), static_cast<std::streamsize>(rawPng.size()));
+            bool writeOk = f.good();
             f.close();
+            if (!writeOk) {
+                std::filesystem::remove(std::filesystem::path(outPngPath), ec);
+                return false;
+            }
 
             Gdiplus::Bitmap checkBmp(outPngPath.c_str());
-            if (checkBmp.GetLastStatus() != Gdiplus::Ok || checkBmp.GetWidth() == 0 || checkBmp.GetHeight() == 0) {
+            if (checkBmp.GetLastStatus() != Gdiplus::Ok ||
+                checkBmp.GetWidth() == 0 || checkBmp.GetHeight() == 0 ||
+                checkBmp.GetWidth() > static_cast<UINT>(kMaxClipboardImgDim) ||
+                checkBmp.GetHeight() > static_cast<UINT>(kMaxClipboardImgDim)) {
                 std::filesystem::remove(std::filesystem::path(outPngPath), ec);
                 return false;
             }
@@ -257,18 +308,20 @@ namespace ShellUtils {
 
         int w = static_cast<int>(srcBmp.GetWidth());
         int h = static_cast<int>(srcBmp.GetHeight());
+        if (w > kMaxClipboardImgDim || h > kMaxClipboardImgDim) return false;
+
+        size_t rowBytes = static_cast<size_t>(w) * 4u;
+        size_t imgBytes = rowBytes * static_cast<size_t>(h);
+        if (imgBytes == 0 || imgBytes > kMaxClipboardImgBytes) return false;
+
         if (outHash) *outHash = computeBitmapVisualHash(srcBmp);
 
-        // Lock 32bpp ARGB and pack into a standard bottom-up 32bpp CF_DIB
         Gdiplus::Rect lockRc(0, 0, w, h);
         Gdiplus::BitmapData bd{};
         if (srcBmp.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok)
             return false;
 
-        size_t rowBytes = static_cast<size_t>(w) * 4;
-        size_t imgBytes = rowBytes * static_cast<size_t>(h);
         size_t dibBytes = sizeof(BITMAPINFOHEADER) + imgBytes;
-
         HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dibBytes);
         if (!hDib) {
             srcBmp.UnlockBits(&bd);
@@ -276,6 +329,12 @@ namespace ShellUtils {
         }
 
         uint8_t* dibPtr = static_cast<uint8_t*>(GlobalLock(hDib));
+        if (!dibPtr) {
+            GlobalFree(hDib);
+            srcBmp.UnlockBits(&bd);
+            return false;
+        }
+
         BITMAPINFOHEADER* bih = reinterpret_cast<BITMAPINFOHEADER*>(dibPtr);
         memset(bih, 0, sizeof(BITMAPINFOHEADER));
         bih->biSize = sizeof(BITMAPINFOHEADER);
@@ -298,10 +357,10 @@ namespace ShellUtils {
         GlobalUnlock(hDib);
         srcBmp.UnlockBits(&bd);
 
-        // Also provide native PNG stream if source file is PNG (preserves transparency in browsers/Discord/etc.)
+        // Also provide native PNG stream when source is PNG (preserves transparency in browsers/Discord/etc.)
         HGLOBAL hPng = nullptr;
         std::wstring low = imgPath;
-        for (auto& c : low) c = (wchar_t)towlower(c);
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
         if (low.size() > 4 && low.substr(low.size() - 4) == L".png") {
             std::ifstream pf(std::filesystem::path(imgPath), std::ios::binary | std::ios::ate);
             if (pf.is_open()) {
@@ -310,29 +369,39 @@ namespace ShellUtils {
                     pf.seekg(0);
                     hPng = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(fsz));
                     if (hPng) {
-                        pf.read(static_cast<char*>(GlobalLock(hPng)), fsz);
-                        GlobalUnlock(hPng);
+                        char* pngPtr = static_cast<char*>(GlobalLock(hPng));
+                        bool readOk = false;
+                        if (pngPtr) {
+                            pf.read(pngPtr, fsz);
+                            readOk = static_cast<bool>(pf);
+                            GlobalUnlock(hPng);
+                        }
+                        if (!readOk) {
+                            GlobalFree(hPng);
+                            hPng = nullptr;
+                        }
                     }
                 }
             }
         }
 
-        if (!OpenClipboard(hwnd)) {
+        if (!openClipboardRetry(hwnd)) {
             GlobalFree(hDib);
             if (hPng) GlobalFree(hPng);
             return false;
         }
         EmptyClipboard();
-        if (!SetClipboardData(CF_DIB, hDib)) GlobalFree(hDib);
+        bool pastedOk = (SetClipboardData(CF_DIB, hDib) != nullptr);
+        if (!pastedOk) GlobalFree(hDib);
         if (hPng) {
             static UINT cfPng = RegisterClipboardFormatW(L"PNG");
             if (cfPng == 0 || !SetClipboardData(cfPng, hPng)) GlobalFree(hPng);
         }
         CloseClipboard();
-        return true;
+        return pastedOk;
     }
 
-    // Prepares an image for Gemini upload (downscales only if larger than maxDim, saves compact JPEG/PNG)
+    // Prepares an image for Gemini upload (downscales only if larger than maxDim, saves compact JPEG)
     inline bool prepareImageForAi(const std::wstring& srcPath, const std::wstring& dstPath, int maxDim = 1600) {
         if (!isRealFilePath(srcPath)) return false;
         Gdiplus::Bitmap src(srcPath.c_str());
@@ -356,6 +425,7 @@ namespace ShellUtils {
             Gdiplus::Graphics g(&outBmp);
             g.Clear(Gdiplus::Color(255, 255, 255, 255));
             g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             g.DrawImage(&src, 0, 0, dw, dh);
         }
 
@@ -378,6 +448,10 @@ namespace ShellUtils {
         std::wstring result;
         IFileOpenDialog* pDlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pDlg))) && pDlg) {
+            DWORD opts = 0;
+            if (SUCCEEDED(pDlg->GetOptions(&opts))) {
+                pDlg->SetOptions(opts | FOS_FILEMUSTEXIST);
+            }
             COMDLG_FILTERSPEC filters[] = {
                 { L"Image Files (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.webp)", L"*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.webp" },
                 { L"All Files (*.*)", L"*.*" }
@@ -443,7 +517,6 @@ namespace ShellUtils {
     inline bool isTextInputFocused(HWND targetHwnd) {
         if (!targetHwnd || !IsWindow(targetHwnd)) return false;
 
-        // Ignore Desktop / Shell / Taskbar
         wchar_t cls[64]{};
         if (GetClassNameW(targetHwnd, cls, 64)) {
             if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
@@ -472,7 +545,8 @@ namespace ShellUtils {
         static bool s_uiaTried = false;
         if (!s_uiaTried) {
             s_uiaTried = true;
-            CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIidIUIAutomation, reinterpret_cast<void**>(&s_uia));
+            CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIidIUIAutomation,
+                reinterpret_cast<void**>(&s_uia));
         }
         if (!s_uia) return false;
 
@@ -488,7 +562,8 @@ namespace ShellUtils {
                 if (SUCCEEDED(pFocus->GetCurrentPattern(UIA_ValuePatternId, &pUnk)) && pUnk) {
                     IUIAutomationValuePattern* pVal = nullptr;
                     int res = -1;
-                    if (SUCCEEDED(pUnk->QueryInterface(__uuidof(IUIAutomationValuePattern), reinterpret_cast<void**>(&pVal))) && pVal) {
+                    if (SUCCEEDED(pUnk->QueryInterface(__uuidof(IUIAutomationValuePattern),
+                            reinterpret_cast<void**>(&pVal))) && pVal) {
                         BOOL ro = FALSE;
                         if (SUCCEEDED(pVal->get_CurrentIsReadOnly(&ro))) {
                             res = ro ? 0 : 1;
@@ -502,8 +577,7 @@ namespace ShellUtils {
             };
 
             if (ct == UIA_EditControlTypeId) {
-                int vw = checkWritableValue();
-                editable = (vw != 0);
+                editable = (checkWritableValue() != 0);
             } else if (ct == UIA_ComboBoxControlTypeId) {
                 editable = (checkWritableValue() == 1);
             } else if (ct == UIA_DocumentControlTypeId) {
@@ -528,12 +602,20 @@ namespace ShellUtils {
         if (RegOpenKeyExW(HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
             if (enable) {
-                wchar_t exe[MAX_PATH]{};
-                GetModuleFileNameW(nullptr, exe, MAX_PATH);
-                std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --silent";
-                RegSetValueExW(hKey, L"QuickPalette", 0, REG_SZ,
-                    reinterpret_cast<const BYTE*>(cmd.c_str()),
-                    (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+                std::wstring exePath(MAX_PATH, L'\0');
+                for (;;) {
+                    DWORD len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+                    if (len == 0) { exePath.clear(); break; }
+                    if (len < exePath.size() - 1) { exePath.resize(len); break; }
+                    if (exePath.size() >= 32768) { exePath.resize(len); break; }
+                    exePath.resize(exePath.size() * 2);
+                }
+                if (!exePath.empty()) {
+                    std::wstring cmd = L"\"" + exePath + L"\" --silent";
+                    RegSetValueExW(hKey, L"QuickPalette", 0, REG_SZ,
+                        reinterpret_cast<const BYTE*>(cmd.c_str()),
+                        static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+                }
             } else {
                 RegDeleteValueW(hKey, L"QuickPalette");
             }
@@ -541,23 +623,35 @@ namespace ShellUtils {
         }
     }
 
-    inline void copyTextToClipboard(HWND hwnd, const std::wstring& text) {
-        if (text.empty()) return;
-        if (OpenClipboard(hwnd)) {
-            EmptyClipboard();
-            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
-            if (hMem) {
-                memcpy(GlobalLock(hMem), text.c_str(), (text.size() + 1) * sizeof(wchar_t));
-                GlobalUnlock(hMem);
-                SetClipboardData(CF_UNICODETEXT, hMem);
-            }
-            CloseClipboard();
+    inline bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
+        if (text.empty()) return false;
+        size_t byteCount = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, byteCount);
+        if (!hMem) return false;
+
+        void* ptr = GlobalLock(hMem);
+        if (!ptr) {
+            GlobalFree(hMem);
+            return false;
         }
+        memcpy(ptr, text.c_str(), byteCount);
+        GlobalUnlock(hMem);
+
+        if (!openClipboardRetry(hwnd)) {
+            GlobalFree(hMem);
+            return false;
+        }
+        EmptyClipboard();
+        bool ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
+        if (!ok) GlobalFree(hMem);
+        CloseClipboard();
+        return ok;
     }
 
     inline void sendPasteAsync(int delayMs = 75) {
-        std::thread([delayMs]() {
-            if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        int clampedMs = std::clamp(delayMs, 0, 500);
+        std::thread([clampedMs]() {
+            if (clampedMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(clampedMs));
             INPUT inputs[4]{};
             inputs[0].type = INPUT_KEYBOARD;
             inputs[0].ki.wVk = VK_CONTROL;
@@ -578,7 +672,7 @@ namespace ShellUtils {
         if (cmd.empty()) return;
 
         std::wstring low = cmd;
-        for (auto& c : low) c = (wchar_t)towlower(c);
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
 
         if (low.rfind(L"shell:", 0) == 0) {
             ShellExecuteW(nullptr, L"open", L"explorer.exe", cmd.c_str(), nullptr, SW_SHOWNORMAL);
@@ -619,8 +713,11 @@ namespace ShellUtils {
 
     inline void openWithDialog(const std::wstring& path) {
         if (!isRealFilePath(path) || isDirectoryPath(path)) return;
-        std::wstring args = L"shell32.dll,OpenAs_RunDLL " + path;
-        ShellExecuteW(nullptr, L"open", L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        OPENASINFO info{};
+        info.pcszFile = path.c_str();
+        info.pcszClass = nullptr;
+        info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+        SHOpenWithDialog(nullptr, &info);
     }
 
     inline void showFileProperties(HWND hwnd, const std::wstring& path) {
@@ -647,11 +744,24 @@ namespace ShellUtils {
         SHFileOperationW(&op);
     }
 
+    inline bool isSafeSingleFileName(const std::wstring& name) {
+        if (name.empty() || name == L"." || name == L"..") return false;
+        if (name.back() == L' ' || name.back() == L'.') return false;
+        for (wchar_t c : name) {
+            if (c < 32 || c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+                c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     inline bool renamePath(const std::wstring& oldPath, const std::wstring& newName) {
-        if (!isRealFilePath(oldPath) || newName.empty()) return false;
+        std::wstring clean = AppConfig::trim(newName);
+        if (!isRealFilePath(oldPath) || !isSafeSingleFileName(clean)) return false;
         std::error_code ec;
         std::filesystem::path p(oldPath);
-        std::filesystem::path target = p.parent_path() / newName;
+        std::filesystem::path target = p.parent_path() / clean;
         std::filesystem::rename(p, target, ec);
         return !ec;
     }
@@ -673,7 +783,7 @@ namespace ShellUtils {
 
         if (!shellPath.empty() && SUCCEEDED(SHParseDisplayName(shellPath.c_str(), nullptr, &pidl, 0, nullptr))) {
             if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&pParent), &pidlChild))) {
-                pParent->GetUIObjectOf(hwnd, 1, &pidlChild, IID_IContextMenu, nullptr, (void**)&pCtx);
+                pParent->GetUIObjectOf(hwnd, 1, &pidlChild, IID_IContextMenu, nullptr, reinterpret_cast<void**>(&pCtx));
                 if (pCtx) {
                     pCtx->QueryContextMenu(hMenu, 0, 1, 9000, CMF_NORMAL);
                     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -744,7 +854,8 @@ namespace ShellUtils {
         PCUITEMID_CHILD pidlChild = nullptr;
         if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&pParent), &pidlChild))) {
             IDataObject* pDataObj = nullptr;
-            if (SUCCEEDED(pParent->GetUIObjectOf(hwnd, 1, &pidlChild, IID_IDataObject, nullptr, (void**)&pDataObj))) {
+            if (SUCCEEDED(pParent->GetUIObjectOf(hwnd, 1, &pidlChild, IID_IDataObject, nullptr,
+                    reinterpret_cast<void**>(&pDataObj)))) {
                 auto* src = new SimpleDropSource();
                 DWORD effect = 0;
                 DoDragDrop(pDataObj, src, DROPEFFECT_LINK | DROPEFFECT_COPY, &effect);
@@ -759,10 +870,11 @@ namespace ShellUtils {
     inline std::wstring urlEncode(const std::wstring& value) {
         std::string utf8 = AppConfig::toUtf8(value);
         std::wstring out;
+        out.reserve(utf8.size() * 2);
         const wchar_t* hex = L"0123456789ABCDEF";
         for (unsigned char c : utf8) {
             if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-                out.push_back((wchar_t)c);
+                out.push_back(static_cast<wchar_t>(c));
             } else if (c == ' ') {
                 out.push_back(L'+');
             } else {

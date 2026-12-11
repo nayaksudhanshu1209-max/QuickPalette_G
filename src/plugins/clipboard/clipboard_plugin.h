@@ -69,7 +69,7 @@ class ClipboardPlugin : public IPlugin {
     }
 
     static std::wstring formatAge(int64_t ts) {
-        int64_t now = (int64_t)std::time(nullptr);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
         int64_t diff = std::max<int64_t>(0, now - ts);
         if (diff < 60) return L"Just now";
         if (diff < 3600) return std::to_wstring(diff / 60) + L"m ago";
@@ -112,6 +112,7 @@ class ClipboardPlugin : public IPlugin {
     }
 
     void trimToMaxLocked() {
+        if (!ctx_ || !ctx_->config) return;
         size_t maxItems = static_cast<size_t>(std::clamp(ctx_->config->clipboard_max_items, 5, 100));
         while (clips_.size() > maxItems) {
             if (clips_.back().is_image) removeImageFileQuiet(clips_.back().img_path);
@@ -121,7 +122,11 @@ class ClipboardPlugin : public IPlugin {
 
     void saveLocked() {
         if (!ctx_ || !ctx_->config || !ctx_->config->clipboard_persist) return;
-        std::ofstream f(getStorePath(), std::ios::binary | std::ios::trunc);
+        auto target = getStorePath();
+        auto tmp = target;
+        tmp += L".tmp";
+
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
 
         const char magic[4] = { 'Q', 'P', 'B', '2' };
@@ -138,6 +143,18 @@ class ClipboardPlugin : public IPlugin {
             writePod(f, c.img_h);
             writePod(f, c.img_hash);
             writeWStr(f, c.is_image ? c.img_path : c.text);
+        }
+
+        f.flush();
+        bool ok = f.good();
+        f.close();
+        if (ok) {
+            if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmp.c_str());
+            }
+        } else {
+            DeleteFileW(tmp.c_str());
         }
     }
 
@@ -215,12 +232,16 @@ class ClipboardPlugin : public IPlugin {
             }
         }
 
-        if (ctx_ && ctx_->main_hwnd) {
-            if (chosen.is_image) {
-                if (!ShellUtils::copyImageFileToClipboard(ctx_->main_hwnd, chosen.img_path)) return;
-            } else {
-                ShellUtils::copyTextToClipboard(ctx_->main_hwnd, chosen.text);
-            }
+        HWND ownerHwnd = (ctx_ && ctx_->main_hwnd) ? ctx_->main_hwnd : nullptr;
+        bool copiedOk = chosen.is_image
+            ? ShellUtils::copyImageFileToClipboard(ownerHwnd, chosen.img_path)
+            : ShellUtils::copyTextToClipboard(ownerHwnd, chosen.text);
+
+        if (!copiedOk) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (chosen.is_image) last_self_copy_img_hash_ = 0;
+            else last_self_copy_text_.clear();
+            return;
         }
         ShellUtils::sendPasteAsync(delayMs);
     }
@@ -251,6 +272,7 @@ public:
 
     void onConfigReload(AppContext& ctx) override {
         ctx_ = &ctx;
+        if (!ctx_ || !ctx_->config) return;
         std::lock_guard<std::mutex> lock(mtx_);
         if (!ctx_->config->clipboard_persist) {
             std::error_code ec;
@@ -275,7 +297,7 @@ public:
         // 1. Check plain Unicode text first (prevents Word/Excel text copies with bitmap previews from saving as images)
         std::wstring capturedText;
         if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-            if (OpenClipboard(hwnd)) {
+            if (ShellUtils::openClipboardRetry(hwnd)) {
                 HANDLE hData = GetClipboardData(CF_UNICODETEXT);
                 if (hData) {
                     const wchar_t* psz = static_cast<const wchar_t*>(GlobalLock(hData));
@@ -304,7 +326,7 @@ public:
 
             ClipEntry entry;
             entry.id = next_id_++;
-            entry.timestamp = (int64_t)std::time(nullptr);
+            entry.timestamp = static_cast<int64_t>(std::time(nullptr));
             entry.is_image = false;
             entry.text = std::move(capturedText);
             clips_.insert(clips_.begin(), std::move(entry));
@@ -352,7 +374,7 @@ public:
 
             ClipEntry entry;
             entry.id = newId;
-            entry.timestamp = (int64_t)std::time(nullptr);
+            entry.timestamp = static_cast<int64_t>(std::time(nullptr));
             entry.is_image = true;
             entry.img_w = imgW;
             entry.img_h = imgH;
@@ -376,7 +398,7 @@ public:
             newest = clips_.front();
         }
 
-        int64_t now = (int64_t)std::time(nullptr);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
         int64_t age = std::max<int64_t>(0, now - newest.timestamp);
         if (age > maxAgeSeconds) return std::nullopt;
 

@@ -1,9 +1,11 @@
 #pragma once
 #include <windows.h>
 #include <shellapi.h>
+#include <thread>
 #include <vector>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
+#include "../../core/shell_utils.h"
 
 class CommandsPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
@@ -19,6 +21,20 @@ class CommandsPlugin : public IPlugin {
     };
 
     std::vector<BuiltinCmd> builtins_;
+
+    static void suspendSystemSafe() {
+        using pSetSuspendState = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+        if (HMODULE hMod = LoadLibraryW(L"powrprof.dll")) {
+            auto fn = reinterpret_cast<pSetSuspendState>(GetProcAddress(hMod, "SetSuspendState"));
+            if (fn) {
+                fn(FALSE, FALSE, FALSE); // Sleep (not hibernate), non-forced, wake events enabled
+                FreeLibrary(hMod);
+                return;
+            }
+            FreeLibrary(hMod);
+        }
+        ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
+    }
 
 public:
     std::wstring name() const override { return L"Commands"; }
@@ -36,13 +52,17 @@ public:
             {L"cmd:lock",     L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure", L"internal:lock",
                 []() { LockWorkStation(); }},
             {L"cmd:sleep",    L"Sleep PC",           L"Put computer to sleep",                       L"sleep suspend standby hibernate", L"rundll32.exe powrprof.dll,SetSuspendState 0,1,0",
-                []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
+                []() { suspendSystemSafe(); }},
             {L"cmd:restart",  L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset", L"shutdown.exe /r /t 0",
                 []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
             {L"cmd:shutdown", L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off", L"shutdown.exe /s /t 0",
                 []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
             {L"cmd:bin",      L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage", L"",
-                []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
+                []() {
+                    std::thread([]() {
+                        SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI);
+                    }).detach();
+                }},
             {L"cmd:quit",     L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop", L"internal:quit",
                 []() { PostQuitMessage(0); }}
         };
@@ -90,7 +110,7 @@ public:
                 r.accent = RGB(251, 146, 60);
                 std::wstring cmd = uc.command;
                 r.on_execute = [cmd]() {
-                    ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c start \"\" " + cmd).c_str(), nullptr, SW_HIDE);
+                    ShellUtils::launchActionString(cmd);
                 };
                 out.push_back(std::move(r));
             }

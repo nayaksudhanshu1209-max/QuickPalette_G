@@ -85,7 +85,10 @@ namespace LineIcons {
     }
 
     inline std::wstring toLow(std::wstring s) {
-        for (auto& c : s) c = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : static_cast<wchar_t>(towlower(c));
+        for (auto& c : s) {
+            c = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32)
+              : (c < 128 ? c : static_cast<wchar_t>(towlower(c)));
+        }
         return s;
     }
 
@@ -172,7 +175,7 @@ namespace LineIcons {
         std::wstring t   = toLow(title);
         std::wstring sp  = toLow(shell_path);
 
-        if (cat == L"clipboard" || bdg == L"cb") return IconKind::Clipboard;
+        if (cat == L"clipboard" || cat == L"recent copy" || bdg == L"cb") return IconKind::Clipboard;
         if (cat == L"recent chats" || bdg == L"chat") return IconKind::Chat;
         if (cat == L"quick answer" || bdg.find(L'?') != std::wstring::npos) return IconKind::Sparkles;
         if (cat == L"calculator" || bdg == L"=") return IconKind::Calculator;
@@ -292,7 +295,7 @@ namespace LineIcons {
         if (cat == L"calculator") return L"Calc";
         if (cat == L"quick answer") return L"Ask AI";
         if (cat == L"recent chats") return L"";
-        if (cat == L"clipboard") return L"Clip";
+        if (cat == L"clipboard" || cat == L"recent copy") return L"Clip";
         return category.empty() ? badge : category;
     }
 
@@ -431,10 +434,10 @@ namespace LineIcons {
             break;
         }
         case IconKind::Code: {
-            Gdiplus::PointF lt[3] = { { px(5.4f), py(4.5f) }, { px(2.0f), py(8.0f) }, { px(5.4f), py(11.5f) } };
-            Gdiplus::PointF gt[3] = { { px(10.6f), py(4.5f) }, { px(14.0f), py(8.0f) }, { px(10.6f), py(11.5f) } };
-            g.DrawLines(&pen, lt, 3);
-            g.DrawLines(&pen, gt, 3);
+            Gdiplus::PointF leftChev[3]  = { { px(5.4f), py(4.5f) }, { px(2.0f), py(8.0f) }, { px(5.4f), py(11.5f) } };
+            Gdiplus::PointF rightChev[3] = { { px(10.6f), py(4.5f) }, { px(14.0f), py(8.0f) }, { px(10.6f), py(11.5f) } };
+            g.DrawLines(&pen, leftChev, 3);
+            g.DrawLines(&pen, rightChev, 3);
             g.DrawLine(&pen, px(9.0f), py(3.4f), px(7.0f), py(12.6f));
             break;
         }
@@ -794,6 +797,16 @@ namespace LineIcons {
             return std::filesystem::path(AppConfig::getExeDir()) / L"icon_cache";
         }
 
+        static std::wstring sanitizeIndexField(const std::wstring& s) {
+            std::wstring out;
+            out.reserve(s.size());
+            for (wchar_t c : s) {
+                if (c == L'\r' || c == L'\n' || c == L'\0') continue;
+                out.push_back(c == L'|' ? L'-' : c);
+            }
+            return out;
+        }
+
         static std::wstring hashKey(const std::wstring& s) {
             uint64_t h = 14695981039346656037ULL;
             for (wchar_t c : s) {
@@ -804,7 +817,7 @@ namespace LineIcons {
                 h *= 1099511628211ULL;
             }
             wchar_t buf[20]{};
-            swprintf_s(buf, L"%016llx", (unsigned long long)h);
+            swprintf_s(buf, L"%016llx", static_cast<unsigned long long>(h));
             return buf;
         }
 
@@ -813,7 +826,7 @@ namespace LineIcons {
             index_loaded_ = true;
             custom_src_keys_.clear();
             auto dir = getCacheDir();
-            std::ifstream f(dir / L"index.txt");
+            std::ifstream f(dir / L"index.txt", std::ios::binary);
             if (!f.is_open()) return;
             std::string lineUtf8;
             while (std::getline(f, lineUtf8)) {
@@ -837,14 +850,29 @@ namespace LineIcons {
 
         void saveIndexLocked() {
             std::error_code ec;
-            std::filesystem::create_directories(getCacheDir(), ec);
-            std::ofstream f(getCacheDir() / L"index.txt", std::ios::trunc);
+            auto dir = getCacheDir();
+            std::filesystem::create_directories(dir, ec);
+            auto target = dir / L"index.txt";
+            auto tmp = dir / L"index.txt.tmp";
+
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (!f.is_open()) return;
             for (const auto& [k, info] : index_) {
-                f << AppConfig::toUtf8(info.key) << "|"
+                f << AppConfig::toUtf8(sanitizeIndexField(info.key)) << "|"
                   << info.preset << "|"
-                  << AppConfig::toUtf8(info.title) << "|"
-                  << AppConfig::toUtf8(info.shell_path) << "\n";
+                  << AppConfig::toUtf8(sanitizeIndexField(info.title)) << "|"
+                  << AppConfig::toUtf8(sanitizeIndexField(info.shell_path)) << "\n";
+            }
+            f.flush();
+            bool ok = f.good();
+            f.close();
+            if (ok) {
+                if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    DeleteFileW(tmp.c_str());
+                }
+            } else {
+                DeleteFileW(tmp.c_str());
             }
         }
 
@@ -862,6 +890,15 @@ namespace LineIcons {
             }
             lru_order_.push_front(key);
             ram_cache_[key] = { entry, lru_order_.begin() };
+        }
+
+        void removeQueuedKeyLocked(const std::wstring& key) {
+            pending_keys_.erase(key);
+            work_queue_.erase(
+                std::remove_if(work_queue_.begin(), work_queue_.end(),
+                    [&](const LoadJob& j) { return j.key == key; }),
+                work_queue_.end()
+            );
         }
 
         static bool loadMaskFromDisk(const std::wstring& key, int expectedPreset, MaskEntry& out) {
@@ -903,16 +940,16 @@ namespace LineIcons {
         static void resampleTo32x32(const uint8_t* src, int sw, int sh,
                                     std::array<uint8_t, kMaskSize * kMaskSize * 4>& dst) {
             for (int y = 0; y < kMaskSize; ++y) {
-                float sy = ((y + 0.5f) * (float)sh / (float)kMaskSize) - 0.5f;
-                int y0 = std::clamp((int)std::floor(sy), 0, sh - 1);
+                float sy = ((y + 0.5f) * static_cast<float>(sh) / static_cast<float>(kMaskSize)) - 0.5f;
+                int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, sh - 1);
                 int y1 = std::clamp(y0 + 1, 0, sh - 1);
-                float fy = std::clamp(sy - (float)y0, 0.0f, 1.0f);
+                float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
 
                 for (int x = 0; x < kMaskSize; ++x) {
-                    float sx = ((x + 0.5f) * (float)sw / (float)kMaskSize) - 0.5f;
-                    int x0 = std::clamp((int)std::floor(sx), 0, sw - 1);
+                    float sx = ((x + 0.5f) * static_cast<float>(sw) / static_cast<float>(kMaskSize)) - 0.5f;
+                    int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, sw - 1);
                     int x1 = std::clamp(x0 + 1, 0, sw - 1);
-                    float fx = std::clamp(sx - (float)x0, 0.0f, 1.0f);
+                    float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
 
                     const uint8_t* p00 = src + (y0 * sw + x0) * 4;
                     const uint8_t* p10 = src + (y0 * sw + x1) * 4;
@@ -936,11 +973,12 @@ namespace LineIcons {
         static bool extractFromHBitmap(HBITMAP hBmp, std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (!hBmp) return false;
             BITMAP bm{};
-            if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+            if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight == 0)
                 return false;
 
             int sw = bm.bmWidth;
             int sh = std::abs(bm.bmHeight);
+            if (sw > 1024 || sh > 1024) return false;
 
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -952,7 +990,8 @@ namespace LineIcons {
 
             std::vector<uint8_t> raw(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4, 0);
             HDC screenDC = GetDC(nullptr);
-            int got = GetDIBits(screenDC, hBmp, 0, (UINT)sh, raw.data(), &bmi, DIB_RGB_COLORS);
+            if (!screenDC) return false;
+            int got = GetDIBits(screenDC, hBmp, 0, static_cast<UINT>(sh), raw.data(), &bmi, DIB_RGB_COLORS);
             ReleaseDC(nullptr, screenDC);
             if (got == 0) return false;
 
@@ -985,7 +1024,13 @@ namespace LineIcons {
             bmi.bmiHeader.biCompression = BI_RGB;
 
             HDC screenDC = GetDC(nullptr);
+            if (!screenDC) return false;
             HDC dc = CreateCompatibleDC(screenDC);
+            if (!dc) {
+                ReleaseDC(nullptr, screenDC);
+                return false;
+            }
+
             void* bitsB = nullptr;
             void* bitsW = nullptr;
             HBITMAP bmpB = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bitsB, nullptr, 0);
@@ -1076,34 +1121,40 @@ namespace LineIcons {
             return false;
         }
 
+        // Renders directly into a 32x32 bitmap (4 KB RAM, zero full-resolution pixel allocation)
         static bool loadImageFileTo32x32Bgra(const std::wstring& filePath,
                                              std::array<uint8_t, kMaskSize * kMaskSize * 4>& bgra) {
             if (filePath.empty()) return false;
 
             {
-                Gdiplus::Bitmap bmp(filePath.c_str());
-                if (bmp.GetLastStatus() == Gdiplus::Ok && bmp.GetWidth() > 0 && bmp.GetHeight() > 0) {
-                    int sw = (int)bmp.GetWidth();
-                    int sh = (int)bmp.GetHeight();
-                    Gdiplus::Rect lockRc(0, 0, sw, sh);
+                Gdiplus::Bitmap src(filePath.c_str());
+                if (src.GetLastStatus() == Gdiplus::Ok && src.GetWidth() > 0 && src.GetHeight() > 0) {
+                    Gdiplus::Bitmap scaled(kMaskSize, kMaskSize, PixelFormat32bppARGB);
+                    {
+                        Gdiplus::Graphics g(&scaled);
+                        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+                        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                        g.DrawImage(&src, 0, 0, kMaskSize, kMaskSize);
+                    }
+
+                    Gdiplus::Rect lockRc(0, 0, kMaskSize, kMaskSize);
                     Gdiplus::BitmapData data{};
-                    if (bmp.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
-                        std::vector<uint8_t> raw(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4);
+                    if (scaled.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
                         const uint8_t* srcBase = static_cast<const uint8_t*>(data.Scan0);
-                        for (int y = 0; y < sh; ++y) {
+                        for (int y = 0; y < kMaskSize; ++y) {
                             const uint8_t* rowPtr = (data.Stride >= 0)
-                                ? (srcBase + y * data.Stride)
-                                : (srcBase + (sh - 1 - y) * (-data.Stride));
-                            memcpy(raw.data() + static_cast<size_t>(y) * sw * 4, rowPtr, static_cast<size_t>(sw) * 4);
+                                ? (srcBase + static_cast<size_t>(y) * static_cast<size_t>(data.Stride))
+                                : (srcBase + static_cast<size_t>(kMaskSize - 1 - y) * static_cast<size_t>(-data.Stride));
+                            memcpy(bgra.data() + static_cast<size_t>(y) * kMaskSize * 4, rowPtr, kMaskSize * 4);
                         }
-                        bmp.UnlockBits(&data);
-                        resampleTo32x32(raw.data(), sw, sh, bgra);
+                        scaled.UnlockBits(&data);
                         return true;
                     }
                 }
             }
 
-            HICON hIcon = (HICON)LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
+            HICON hIcon = static_cast<HICON>(LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE));
             if (hIcon) {
                 bool ok = extractFromHIcon(hIcon, bgra);
                 DestroyIcon(hIcon);
@@ -1277,6 +1328,8 @@ namespace LineIcons {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                 bool dirtyIndex = false;
+                bool anyValidInBatch = false;
+
                 while (true) {
                     LoadJob job;
                     {
@@ -1286,6 +1339,7 @@ namespace LineIcons {
                                 saveIndexLocked();
                                 dirtyIndex = false;
                             }
+                            anyValidInBatch = false;
                             cv_.wait(lock, [this]() { return !work_queue_.empty(); });
                         }
                         job = std::move(work_queue_.front());
@@ -1304,6 +1358,7 @@ namespace LineIcons {
                         putRamLocked(job.key, entry);
                         pending_keys_.erase(job.key);
                         if (entry.valid) {
+                            anyValidInBatch = true;
                             bool isCustom = (custom_src_keys_.count(job.key) > 0);
                             auto& rec = index_[job.key];
                             if (rec.key != job.key || rec.preset != job.preset || rec.title != job.title ||
@@ -1311,15 +1366,16 @@ namespace LineIcons {
                                 rec = { job.key, job.title, job.shell_path, job.preset, isCustom };
                                 dirtyIndex = true;
                             }
-                            if (work_queue_.empty()) {
-                                targetHwnd = notify_hwnd_;
-                                targetMsg = notify_msg_;
-                                shouldNotify = (targetHwnd != nullptr && targetMsg != 0);
-                            }
+                        }
+                        if (work_queue_.empty() && anyValidInBatch) {
+                            targetHwnd = notify_hwnd_;
+                            targetMsg = notify_msg_;
+                            shouldNotify = (targetHwnd != nullptr && targetMsg != 0);
+                            anyValidInBatch = false;
                         }
                     }
 
-                    if (shouldNotify) {
+                    if (shouldNotify && IsWindow(targetHwnd)) {
                         PostMessageW(targetHwnd, targetMsg, 0, 0);
                     }
                 }
@@ -1344,7 +1400,7 @@ namespace LineIcons {
 
             Gdiplus::Bitmap bmp(kMaskSize, kMaskSize, kMaskSize * 4, PixelFormat32bppARGB, pixels);
             auto prevInterp = g.GetInterpolationMode();
-            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
             g.DrawImage(&bmp, Gdiplus::RectF(x, y, size, size));
             g.SetInterpolationMode(prevInterp);
         }
@@ -1452,6 +1508,7 @@ namespace LineIcons {
 
             std::lock_guard<std::mutex> lock(mtx_);
             loadIndexLocked();
+            removeQueuedKeyLocked(key);
             custom_src_keys_.insert(key);
             putRamLocked(key, entry);
             index_[key] = { key, title, shellPath, effPreset, true };
@@ -1489,6 +1546,7 @@ namespace LineIcons {
 
             std::lock_guard<std::mutex> lock(mtx_);
             loadIndexLocked();
+            removeQueuedKeyLocked(key);
             putRamLocked(key, entry);
             index_[key] = { key, title, shellPath, newPreset, isCustom };
             saveIndexLocked();
