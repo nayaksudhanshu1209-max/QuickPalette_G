@@ -868,37 +868,131 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    // Ultra-lean single-turn payload: current query + uploaded images only, ~16-token systemInstruction every turn
-    static std::string buildSingleTurnRequestJson(const std::wstring& storedText,
-                                                  const std::vector<std::wstring>& images,
-                                                  bool useWebSearch) {
+    // Multi-turn per-chat payload: sends sliding window of current chat's history
+    // with strict user/model role alternation, stripped old Sources footers, and Gemma safety.
+    static std::string buildConversationRequestJson(const std::vector<ChatTurn>& turns,
+                                                    const std::wstring& modelId,
+                                                    bool useWebSearch) {
+        constexpr size_t kMaxHistoryTurns = 16;
+        constexpr size_t kMaxContextChars = 24000;
+
+        struct NormTurn {
+            bool is_user = true;
+            std::wstring text;
+            std::vector<std::wstring> images;
+        };
+
+        bool latestHasImages = (!turns.empty() && !turns.back().images.empty());
+        std::vector<NormTurn> normalized;
+        normalized.reserve(turns.size());
+
+        for (size_t i = 0; i < turns.size(); ++i) {
+            const auto& t = turns[i];
+            std::wstring cleanText = t.is_user ? formatPromptForModel(t.text) : t.text;
+
+            if (!t.is_user) {
+                size_t srcPos = cleanText.rfind(L"\n\n**Sources:** ");
+                if (srcPos != std::wstring::npos) {
+                    cleanText = cleanText.substr(0, srcPos);
+                }
+            }
+
+            // Include image bytes on the current turn, or carry over the immediately preceding
+            // user turn's image(s) for direct follow-up questions about that image.
+            bool keepImages = t.is_user && !t.images.empty() &&
+                ((i + 1 == turns.size()) || (!latestHasImages && i + 3 == turns.size()));
+
+            std::vector<std::wstring> imgs;
+            if (keepImages) imgs = t.images;
+
+            if (cleanText.empty()) {
+                if (!imgs.empty()) {
+                    cleanText = (imgs.size() == 1) ? L"Analyze this image." : L"Analyze these images.";
+                } else if (!t.images.empty()) {
+                    cleanText = (t.images.size() == 1)
+                        ? L"[User attached 1 image earlier]"
+                        : (L"[User attached " + std::to_wstring(t.images.size()) + L" images earlier]");
+                } else {
+                    continue;
+                }
+            }
+
+            // Guarantee strict role alternation required by Gemini generateContent
+            if (!normalized.empty() && normalized.back().is_user == t.is_user) {
+                normalized.back().text += L"\n\n" + cleanText;
+                for (auto& ip : imgs) normalized.back().images.push_back(std::move(ip));
+            } else {
+                normalized.push_back({ t.is_user, std::move(cleanText), std::move(imgs) });
+            }
+        }
+
+        if (normalized.empty()) {
+            normalized.push_back({ true, L"Hello", {} });
+        }
+
+        // Sliding window from the newest turn backwards within turn & character budgets
+        size_t startIdx = normalized.size() - 1;
+        size_t totalChars = normalized.back().text.size();
+        size_t keptTurns = 1;
+        while (startIdx > 0 && keptTurns < kMaxHistoryTurns) {
+            size_t nextLen = normalized[startIdx - 1].text.size();
+            if (totalChars + nextLen > kMaxContextChars) break;
+            startIdx--;
+            totalChars += nextLen;
+            keptTurns++;
+        }
+
+        // Gemini requires the first item in contents[] to have role "user"
+        while (startIdx + 1 < normalized.size() && !normalized[startIdx].is_user) {
+            startIdx++;
+        }
+
         const std::string sysPrompt =
             "Concise. Markdown & LaTeX ($/$$) only; no HTML. Date: " + currentDateIso() + ".";
+        bool isGemma = (AppConfig::normalizeModelId(modelId).find(L"gemma") != std::wstring::npos);
 
-        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
-        if (useWebSearch) {
-            body += "\"tools\":[{\"google_search\":{}}],";
+        std::string body = "{";
+        if (!isGemma) {
+            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
+            if (useWebSearch) {
+                body += "\"tools\":[{\"google_search\":{}}],";
+            }
         }
 
-        std::string partsJson;
-        bool firstPart = true;
-        for (const auto& imgPath : images) {
-            std::string b64 = readFileAsBase64(imgPath);
-            if (b64.empty()) continue;
-            if (!firstPart) partsJson += ",";
-            firstPart = false;
-            partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
-                         "\",\"data\":\"" + b64 + "\"}}";
-        }
+        body += "\"contents\":[";
+        for (size_t i = startIdx; i < normalized.size(); ++i) {
+            if (i > startIdx) body += ",";
+            const auto& nt = normalized[i];
 
-        std::wstring contentW = formatPromptForModel(storedText);
-        if (contentW.empty() && !images.empty()) contentW = L"Analyze this image.";
-        if (!contentW.empty()) {
-            if (!firstPart) partsJson += ",";
-            partsJson += "{\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
-        }
+            std::string partsJson;
+            bool firstPart = true;
+            for (const auto& imgPath : nt.images) {
+                std::string b64 = readFileAsBase64(imgPath);
+                if (b64.empty()) continue;
+                if (!firstPart) partsJson += ",";
+                firstPart = false;
+                partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
+                             "\",\"data\":\"" + b64 + "\"}}";
+            }
 
-        body += "\"contents\":[{\"role\":\"user\",\"parts\":[" + partsJson + "]}]}";
+            std::string txtUtf8 = AppConfig::toUtf8(nt.text);
+            if (isGemma && i == startIdx && nt.is_user) {
+                txtUtf8 = "[Instructions: " + sysPrompt + "]\n\n" + txtUtf8;
+            }
+            if (!txtUtf8.empty()) {
+                if (!firstPart) partsJson += ",";
+                firstPart = false;
+                partsJson += "{\"text\":\"" + jsonEscape(txtUtf8) + "\"}";
+            }
+            if (partsJson.empty()) {
+                partsJson = "{\"text\":\"...\"}";
+            }
+
+            body += "{\"role\":\"";
+            body += nt.is_user ? "user" : "model";
+            body += "\",\"parts\":[" + partsJson + "]}";
+        }
+        body += "]}";
         return body;
     }
 
@@ -1156,7 +1250,7 @@ class QuickAnswerPlugin : public IPlugin {
                         "Content-Type: application/json",
                         "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
                     };
-                    std::string body = buildSingleTurnRequestJson(storedText, savedImages, trySearch);
+                    std::string body = buildConversationRequestJson(snapshot, model, trySearch);
                     response.clear();
                     statusCode = 0;
                     netErr.clear();
