@@ -204,7 +204,7 @@ public:
 
                 size_t turnCount = sess.turns.size();
                 std::wstring turnLabel = std::to_wstring(turnCount) + (turnCount == 1 ? L" turn" : L" turns");
-                std::wstring age = formatAge((std::max)<int64_t>(0, now - sess.updated_at));
+                std::wstring age = formatAge(now > sess.updated_at ? (now - sess.updated_at) : 0);
                 std::wstring modelTag = sess.model_id.empty() ? L"" : (L" \u00B7 " + shortModelLabel(sess.model_id));
                 r.subtitle = turnLabel + L" \u00B7 " + age + modelTag;
 
@@ -490,7 +490,7 @@ private:
     }
 
     static std::wstring readApiKeyFallbackFromIni(const std::wstring& iniPath) {
-        std::ifstream f(std::filesystem::path(iniPath));
+        std::ifstream f{ std::filesystem::path(iniPath) };
         if (!f) return {};
         std::string line;
         while (std::getline(f, line)) {

@@ -668,7 +668,7 @@ private:
         r.is_pinned = e.pinned;
         r.keep_open = false;
 
-        std::wstring age = formatAge((std::max)<int64_t>(0, now - e.timestamp));
+        std::wstring age = formatAge(now > e.timestamp ? (now - e.timestamp) : 0);
         std::wstring pinTag = e.pinned ? L"Pinned \u00B7 " : L"";
 
         if (e.is_image) {

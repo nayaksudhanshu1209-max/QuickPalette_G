@@ -441,3 +441,4 @@ private:
         addTool(L"certmgr", L"Manage User Certificates", L"Certificate Manager (certmgr.msc)", L"certmgr.msc", L"", L"certificates ssl trust store certmgr");
     }
 };
+using WinSettingsPlugin = SettingsSearchPlugin;
