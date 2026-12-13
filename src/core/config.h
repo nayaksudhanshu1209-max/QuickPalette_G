@@ -94,6 +94,122 @@ struct AppConfig {
     int clipboard_max_items = 30;
     bool clipboard_persist = true;
 
+    // ==================== SUGGESTION LIMITS & PRECEDENCE ====================
+    int limit_apps     = 4;
+    int limit_settings = 2;
+    int limit_files    = 2;
+    int limit_commands = 2;
+    int limit_other    = 2;
+    std::vector<std::wstring> category_order = { L"apps", L"settings", L"files", L"commands", L"other" };
+
+    static std::vector<std::wstring> defaultCategoryOrder() {
+        return { L"apps", L"settings", L"files", L"commands", L"other" };
+    }
+
+    static std::wstring normalizeCategoryKey(const std::wstring& raw) {
+        size_t s = 0, e = raw.size();
+        while (s < e && (raw[s] == L' ' || raw[s] == L'\t' || raw[s] == L'\r' || raw[s] == L'\n')) ++s;
+        while (e > s && (raw[e - 1] == L' ' || raw[e - 1] == L'\t' || raw[e - 1] == L'\r' || raw[e - 1] == L'\n')) --e;
+        std::wstring k = raw.substr(s, e - s);
+        for (wchar_t& c : k) {
+            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+        }
+        if (k == L"app" || k == L"apps" || k == L"application" || k == L"applications") return L"apps";
+        if (k == L"setting" || k == L"settings" || k == L"windows settings" || k == L"control panel") return L"settings";
+        if (k == L"file" || k == L"files" || k == L"folder" || k == L"folders") return L"files";
+        if (k == L"command" || k == L"commands" || k == L"quick actions" || k == L"system" || k == L"power" || k == L"power plan") return L"commands";
+        if (k == L"other" || k == L"others") return L"other";
+        return L"";
+    }
+
+    static std::wstring categoryDisplayName(const std::wstring& key) {
+        std::wstring k = normalizeCategoryKey(key);
+        if (k == L"apps")     return L"Apps";
+        if (k == L"settings") return L"Settings";
+        if (k == L"files")    return L"Files";
+        if (k == L"commands") return L"Commands";
+        return L"Other";
+    }
+
+    static std::wstring mapResultCategoryToBucket(const std::wstring& category, const std::wstring& id = L"") {
+        std::wstring k = normalizeCategoryKey(category);
+        if (!k.empty()) return k;
+        std::wstring lowCat = category;
+        for (wchar_t& c : lowCat) {
+            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+        }
+        if (lowCat.find(L"app") != std::wstring::npos) return L"apps";
+        if (lowCat.find(L"setting") != std::wstring::npos || lowCat.find(L"control") != std::wstring::npos) return L"settings";
+        if (lowCat.find(L"file") != std::wstring::npos || lowCat.find(L"folder") != std::wstring::npos) return L"files";
+        if (lowCat.find(L"command") != std::wstring::npos || lowCat.find(L"action") != std::wstring::npos ||
+            lowCat.find(L"power") != std::wstring::npos || lowCat.find(L"system") != std::wstring::npos) return L"commands";
+        if (id.rfind(L"app:", 0) == 0) return L"apps";
+        if (id.rfind(L"set:", 0) == 0 || id.rfind(L"winset:", 0) == 0) return L"settings";
+        if (id.rfind(L"file:", 0) == 0) return L"files";
+        if (id.rfind(L"cmd:", 0) == 0 || id.rfind(L"pwr:", 0) == 0) return L"commands";
+        return L"other";
+    }
+
+    static std::vector<std::wstring> parseCategoryOrder(const std::wstring& csv) {
+        std::vector<std::wstring> out;
+        auto pushUnique = [&](const std::wstring& raw) {
+            std::wstring k = normalizeCategoryKey(raw);
+            if (!k.empty() && std::find(out.begin(), out.end(), k) == out.end()) {
+                out.push_back(std::move(k));
+            }
+        };
+        size_t start = 0;
+        while (start <= csv.size()) {
+            size_t comma = csv.find(L',', start);
+            std::wstring tok = (comma == std::wstring::npos)
+                ? csv.substr(start)
+                : csv.substr(start, comma - start);
+            pushUnique(tok);
+            if (comma == std::wstring::npos) break;
+            start = comma + 1;
+        }
+        for (const auto& defK : defaultCategoryOrder()) pushUnique(defK);
+        return out;
+    }
+
+    static std::wstring joinCategoryOrder(const std::vector<std::wstring>& order) {
+        std::wstring res;
+        auto full = order.empty() ? defaultCategoryOrder() : order;
+        for (size_t i = 0; i < full.size(); ++i) {
+            if (i > 0) res += L",";
+            res += full[i];
+        }
+        return res;
+    }
+
+    static int parseClampedLimit(const std::wstring& val, int fallback) {
+        if (val.empty()) return fallback;
+        wchar_t* endPtr = nullptr;
+        long v = std::wcstol(val.c_str(), &endPtr, 10);
+        if (endPtr == val.c_str()) return fallback;
+        return std::clamp(static_cast<int>(v), 0, 10);
+    }
+
+    int getCategoryLimit(const std::wstring& key) const {
+        std::wstring k = normalizeCategoryKey(key);
+        if (k == L"apps")     return std::clamp(limit_apps, 0, 10);
+        if (k == L"settings") return std::clamp(limit_settings, 0, 10);
+        if (k == L"files")    return std::clamp(limit_files, 0, 10);
+        if (k == L"commands") return std::clamp(limit_commands, 0, 10);
+        return std::clamp(limit_other, 0, 10);
+    }
+
+    void setCategoryLimit(const std::wstring& key, int val) {
+        int clamped = std::clamp(val, 0, 10);
+        std::wstring k = normalizeCategoryKey(key);
+        if (k == L"apps")          limit_apps = clamped;
+        else if (k == L"settings") limit_settings = clamped;
+        else if (k == L"files")    limit_files = clamped;
+        else if (k == L"commands") limit_commands = clamped;
+        else if (k == L"other")    limit_other = clamped;
+    }
+    
+
     // [Appearance] — Surface, Geometry & Typography
     int win_width = 680;
     int header_height = 56;
@@ -779,7 +895,17 @@ struct AppConfig {
                 if (key == L"enabled") clipboard_enabled = parseBool(val);
                 else if (key == L"max_items") clipboard_max_items = std::clamp(_wtoi(val.c_str()), 5, 100);
                 else if (key == L"persist") clipboard_persist = parseBool(val);
-            } else if (section == L"Appearance") {
+            } 
+            else if (section == L"SuggestionLimits") {
+                if (key == L"order")         category_order = parseCategoryOrder(val);
+                else if (key == L"apps")     limit_apps     = parseClampedLimit(val, 4);
+                else if (key == L"settings") limit_settings = parseClampedLimit(val, 2);
+                else if (key == L"files")    limit_files    = parseClampedLimit(val, 2);
+                else if (key == L"commands") limit_commands = parseClampedLimit(val, 2);
+                else if (key == L"other")    limit_other    = parseClampedLimit(val, 2);
+            }
+            
+            else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
                 else if (key == L"row_height") row_height = std::clamp(_wtoi(val.c_str()), 34, 64);
@@ -925,6 +1051,14 @@ struct AppConfig {
         f << "enabled=" << bStr(clipboard_enabled) << "\n";
         f << "max_items=" << clipboard_max_items << "\n";
         f << "persist=" << bStr(clipboard_persist) << "\n\n";
+
+        f << "\n[SuggestionLimits]\n";
+        f << "order="    << toUtf8(joinCategoryOrder(category_order)) << "\n";
+        f << "apps="     << std::clamp(limit_apps, 0, 10)     << "\n";
+        f << "settings=" << std::clamp(limit_settings, 0, 10) << "\n";
+        f << "files="    << std::clamp(limit_files, 0, 10)    << "\n";
+        f << "commands=" << std::clamp(limit_commands, 0, 10) << "\n";
+        f << "other="    << std::clamp(limit_other, 0, 10)    << "\n";
 
         f << "[Appearance]\n";
         f << "width=" << win_width << "\n";

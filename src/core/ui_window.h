@@ -95,6 +95,15 @@ public:
     // Inline Quick Answer / Chat state
     bool answer_open = false;
     bool preserved_chat_ = false;
+    static constexpr ULONGLONG kAiResumeTimeoutMs = 60000ULL;
+    ULONGLONG preserved_chat_hide_ms_ = 0;
+
+    struct AiChatDraft {
+        std::wstring input;
+        std::wstring quote;
+    };
+    std::unordered_map<uint64_t, AiChatDraft> ai_chat_drafts_;
+    int list_scroll_offset_ = 0;
     std::wstring answer_title;
     std::wstring answer_body;
     std::wstring copied_code_snippet;
@@ -333,6 +342,20 @@ public:
             }
         };
 
+        ctx.open_settings = [this]() { openSettingsDirectly(); };
+        ctx.clear_icon_cache = [this]() {
+            clearAppIconCacheIfPresent(LineIcons::AppIconCache::instance(), 0);
+            if (is_visible) presentLayered();
+        };
+        ctx.exit_app = [this]() {
+            hide(false);
+            PostQuitMessage(0);
+        };
+        ctx.on_ai_session_opened = [this](uint64_t chatId) {
+            restoreAiDraftForChat(chatId);
+            updateQuery();
+        };
+
         for (auto& p : *plugins) p->init(ctx);
         applyAppearance();
         return true;
@@ -351,7 +374,7 @@ public:
     }
 
     void toggle() {
-        if (is_visible) hide(false);
+        if (is_visible) hide(isChatMode());
         else show();
     }
 
@@ -382,8 +405,21 @@ public:
         mouse_tracked_ = false;
         prev_had_text_cursor_ = false;
 
-        bool resumeChat = preserved_chat_ && isChatMode() && isAnswerOpen();
+        bool withinResumeWindow = preserved_chat_ && isChatMode() &&
+            (preserved_chat_hide_ms_ > 0) &&
+            ((GetTickCount64() - preserved_chat_hide_ms_) <= kAiResumeTimeoutMs);
+
+        if (preserved_chat_ && !withinResumeWindow) {
+            // 60-second timer expired: preserve unsent query in per-chat draft, then reset AI session
+            saveCurrentAiDraft();
+            if (plugins) {
+                for (auto& p : *plugins) p->onPaletteHide();
+            }
+        }
+
+        bool resumeChat = withinResumeWindow;
         preserved_chat_ = false;
+        preserved_chat_hide_ms_ = 0;
 
         if (resumeChat) {
             md_layout.invalidate();
@@ -400,6 +436,7 @@ public:
             active_chip.reset();
             results.clear();
             selected_idx = 0;
+            list_scroll_offset_ = 0;
             dock_selected_idx = 0;
             sel_pill_init = false;
             current_ghost.clear();
@@ -465,7 +502,7 @@ public:
     }
 
     void hide(bool preserveChat = false) {
-        bool keepChat = preserveChat && isChatMode() && isAnswerOpen();
+        bool keepChat = preserveChat && isChatMode();
 
         if (no_focus_cb_mode_) {
             exitNoFocusClipboardMode(false);
@@ -494,9 +531,14 @@ public:
         gdi_fonts_.destroy();
 
         if (keepChat) {
+            saveCurrentAiDraft();
             preserved_chat_ = true;
+            preserved_chat_hide_ms_ = GetTickCount64();
         } else {
+            if (isChatMode()) saveCurrentAiDraft(); // Keep unsent query draft even on Esc
             preserved_chat_ = false;
+            preserved_chat_hide_ms_ = 0;
+            list_scroll_offset_ = 0;
             copied_code_snippet.clear();
             clearChatSelection();
             quoted_ref_text_.clear();
@@ -551,6 +593,7 @@ public:
             if (!results.empty()) openThemedContextMenu(selected_idx);
             return;
         }
+
         if (vk == VK_DELETE) {
             if (selected_idx >= 0 && selected_idx < static_cast<int>(results.size()) && results[selected_idx].on_delete) {
                 auto delFn = results[selected_idx].on_delete;
@@ -558,16 +601,33 @@ public:
             }
             return;
         }
-        if (vk == VK_UP || vk == VK_DOWN || vk == VK_TAB) {
+        if (vk == 'P' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (selected_idx >= 0 && selected_idx < static_cast<int>(results.size()) && results[selected_idx].on_pin) {
+                auto pinFn = results[selected_idx].on_pin;
+                pinFn();
+            }
+            return;
+        }
+        if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_TAB) {
             if (!results.empty()) {
-                int dir = (vk == VK_UP) ? -1 : 1;
-                if (isInputAtBottom() && vk != VK_TAB) dir = -dir;
                 int n = static_cast<int>(results.size());
-                selected_idx = (selected_idx + dir + n) % n;
+                if (vk == VK_PRIOR || vk == VK_NEXT) {
+                    int step = std::max(1, config->max_results - 1);
+                    int dir = (vk == VK_NEXT) ? 1 : -1;
+                    if (isInputAtBottom()) dir = -dir;
+                    selected_idx = std::clamp(selected_idx + dir * step, 0, n - 1);
+                } else {
+                    int dir = (vk == VK_UP) ? -1 : 1;
+                    if (isInputAtBottom() && vk != VK_TAB) dir = -dir;
+                    selected_idx = (selected_idx + dir + n) % n;
+                }
+                ensureSelectedRowVisible();
                 if (!config->animations || !config->anim_selection) {
                     int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
                     computeLayoutMetrics(static_cast<int>(std::round(current_height)), hdrTop, dY, rYs, chs);
-                    if (selected_idx < static_cast<int>(rYs.size())) sel_pill_y = rYs[selected_idx];
+                    if (selected_idx < static_cast<int>(rYs.size()) && rYs[selected_idx] > -5000.0f) {
+                        sel_pill_y = rYs[selected_idx];
+                    }
                 } else {
                     ensureAnimTimer();
                 }
@@ -649,46 +709,6 @@ public:
                 return !r.id.empty() && config->hidden_ids.count(r.id) > 0;
             }), results.end());
 
-            if (results.empty() && !active_chip.has_value()) {
-                std::wstring trimmed = AppConfig::trim(input_text);
-                if (!trimmed.empty()) {
-                    std::wstring label = L"Google";
-                    std::wstring tmpl = L"https://www.google.com/search?q={q}";
-                    COLORREF accent = RGB(66, 133, 244);
-
-                    if (!config->bangs.empty()) {
-                        const BangDef* def = &config->bangs[0];
-                        for (const auto& b : config->bangs) {
-                            if (toLower(b.trigger) == L"g") { def = &b; break; }
-                        }
-                        label = def->label;
-                        tmpl = def->url_template;
-                        accent = def->color;
-                    }
-
-                    std::wstring url = tmpl;
-                    std::wstring encoded = ShellUtils::urlEncode(trimmed);
-                    size_t pos = url.find(L"{q}");
-                    if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
-                    else url += encoded;
-                    if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
-
-                    SearchResult r;
-                    r.id = L"fallback:web";
-                    r.title = L"Search " + label + L" for \"" + trimmed + L"\"";
-                    r.subtitle = L"";
-                    r.category = L"Web";
-                    r.badge = L"WEB";
-                    r.dock_action = url;
-                    r.score = 1;
-                    r.accent = accent;
-                    r.on_execute = [url]() {
-                        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    };
-                    results.push_back(std::move(r));
-                }
-            }
-
             for (auto& r : results) {
                 r.score += config->getFrecencyBoost(input_text, r.id);
             }
@@ -700,8 +720,90 @@ public:
                 return a.score > b.score;
             });
 
-            if (static_cast<int>(results.size()) > config->max_results)
-                results.resize(static_cast<size_t>(config->max_results));
+            if (!active_chip.has_value()) {
+                // 2-Pass per-category quotas + dynamic refill (0-limit categories never refill)
+                applyRootCategoryQuotas(results);
+                list_scroll_offset_ = 0;
+
+                // Zero-match fallbacks: #1 Search Google (default Enter), #2 Ask AI (lower precedence)
+                if (results.empty()) {
+                    std::wstring trimmed = AppConfig::trim(input_text);
+                    if (!trimmed.empty()) {
+                        std::wstring label = L"Google";
+                        std::wstring tmpl = L"https://www.google.com/search?q={q}";
+                        COLORREF accent = RGB(66, 133, 244);
+
+                        if (!config->bangs.empty()) {
+                            const BangDef* def = &config->bangs[0];
+                            for (const auto& b : config->bangs) {
+                                if (toLower(b.trigger) == L"g") { def = &b; break; }
+                            }
+                            label = def->label;
+                            tmpl = def->url_template;
+                            accent = def->color;
+                        }
+
+                        std::wstring url = tmpl;
+                        std::wstring encoded = ShellUtils::urlEncode(trimmed);
+                        size_t pos = url.find(L"{q}");
+                        if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                        else url += encoded;
+                        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+
+                        SearchResult r;
+                        r.id = L"fallback:web";
+                        r.title = L"Search " + label + L" for \"" + trimmed + L"\"";
+                        r.subtitle = L"";
+                        r.category = L"Web";
+                        r.badge = L"WEB";
+                        r.dock_action = url;
+                        r.score = 100;
+                        r.accent = accent;
+                        r.on_execute = [url]() {
+                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        };
+                        results.push_back(std::move(r));
+
+                        if (ctx.ask_ai_direct) {
+                            std::wstring qCopy = trimmed;
+                            SearchResult askR;
+                            askR.id = L"fallback:ask_ai";
+                            askR.title = L"Ask AI: \"" + qCopy + L"\"";
+                            askR.subtitle = L"Start a fresh Gemini chat and send immediately";
+                            askR.category = L"AI";
+                            askR.badge = L"AI";
+                            askR.score = 99; // Strictly lower precedence than Google Search
+                            askR.keep_open = true;
+                            askR.accent = RGB(139, 92, 246);
+                            askR.on_execute = [this, qCopy]() {
+                                preserved_chat_ = false;
+                                preserved_chat_hide_ms_ = 0;
+                                active_chip = ChipInfo{ L"?", L"Ask", RGB(139, 92, 246) };
+                                input_text.clear();
+                                caret_pos = sel_anchor = 0;
+                                quoted_ref_text_.clear();
+                                cleanupTempPastedImages();
+                                attached_ai_images_.clear();
+                                clearChatSelection();
+                                list_scroll_offset_ = 0;
+                                selected_idx = 0;
+                                if (ctx.ask_ai_direct) {
+                                    ctx.ask_ai_direct(qCopy);
+                                }
+                                updateQuery();
+                            };
+                            results.push_back(std::move(askR));
+                        }
+                    }
+                }
+            } else if (isScrollableListActive()) {
+                // Keep ALL matching items for 'cb' and '?' Recent Chats (viewport scrolls)
+                clampListScroll();
+            } else {
+                if (static_cast<int>(results.size()) > config->max_results)
+                    results.resize(static_cast<size_t>(config->max_results));
+                list_scroll_offset_ = 0;
+            }
 
             if (!input_text.empty() && !results.empty()) {
                 std::wstring candidate = !results[0].ghost_text.empty() ? results[0].ghost_text : results[0].title;
@@ -713,12 +815,185 @@ public:
             }
         }
 
-        if (results.empty()) sel_pill_init = false;
-        selected_idx = 0;
+        if (results.empty()) {
+            sel_pill_init = false;
+            selected_idx = 0;
+            list_scroll_offset_ = 0;
+        } else if (isScrollableListActive()) {
+            selected_idx = std::clamp(selected_idx, 0, static_cast<int>(results.size()) - 1);
+            ensureSelectedRowVisible();
+        } else {
+            selected_idx = 0;
+            list_scroll_offset_ = 0;
+        }
+
         recalcTargetHeight();
         presentLayered();
     }
+    
     private:
+
+    template <typename T>
+    static auto clearAppIconCacheIfPresent(T& cache, int) -> decltype(cache.clear(), void()) {
+        cache.clear();
+    }
+    template <typename T>
+    static void clearAppIconCacheIfPresent(T&, long) {}
+
+    uint64_t getCurrentAiChatId() const {
+        return ctx.get_active_ai_chat_id ? ctx.get_active_ai_chat_id() : 0;
+    }
+
+    bool isScrollableListActive() const {
+        if (!active_chip.has_value() || isAnswerOpen()) return false;
+        if (active_chip->trigger == L"cb") return true;
+        if (active_chip->trigger == L"?" && input_text.empty()) return true;
+        return false;
+    }
+
+    int maxListScrollOffset() const {
+        if (!isScrollableListActive()) return 0;
+        int vis = std::max(1, config ? config->max_results : 8);
+        return std::max(0, static_cast<int>(results.size()) - vis);
+    }
+
+    void clampListScroll() {
+        list_scroll_offset_ = std::clamp(list_scroll_offset_, 0, maxListScrollOffset());
+    }
+
+    void getVisibleRange(int& outStart, int& outEnd) const {
+        int total = static_cast<int>(results.size());
+        if (!isScrollableListActive()) {
+            outStart = 0;
+            outEnd = total;
+            return;
+        }
+        int vis = std::max(1, config ? config->max_results : 8);
+        int maxOff = std::max(0, total - vis);
+        outStart = std::clamp(list_scroll_offset_, 0, maxOff);
+        outEnd = std::min(total, outStart + vis);
+    }
+
+    void ensureSelectedRowVisible() {
+        if (!isScrollableListActive()) {
+            list_scroll_offset_ = 0;
+            return;
+        }
+        int vis = std::max(1, config ? config->max_results : 8);
+        if (selected_idx < list_scroll_offset_) {
+            list_scroll_offset_ = selected_idx;
+        } else if (selected_idx >= list_scroll_offset_ + vis) {
+            list_scroll_offset_ = selected_idx - vis + 1;
+        }
+        clampListScroll();
+    }
+
+    void saveCurrentAiDraft() {
+        if (!isChatMode()) return;
+        uint64_t id = getCurrentAiChatId();
+        if (input_text.empty() && quoted_ref_text_.empty()) {
+            ai_chat_drafts_.erase(id);
+        } else {
+            ai_chat_drafts_[id] = AiChatDraft{ input_text, quoted_ref_text_ };
+        }
+    }
+
+    void restoreAiDraftForChat(uint64_t chatId) {
+        auto it = ai_chat_drafts_.find(chatId);
+        if (it != ai_chat_drafts_.end()) {
+            input_text = it->second.input;
+            quoted_ref_text_ = it->second.quote;
+            caret_pos = sel_anchor = input_text.size();
+        } else {
+            input_text.clear();
+            quoted_ref_text_.clear();
+            caret_pos = sel_anchor = 0;
+        }
+    }
+
+    void startFreshAiChat() {
+        if (!isChatMode()) return;
+        saveCurrentAiDraft();
+        if (ctx.start_new_ai_chat) ctx.start_new_ai_chat();
+        preserved_chat_ = false;
+        preserved_chat_hide_ms_ = 0;
+        model_menu_open_ = false;
+        copied_code_snippet.clear();
+        clearChatSelection();
+        cleanupTempPastedImages();
+        attached_ai_images_.clear();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+        }
+        list_scroll_offset_ = 0;
+        selected_idx = 0;
+        restoreAiDraftForChat(0);
+        updateQuery();
+    }
+
+    void applyRootCategoryQuotas(std::vector<SearchResult>& raw) const {
+        if (!config || raw.empty()) return;
+        int maxRes = std::max(1, config->max_results);
+        auto order = config->category_order.empty() ? AppConfig::defaultCategoryOrder() : config->category_order;
+
+        std::vector<SearchResult> calcItems;
+        std::unordered_map<std::wstring, std::vector<SearchResult>> buckets;
+        for (auto& r : raw) {
+            if (r.category == L"Calculator" || r.badge == L"=" || r.id.rfind(L"calc:", 0) == 0) {
+                calcItems.push_back(std::move(r));
+            } else {
+                std::wstring key = AppConfig::mapResultCategoryToBucket(r.category, r.id);
+                buckets[key].push_back(std::move(r));
+            }
+        }
+
+        std::vector<SearchResult> out;
+        out.reserve(static_cast<size_t>(maxRes));
+
+        // Pin live Calculator answer at slot #1
+        for (auto& c : calcItems) {
+            if (static_cast<int>(out.size()) >= maxRes) break;
+            out.push_back(std::move(c));
+        }
+
+        // Pass 1: Take up to each category's max cap in precedence order
+        std::unordered_map<std::wstring, size_t> taken;
+        for (const auto& catKey : order) {
+            if (static_cast<int>(out.size()) >= maxRes) break;
+            int cap = config->getCategoryLimit(catKey);
+            if (cap <= 0) continue; // 0 = hidden in root search & never refills
+            auto it = buckets.find(catKey);
+            if (it == buckets.end()) continue;
+            size_t cnt = std::min(static_cast<size_t>(cap), it->second.size());
+            for (size_t i = 0; i < cnt && static_cast<int>(out.size()) < maxRes; ++i) {
+                out.push_back(std::move(it->second[i]));
+                taken[catKey] = i + 1;
+            }
+        }
+
+        // Pass 2: Dynamically fill remaining empty slots up to max_results (skipping 0-cap buckets)
+        if (static_cast<int>(out.size()) < maxRes) {
+            for (const auto& catKey : order) {
+                if (static_cast<int>(out.size()) >= maxRes) break;
+                int cap = config->getCategoryLimit(catKey);
+                if (cap <= 0) continue;
+                auto it = buckets.find(catKey);
+                if (it == buckets.end()) continue;
+                for (size_t i = taken[catKey]; i < it->second.size() && static_cast<int>(out.size()) < maxRes; ++i) {
+                    out.push_back(std::move(it->second[i]));
+                }
+            }
+        }
+
+        raw = std::move(out);
+    }
+    
     void notifyHostSyncHooks() const {
         if (HWND host = FindWindowW(L"QuickPaletteHostClass", nullptr)) {
             PostMessageW(host, WM_SYNC_NOFOCUS_HOOKS, 0, 0);
@@ -777,12 +1052,16 @@ public:
         for (auto& p : *plugins) {
             if (auto ch = p->matchChip(trig)) {
                 active_chip = ch;
-                input_text.clear();
-                caret_pos = sel_anchor = 0;
+                selected_idx = 0;
+                list_scroll_offset_ = 0;
                 model_menu_open_ = false;
                 clearChatSelection();
-                quoted_ref_text_.clear();
-                if (trig != L"?") {
+                if (trig == L"?") {
+                    restoreAiDraftForChat(getCurrentAiChatId());
+                } else {
+                    input_text.clear();
+                    caret_pos = sel_anchor = 0;
+                    quoted_ref_text_.clear();
                     cleanupTempPastedImages();
                     attached_ai_images_.clear();
                 }
@@ -984,6 +1263,9 @@ public:
 
     void onInputEdited() {
         if (!current_ghost.empty()) current_ghost.clear();
+
+        list_scroll_offset_ = 0;
+        selected_idx = 0;
 
         int newHdrH = computeHeaderHeight();
         if (newHdrH != current_header_h) {
@@ -1476,6 +1758,15 @@ public:
                 hide(false);
                 if (item.on_execute) item.on_execute();
             } });
+
+            if (item.on_pin) {
+                auto pinFn = item.on_pin;
+                menu_items.push_back({ item.is_pinned ? L"Unpin Clip (Ctrl+P)" : L"Pin Clip to Top (Ctrl+P)", [this, pinFn]() {
+                    menu_open = false;
+                    pinFn();
+                } });
+            }
+            
             if (!item.preview_image_path.empty()) {
                 std::wstring imgP = item.preview_image_path;
                 menu_items.push_back({ L"Ask AI with Image", [this, imgP]() {
@@ -1617,7 +1908,9 @@ public:
         int hdrH = effectiveHeaderH();
         int auxH = attachBarHeight() + quoteBarHeight();
         int n = static_cast<int>(results.size());
-        outRowYs.assign(static_cast<size_t>(n), 0.0f);
+        int visStart = 0, visEnd = 0;
+        getVisibleRange(visStart, visEnd);
+        outRowYs.assign(static_cast<size_t>(n), -10000.0f);
 
         if (no_focus_cb_mode_) {
             outHdrTopY = 0;
@@ -1625,12 +1918,12 @@ public:
             float y = 10.0f;
             if (bottomBox) {
                 float bottomCursor = static_cast<float>(winH) - 10.0f;
-                for (int i = 0; i < n; ++i) {
+                for (int i = visStart; i < visEnd; ++i) {
                     bottomCursor -= static_cast<float>(step);
                     outRowYs[static_cast<size_t>(i)] = bottomCursor;
                 }
             } else {
-                for (int i = 0; i < n; ++i) {
+                for (int i = visStart; i < visEnd; ++i) {
                     outRowYs[static_cast<size_t>(i)] = y;
                     y += static_cast<float>(step);
                 }
@@ -1649,10 +1942,10 @@ public:
                 outDockY = 10.0f;
             }
 
-            for (int i = 0; i < n; ++i) {
+            for (int i = visStart; i < visEnd; ++i) {
                 bottomCursor -= static_cast<float>(step);
                 outRowYs[static_cast<size_t>(i)] = bottomCursor;
-                if (grouped && (i == n - 1 || results[static_cast<size_t>(i)].category != results[static_cast<size_t>(i + 1)].category)) {
+                if (grouped && (i == visEnd - 1 || results[static_cast<size_t>(i)].category != results[static_cast<size_t>(i + 1)].category)) {
                     bottomCursor -= static_cast<float>(RECENT_HDR_H);
                     outCatHeaders.push_back({ bottomCursor + 4.0f, results[static_cast<size_t>(i)].category });
                 }
@@ -1671,7 +1964,7 @@ public:
             }
 
             std::wstring lastCat;
-            for (int i = 0; i < n; ++i) {
+            for (int i = visStart; i < visEnd; ++i) {
                 if (grouped && results[static_cast<size_t>(i)].category != lastCat) {
                     outCatHeaders.push_back({ y + 3.0f, results[static_cast<size_t>(i)].category });
                     y += static_cast<float>(RECENT_HDR_H);
@@ -1760,11 +2053,14 @@ public:
         if (dockVis) h += DOCK_H + 8;
 
         if (!results.empty()) {
+            int visStart = 0, visEnd = 0;
+            getVisibleRange(visStart, visEnd);
             h += no_focus_cb_mode_ ? 20 : (dockVis ? 6 : 14);
             bool grouped = !no_focus_cb_mode_ && (config->categorize_results || isRecentChatsMode());
             int step = effectiveRowStep();
             std::wstring lastCat;
-            for (const auto& r : results) {
+            for (int i = visStart; i < visEnd; ++i) {
+                const auto& r = results[static_cast<size_t>(i)];
                 if (grouped && r.category != lastCat) {
                     h += RECENT_HDR_H;
                     lastCat = r.category;
@@ -1899,6 +2195,7 @@ public:
             if (!trimmed.empty() || !attached_ai_images_.empty()) {
                 if (!results.empty() && results[0].on_execute) {
                     auto fn = results[0].on_execute;
+                    ai_chat_drafts_.erase(getCurrentAiChatId());
                     input_text.clear();
                     caret_pos = 0;
                     sel_anchor = 0;
@@ -2426,13 +2723,16 @@ public:
         float iconSz = static_cast<float>(std::clamp(config->icon_size, 12, 22));
         bool showIcons = (config->icon_mode != 3);
 
-        if (!isAns && !results.empty() && !rowYs.empty()) {
+        int visStart = 0, visEnd = 0;
+        getVisibleRange(visStart, visEnd);
+
+        if (!isAns && !results.empty() && !rowYs.empty() && visEnd > visStart) {
             int rowH = config->row_height;
             float rowLeft = static_cast<float>(pad);
             float rowW = std::max(120.0f, static_cast<float>(w - pad * 2));
             rowMeta.resize(results.size());
 
-            for (int i = 0; i < static_cast<int>(results.size()); ++i) {
+            for (int i = visStart; i < visEnd; ++i) {
                 const auto& item = results[static_cast<size_t>(i)];
                 auto& rm = rowMeta[static_cast<size_t>(i)];
                 rm.box = Gdiplus::RectF(rowLeft, rowYs[static_cast<size_t>(i)], rowW, static_cast<float>(rowH));
@@ -2786,18 +3086,14 @@ public:
                     addRoundedRect(thumbPath, trackX, thumbY, 4.0f, thumbH, 2.0f);
                     g.FillPath(&thumbBr, &thumbPath);
                 }
-            } else if (!rowMeta.empty()) {
+            } else if (!rowMeta.empty() && visEnd > visStart) {
                 int rowH = config->row_height;
                 float pillRadius = std::min(static_cast<float>(config->item_radius), static_cast<float>(rowH) * 0.45f);
-                float targetPillY = rowYs[static_cast<size_t>(std::clamp(selected_idx, 0, static_cast<int>(rowYs.size()) - 1))];
-                if (!sel_pill_init || !config->animations || !config->anim_selection) {
-                    sel_pill_y = targetPillY;
-                    sel_pill_init = true;
-                }
+                bool selVisible = (selected_idx >= visStart && selected_idx < visEnd);
 
                 // Subtle Apple-style hover wash on non-selected row
-                if (!menu_open && !model_menu_open_ && hover_row_idx_ >= 0 &&
-                    hover_row_idx_ < static_cast<int>(rowMeta.size()) && hover_row_idx_ != selected_idx) {
+                if (!menu_open && !model_menu_open_ && hover_row_idx_ >= visStart &&
+                    hover_row_idx_ < visEnd && hover_row_idx_ != selected_idx) {
                     const auto& hbox = rowMeta[static_cast<size_t>(hover_row_idx_)].box;
                     Gdiplus::GraphicsPath hp;
                     addRoundedRect(hp, hbox.X, hbox.Y, hbox.Width, hbox.Height, pillRadius);
@@ -2810,36 +3106,43 @@ public:
                     : (no_focus_cb_mode_ ? RGB(52, 211, 153) : config->accent_color);
                 BYTE pr = GetRValue(pillTint), pg = GetGValue(pillTint), pb = GetBValue(pillTint);
 
-                float rowLeft = static_cast<float>(pad);
-                float rowW = std::max(120.0f, static_cast<float>(w - pad * 2));
-                Gdiplus::RectF pillBox(rowLeft, sel_pill_y, rowW, static_cast<float>(rowH));
+                if (selVisible) {
+                    float targetPillY = rowYs[static_cast<size_t>(selected_idx)];
+                    if (!sel_pill_init || !config->animations || !config->anim_selection) {
+                        sel_pill_y = targetPillY;
+                        sel_pill_init = true;
+                    }
+                    float rowLeft = static_cast<float>(pad);
+                    float rowW = std::max(120.0f, static_cast<float>(w - pad * 2));
+                    Gdiplus::RectF pillBox(rowLeft, sel_pill_y, rowW, static_cast<float>(rowH));
 
-                if (config->selection_style == 0) {
-                    Gdiplus::GraphicsPath selPath;
-                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
-                    Gdiplus::SolidBrush selBg(Gdiplus::Color(48, pr, pg, pb));
-                    Gdiplus::Pen selBorder(Gdiplus::Color(95, pr, pg, pb), 1.0f);
-                    g.FillPath(&selBg, &selPath);
-                    g.DrawPath(&selBorder, &selPath);
-                } else if (config->selection_style == 1) {
-                    Gdiplus::GraphicsPath selPath;
-                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
-                    Gdiplus::SolidBrush selBg(Gdiplus::Color(36, pr, pg, pb));
-                    g.FillPath(&selBg, &selPath);
-                } else if (config->selection_style == 2) {
-                    Gdiplus::GraphicsPath selPath;
-                    addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
-                    Gdiplus::Pen selPen(Gdiplus::Color(145, pr, pg, pb), 1.2f);
-                    g.DrawPath(&selPen, &selPath);
-                } else if (config->selection_style == 3) {
-                    Gdiplus::GraphicsPath barPath;
-                    addRoundedRect(barPath, pillBox.X + 2.0f, pillBox.Y + 6.0f, 3.5f, pillBox.Height - 12.0f, 1.7f);
-                    Gdiplus::SolidBrush barBr(Gdiplus::Color(240, pr, pg, pb));
-                    g.FillPath(&barBr, &barPath);
+                    if (config->selection_style == 0) {
+                        Gdiplus::GraphicsPath selPath;
+                        addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                        Gdiplus::SolidBrush selBg(Gdiplus::Color(48, pr, pg, pb));
+                        Gdiplus::Pen selBorder(Gdiplus::Color(95, pr, pg, pb), 1.0f);
+                        g.FillPath(&selBg, &selPath);
+                        g.DrawPath(&selBorder, &selPath);
+                    } else if (config->selection_style == 1) {
+                        Gdiplus::GraphicsPath selPath;
+                        addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                        Gdiplus::SolidBrush selBg(Gdiplus::Color(36, pr, pg, pb));
+                        g.FillPath(&selBg, &selPath);
+                    } else if (config->selection_style == 2) {
+                        Gdiplus::GraphicsPath selPath;
+                        addRoundedRect(selPath, pillBox.X, pillBox.Y, pillBox.Width, pillBox.Height, pillRadius);
+                        Gdiplus::Pen selPen(Gdiplus::Color(145, pr, pg, pb), 1.2f);
+                        g.DrawPath(&selPen, &selPath);
+                    } else if (config->selection_style == 3) {
+                        Gdiplus::GraphicsPath barPath;
+                        addRoundedRect(barPath, pillBox.X + 2.0f, pillBox.Y + 6.0f, 3.5f, pillBox.Height - 12.0f, 1.7f);
+                        Gdiplus::SolidBrush barBr(Gdiplus::Color(240, pr, pg, pb));
+                        g.FillPath(&barBr, &barPath);
+                    }
                 }
 
                 Gdiplus::Pen thumbBorder(Gdiplus::Color(65, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
-                for (int i = 0; i < static_cast<int>(results.size()); ++i) {
+                for (int i = visStart; i < visEnd; ++i) {
                     const auto& item = results[static_cast<size_t>(i)];
                     const auto& rm = rowMeta[static_cast<size_t>(i)];
                     float icX = rm.box.X + 12.0f + (rm.hasNum ? 20.0f : 0.0f);
@@ -2865,6 +3168,33 @@ public:
                             rm.box.X + rm.box.Width - 26.0f, rm.box.Y + (static_cast<float>(rowH) - 13.0f) * 0.5f,
                             13.0f, Gdiplus::Color(225, pr, pg, pb), 1.5f);
                     }
+                }
+
+                // Thin scrollbar indicator for scrollable 'cb' and '?' Recent Chats lists
+                if (isScrollableListActive() && static_cast<int>(results.size()) > (visEnd - visStart)) {
+                    float topRowY = std::min(rowYs[static_cast<size_t>(visStart)], rowYs[static_cast<size_t>(visEnd - 1)]);
+                    float botRowY = std::max(rowYs[static_cast<size_t>(visStart)], rowYs[static_cast<size_t>(visEnd - 1)]) + static_cast<float>(rowH);
+                    float trackX = static_cast<float>(w - pad) - 2.0f;
+                    float trackY = topRowY + 4.0f;
+                    float trackH = std::max(16.0f, (botRowY - topRowY) - 8.0f);
+                    float totalF = static_cast<float>(results.size());
+                    float visF = static_cast<float>(visEnd - visStart);
+                    float thumbH = std::max(24.0f, trackH * (visF / totalF));
+                    int maxOff = maxListScrollOffset();
+                    float ratio = (maxOff > 0) ? (static_cast<float>(list_scroll_offset_) / static_cast<float>(maxOff)) : 0.0f;
+                    float thumbY = isInputAtBottom()
+                        ? (trackY + (1.0f - ratio) * (trackH - thumbH))
+                        : (trackY + ratio * (trackH - thumbH));
+
+                    Gdiplus::SolidBrush trackBr(Gdiplus::Color(28, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                    Gdiplus::GraphicsPath trPath;
+                    addRoundedRect(trPath, trackX, trackY, 3.5f, trackH, 1.75f);
+                    g.FillPath(&trackBr, &trPath);
+
+                    Gdiplus::SolidBrush thumbBr(Gdiplus::Color(145, pr, pg, pb));
+                    Gdiplus::GraphicsPath thPath;
+                    addRoundedRect(thPath, trackX, thumbY, 3.5f, thumbH, 1.75f);
+                    g.FillPath(&thumbBr, &thPath);
                 }
             }
         }
@@ -3005,7 +3335,7 @@ public:
                         static_cast<float>(pad + 10), ch.y, static_cast<float>(w - pad * 2 - 20), 18.0f, 0, false, true);
                 }
 
-                for (int i = 0; i < static_cast<int>(results.size()); ++i) {
+                for (int i = visStart; i < visEnd; ++i) {
                     const auto& item = results[static_cast<size_t>(i)];
                     const auto& rm = rowMeta[static_cast<size_t>(i)];
 
@@ -3462,6 +3792,17 @@ public:
 
         case WM_MOUSEWHEEL: {
             if (self->model_menu_open_ || self->menu_open) return 0;
+            if (!self->isAnswerOpen() && self->maxListScrollOffset() > 0) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                int lines = std::max(1, std::abs(delta) / WHEEL_DELTA);
+                bool scrollFurther = self->isInputAtBottom() ? (delta > 0) : (delta < 0);
+                self->list_scroll_offset_ = std::clamp(
+                    self->list_scroll_offset_ + (scrollFurther ? lines : -lines),
+                    0, self->maxListScrollOffset());
+                self->sel_pill_init = false;
+                self->presentLayered();
+                return 0;
+            }
             if (self->isAnswerOpen() && self->answer_max_scroll > 0.0f) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 float step = self->computeMouseWheelStep(delta);
@@ -3554,7 +3895,8 @@ public:
                     std::vector<float> rYs;
                     std::vector<CatHeader> chs;
                     self->computeLayoutMetrics(static_cast<int>(std::round(self->current_height)), hdrTop, dY, rYs, chs);
-                    float desiredY = (idx < static_cast<int>(rYs.size())) ? rYs[static_cast<size_t>(idx)] : self->sel_pill_y;
+                    float desiredY = (idx < static_cast<int>(rYs.size()) && rYs[static_cast<size_t>(idx)] > -5000.0f)
+                        ? rYs[static_cast<size_t>(idx)] : self->sel_pill_y;
 
                     if (std::abs(self->sel_pill_y - desiredY) > 0.4f) {
                         if (self->config->animations && self->config->anim_selection) {
@@ -3649,6 +3991,21 @@ public:
             if (ctrl && wp == 'O' && self->isChatMode()) {
                 self->pickImagesForAi();
                 return 0;
+            }
+
+            if (ctrl && wp == 'N' && self->isChatMode()) {
+                self->startFreshAiChat();
+                return 0;
+            }
+
+            if (ctrl && wp == 'P' && !ansOpen) {
+                self->flushPendingQuery();
+                if (self->selected_idx >= 0 && self->selected_idx < static_cast<int>(self->results.size()) &&
+                    self->results[static_cast<size_t>(self->selected_idx)].on_pin) {
+                    auto pinFn = self->results[static_cast<size_t>(self->selected_idx)].on_pin;
+                    pinFn();
+                    return 0;
+                }
             }
 
             if (alt && self->config->show_quick_numbers && !ansOpen) {
@@ -3866,14 +4223,22 @@ public:
                 } else {
                     self->flushPendingQuery();
                     if (!self->results.empty()) {
-                        int dir = isDown ? 1 : -1;
-                        if (self->isInputAtBottom()) dir = -dir;
                         int n = static_cast<int>(self->results.size());
-                        self->selected_idx = (self->selected_idx + dir + n) % n;
+                        if (self->isScrollableListActive() && (wp == VK_PRIOR || wp == VK_NEXT)) {
+                            int step = std::max(1, self->config->max_results - 1);
+                            int dir = (wp == VK_NEXT) ? 1 : -1;
+                            if (self->isInputAtBottom()) dir = -dir;
+                            self->selected_idx = std::clamp(self->selected_idx + dir * step, 0, n - 1);
+                        } else {
+                            int dir = isDown ? 1 : -1;
+                            if (self->isInputAtBottom()) dir = -dir;
+                            self->selected_idx = (self->selected_idx + dir + n) % n;
+                        }
+                        self->ensureSelectedRowVisible();
                         if (!self->config->animations || !self->config->anim_selection) {
                             int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
                             self->computeLayoutMetrics(static_cast<int>(std::round(self->current_height)), hdrTop, dY, rYs, chs);
-                            if (self->selected_idx < static_cast<int>(rYs.size())) {
+                            if (self->selected_idx < static_cast<int>(rYs.size()) && rYs[static_cast<size_t>(self->selected_idx)] > -5000.0f) {
                                 self->sel_pill_y = rYs[static_cast<size_t>(self->selected_idx)];
                             }
                         } else {
@@ -3893,6 +4258,7 @@ public:
                 } else if (!self->results.empty() && !ansOpen) {
                     int n = static_cast<int>(self->results.size());
                     self->selected_idx = shift ? (self->selected_idx - 1 + n) % n : (self->selected_idx + 1) % n;
+                    self->ensureSelectedRowVisible();
                     if (self->config->animations && self->config->anim_selection) self->ensureAnimTimer();
                     self->presentLayered();
                 }
@@ -3943,6 +4309,9 @@ public:
                     self->recalcTargetHeight();
                     self->updateQuery();
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
+                if (self->isChatMode()) self->saveCurrentAiDraft();
+                    self->preserved_chat_hide_ms_ = 0;
+                    self->list_scroll_offset_ = 0;
                     self->active_chip.reset();
                     self->preserved_chat_ = false;
                     self->model_menu_open_ = false;
@@ -4309,7 +4678,7 @@ public:
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && self->is_visible &&
                 !self->no_focus_cb_mode_ && !self->modal_dialog_open_) {
-                self->hide(self->isChatMode() && self->isAnswerOpen());
+                self->hide(self->isChatMode());
             }
             return 0;
         }

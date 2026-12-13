@@ -71,6 +71,8 @@ class SettingsGuiPlugin : public IPlugin {
     bool models_loading_ = false;
     std::vector<std::wstring> visible_order_models_;
     int model_drag_idx_ = -1;
+    int cat_drag_idx_ = -1;
+    bool syncing_cat_edits_ = false;
 
     // App Icon Studio state (Tab 4)
     std::vector<LineIcons::CachedAppInfo> studio_apps_;
@@ -215,6 +217,15 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ADD_FOLDER,
         IDC_BANGS,
         IDC_CMDS,
+        IDC_CAT_ORDER,
+        IDC_CAT_UP,
+        IDC_CAT_DOWN,
+        IDC_CAT_RESET,
+        IDC_LIM_APPS,
+        IDC_LIM_SETTINGS,
+        IDC_LIM_FILES,
+        IDC_LIM_COMMANDS,
+        IDC_LIM_OTHER,
 
         // Tab 6: AI & Clipboard
         IDC_API_KEY = 660,
@@ -594,6 +605,109 @@ private:
         case WM_NCDESTROY:
             RemovePropW(h, L"QPSelf");
             RemovePropW(h, L"QPOldProc");
+            break;
+        }
+        return CallWindowProcW(oldProc, h, msg, wp, lp);
+    }
+
+    void syncCategoryOrderListBox(HWND h, int selectIdx = -1) {
+        HWND lb = GetDlgItem(h, IDC_CAT_ORDER);
+        if (!lb) return;
+        if (draft_.category_order.empty()) {
+            draft_.category_order = AppConfig::defaultCategoryOrder();
+        }
+        if (selectIdx < 0) {
+            selectIdx = static_cast<int>(SendMessageW(lb, LB_GETCURSEL, 0, 0));
+        }
+
+        SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+        for (size_t i = 0; i < draft_.category_order.size(); ++i) {
+            const std::wstring& key = draft_.category_order[i];
+            int cap = draft_.getCategoryLimit(key);
+            std::wstring capTag = (cap <= 0) ? L"Off" : (L"Max " + std::to_wstring(cap));
+            std::wstring row = std::to_wstring(i + 1) + L".  " +
+                AppConfig::categoryDisplayName(key) + L"  (" + capTag + L")";
+            SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+        }
+        int n = static_cast<int>(draft_.category_order.size());
+        if (n > 0) {
+            int clampedSel = (selectIdx >= 0 && selectIdx < n) ? selectIdx : 0;
+            SendMessageW(lb, LB_SETCURSEL, static_cast<WPARAM>(clampedSel), 0);
+        }
+        SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(lb, nullptr, FALSE);
+    }
+
+    void syncCategoryLimitEditsFromDraft(HWND h) {
+        syncing_cat_edits_ = true;
+        auto setNum = [&](int id, int v) {
+            HWND ed = GetDlgItem(h, id);
+            if (ed) SetWindowTextW(ed, std::to_wstring(std::clamp(v, 0, 10)).c_str());
+        };
+        setNum(IDC_LIM_APPS,     draft_.limit_apps);
+        setNum(IDC_LIM_SETTINGS, draft_.limit_settings);
+        setNum(IDC_LIM_FILES,    draft_.limit_files);
+        setNum(IDC_LIM_COMMANDS, draft_.limit_commands);
+        setNum(IDC_LIM_OTHER,    draft_.limit_other);
+        syncing_cat_edits_ = false;
+    }
+
+    void reorderCategory(HWND h, int fromIdx, int toIdx) {
+        int n = static_cast<int>(draft_.category_order.size());
+        if (fromIdx < 0 || fromIdx >= n || toIdx < 0 || toIdx >= n || fromIdx == toIdx) return;
+
+        std::wstring moved = draft_.category_order[static_cast<size_t>(fromIdx)];
+        draft_.category_order.erase(draft_.category_order.begin() + fromIdx);
+        draft_.category_order.insert(draft_.category_order.begin() + toIdx, moved);
+        syncCategoryOrderListBox(h, toIdx);
+    }
+
+    static LRESULT CALLBACK catOrderListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<SettingsGuiPlugin*>(GetPropW(h, L"QPCatSelf"));
+        auto oldProc = reinterpret_cast<WNDPROC>(GetPropW(h, L"QPCatOldProc"));
+        if (!self || !oldProc) return DefWindowProcW(h, msg, wp, lp);
+
+        switch (msg) {
+        case WM_LBUTTONDOWN: {
+            LRESULT lr = CallWindowProcW(oldProc, h, msg, wp, lp);
+            DWORD pt = MAKELPARAM(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            LRESULT hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, pt);
+            if (HIWORD(hit) == 0) {
+                int idx = LOWORD(hit);
+                if (idx >= 0 && idx < static_cast<int>(self->draft_.category_order.size())) {
+                    self->cat_drag_idx_ = idx;
+                    SetCapture(h);
+                }
+            }
+            return lr;
+        }
+        case WM_MOUSEMOVE: {
+            if (self->cat_drag_idx_ >= 0 && (wp & MK_LBUTTON)) {
+                int count = static_cast<int>(self->draft_.category_order.size());
+                if (count > 1) {
+                    short y = static_cast<short>(HIWORD(lp));
+                    LRESULT hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(8, std::max<short>(2, y)));
+                    int target = std::clamp(static_cast<int>(LOWORD(hit)), 0, count - 1);
+                    if (target != self->cat_drag_idx_) {
+                        self->reorderCategory(GetParent(h), self->cat_drag_idx_, target);
+                        self->cat_drag_idx_ = target;
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+            if (self->cat_drag_idx_ >= 0) {
+                self->cat_drag_idx_ = -1;
+                if (GetCapture() == h) ReleaseCapture();
+            }
+            break;
+        case WM_NCDESTROY:
+            RemovePropW(h, L"QPCatSelf");
+            RemovePropW(h, L"QPCatOldProc");
             break;
         }
         return CallWindowProcW(oldProc, h, msg, wp, lp);
@@ -1736,24 +1850,67 @@ private:
         addCtrl(4, L"STATIC", L"Imported images stay cached on disk and support all presets above.", 0, rx, 506, rw, 28, 0);
 
         // ==================== TAB 5: SEARCH & RULES ====================
-        addCtrl(5, L"STATIC", L"Indexed Folders (keeps HDD fast):", 0, cx, 56, 300, 20, 0);
-        addCtrl(5, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, cx + cw - 135, 52, 135, 26, IDC_ADD_FOLDER,
+        addCtrl(5, L"STATIC", L"Root Search Precedence & Per-Category Caps (drag to reorder; 0 = disabled, refills empty slots):", 0, cx, 50, cw, 18, 0);
+
+        HWND catLb = addCtrl(5, L"LISTBOX", L"", WS_BORDER | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            cx, 72, 240, 106, IDC_CAT_ORDER,
+            L"Drag any category up or down to set root-search precedence (top = highest priority). Empty slots dynamically refill in this same order.", true);
+        if (catLb) {
+            SetPropW(catLb, L"QPCatSelf", this);
+            WNDPROC prevCatProc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(catLb, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(catOrderListProc)));
+            SetPropW(catLb, L"QPCatOldProc", reinterpret_cast<HANDLE>(prevCatProc));
+        }
+
+        addCtrl(5, L"BUTTON", L"Move Up",   BS_OWNERDRAW, cx + 248, 72,  94, 32, IDC_CAT_UP,    L"Raise selected category's precedence.");
+        addCtrl(5, L"BUTTON", L"Move Down", BS_OWNERDRAW, cx + 248, 110, 94, 32, IDC_CAT_DOWN,  L"Lower selected category's precedence.");
+        addCtrl(5, L"BUTTON", L"Reset",     BS_OWNERDRAW, cx + 248, 148, 94, 30, IDC_CAT_RESET, L"Restore default category order (Apps, Settings, Files, Commands, Other) and caps.");
+
+        int lx1 = cx + 356;
+        int lx2 = cx + 518;
+        syncing_cat_edits_ = true;
+        addCtrl(5, L"STATIC", L"Apps Max:",     0, lx1, 75,  80, 20, 0);
+        addCtrl(5, L"EDIT", std::to_wstring(std::clamp(draft_.limit_apps, 0, 10)).c_str(),     WS_BORDER | ES_NUMBER, lx1 + 82, 72,  48, 24, IDC_LIM_APPS,
+            L"Max Apps shown in Pass 1 (0-10). Set 0 to hide Apps from root search.", true);
+
+        addCtrl(5, L"STATIC", L"Settings Max:", 0, lx2, 75,  90, 20, 0);
+        addCtrl(5, L"EDIT", std::to_wstring(std::clamp(draft_.limit_settings, 0, 10)).c_str(), WS_BORDER | ES_NUMBER, lx2 + 92, 72,  48, 24, IDC_LIM_SETTINGS,
+            L"Max Windows Settings shown in Pass 1 (0-10). Set 0 to hide from root search.", true);
+
+        addCtrl(5, L"STATIC", L"Files Max:",    0, lx1, 109, 80, 20, 0);
+        addCtrl(5, L"EDIT", std::to_wstring(std::clamp(draft_.limit_files, 0, 10)).c_str(),    WS_BORDER | ES_NUMBER, lx1 + 82, 106, 48, 24, IDC_LIM_FILES,
+            L"Max local Files shown in Pass 1 (0-10). Set 0 to hide from root search.", true);
+
+        addCtrl(5, L"STATIC", L"Commands:",     0, lx2, 109, 90, 20, 0);
+        addCtrl(5, L"EDIT", std::to_wstring(std::clamp(draft_.limit_commands, 0, 10)).c_str(), WS_BORDER | ES_NUMBER, lx2 + 92, 106, 48, 24, IDC_LIM_COMMANDS,
+            L"Max Commands & Power Plans shown in Pass 1 (0-10). Set 0 to hide.", true);
+
+        addCtrl(5, L"STATIC", L"Other Max:",    0, lx1, 143, 80, 20, 0);
+        addCtrl(5, L"EDIT", std::to_wstring(std::clamp(draft_.limit_other, 0, 10)).c_str(),    WS_BORDER | ES_NUMBER, lx1 + 82, 140, 48, 24, IDC_LIM_OTHER,
+            L"Max Other items (URLs, Recent Clip, Web) in Pass 1 (0-10). Calculator always stays #1.", true);
+
+        addCtrl(5, L"STATIC", L"0-10 per type\r\n0 = off (no refill)", 0, lx2, 138, 146, 34, 0);
+        syncing_cat_edits_ = false;
+        syncCategoryOrderListBox(h, 0);
+
+        addCtrl(5, L"STATIC", L"Indexed Folders (keeps HDD fast):", 0, cx, 194, 300, 18, 0);
+        addCtrl(5, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, cx + cw - 135, 190, 135, 24, IDC_ADD_FOLDER,
             L"Browse for a folder to include in QuickPalette's fast file search.");
         std::wstring foldersTxt;
         for (const auto& f : draft_.search_folders) foldersTxt += f + L"\r\n";
-        addCtrl(5, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 84, cw, 114, IDC_FOLDERS,
+        addCtrl(5, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 218, cw, 84, IDC_FOLDERS,
             L"One folder path per line. Only these folders are scanned for local files.", true);
 
-        addCtrl(5, L"STATIC", L"Web Bangs (Format: trigger=Chip Label|https://site.com/search?q={q}):", 0, cx, 210, cw, 20, 0);
+        addCtrl(5, L"STATIC", L"Web Bangs (Format: trigger=Chip Label|https://site.com/search?q={q}):", 0, cx, 310, cw, 18, 0);
         std::wstring bangsTxt;
         for (const auto& b : draft_.bangs) bangsTxt += b.trigger + L"=" + b.label + L"|" + b.url_template + L"\r\n";
-        addCtrl(5, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 232, cw, 130, IDC_BANGS,
+        addCtrl(5, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 330, cw, 100, IDC_BANGS,
             L"Type trigger + Space (e.g. g, yt, gh) to search directly on that site.", true);
 
-        addCtrl(5, L"STATIC", L"Custom Commands (Format: Command Name=executable or shell command):", 0, cx, 376, cw, 20, 0);
+        addCtrl(5, L"STATIC", L"Custom Commands (Format: Command Name=executable or shell command):", 0, cx, 438, cw, 18, 0);
         std::wstring cmdsTxt;
         for (const auto& c : draft_.custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
-        addCtrl(5, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 398, cw, 130, IDC_CMDS,
+        addCtrl(5, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, cx, 458, cw, 98, IDC_CMDS,
             L"Define custom launch commands searchable by name.", true);
 
         // ==================== TAB 6: AI & CLIPBOARD ====================
@@ -1956,6 +2113,16 @@ private:
         }
 
         // Tab 5: Folders, Bangs, Commands
+        draft_.limit_apps     = AppConfig::parseClampedLimit(getEditText(GetDlgItem(h, IDC_LIM_APPS)),     draft_.limit_apps);
+        draft_.limit_settings = AppConfig::parseClampedLimit(getEditText(GetDlgItem(h, IDC_LIM_SETTINGS)), draft_.limit_settings);
+        draft_.limit_files    = AppConfig::parseClampedLimit(getEditText(GetDlgItem(h, IDC_LIM_FILES)),    draft_.limit_files);
+        draft_.limit_commands = AppConfig::parseClampedLimit(getEditText(GetDlgItem(h, IDC_LIM_COMMANDS)), draft_.limit_commands);
+        draft_.limit_other    = AppConfig::parseClampedLimit(getEditText(GetDlgItem(h, IDC_LIM_OTHER)),    draft_.limit_other);
+        if (draft_.category_order.empty()) {
+            draft_.category_order = AppConfig::defaultCategoryOrder();
+        }
+        syncCategoryLimitEditsFromDraft(h);
+        syncCategoryOrderListBox(h);
         draft_.search_folders.clear();
         std::wstringstream fs(getEditText(GetDlgItem(h, IDC_FOLDERS)));
         while (std::getline(fs, line)) {
@@ -2482,6 +2649,20 @@ private:
                 return 0;
             }
 
+            if (id >= IDC_LIM_APPS && id <= IDC_LIM_OTHER && code == EN_CHANGE && !self->syncing_cat_edits_) {
+                std::wstring txt = getEditText(GetDlgItem(h, id));
+                if (!txt.empty()) {
+                    int val = AppConfig::parseClampedLimit(txt, 0);
+                    if (id == IDC_LIM_APPS)          self->draft_.limit_apps = val;
+                    else if (id == IDC_LIM_SETTINGS) self->draft_.limit_settings = val;
+                    else if (id == IDC_LIM_FILES)    self->draft_.limit_files = val;
+                    else if (id == IDC_LIM_COMMANDS) self->draft_.limit_commands = val;
+                    else if (id == IDC_LIM_OTHER)    self->draft_.limit_other = val;
+                    self->syncCategoryOrderListBox(h);
+                }
+                return 0;
+            }
+
             switch (id) {
             case IDC_SHOW_PREVIEW_1:
             case IDC_SHOW_PREVIEW_2: self->showLivePreview(h, 2500); break;
@@ -2668,16 +2849,41 @@ private:
             }
             case IDC_CB_CLEAR: {
                 std::error_code ec;
+                std::filesystem::remove(std::filesystem::path(AppConfig::getExeDir()) / L"clipboard.dat", ec);
                 std::filesystem::remove(std::filesystem::path(getClipboardPath()), ec);
-                std::filesystem::remove_all(std::filesystem::path(getClipboardImagesDirPath()), ec);
                 QpMarkdown::ImageCache::instance().clear();
                 if (self->ctx_ && self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"Clipboard history & saved images cleared.");
+                self->setStatus(h, L"Unpinned clipboard history cleared (pinned clips preserved).");
                 break;
             }
             case IDC_ADD_FOLDER:
                 self->browseAndAddFolder(h);
                 break;
+
+            case IDC_CAT_UP: {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(h, IDC_CAT_ORDER), LB_GETCURSEL, 0, 0));
+                if (sel > 0) self->reorderCategory(h, sel, sel - 1);
+                break;
+            }
+            case IDC_CAT_DOWN: {
+                int sel = static_cast<int>(SendMessageW(GetDlgItem(h, IDC_CAT_ORDER), LB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel + 1 < static_cast<int>(self->draft_.category_order.size())) {
+                    self->reorderCategory(h, sel, sel + 1);
+                }
+                break;
+            }
+            case IDC_CAT_RESET:
+                self->draft_.category_order = AppConfig::defaultCategoryOrder();
+                self->draft_.limit_apps = 4;
+                self->draft_.limit_settings = 2;
+                self->draft_.limit_files = 2;
+                self->draft_.limit_commands = 2;
+                self->draft_.limit_other = 2;
+                self->syncCategoryLimitEditsFromDraft(h);
+                self->syncCategoryOrderListBox(h, 0);
+                self->setStatus(h, L"Category precedence & caps reset. Click Save & Apply to keep.");
+                break;
+            
             case IDC_UNHIDE:
                 if (self->ctx_ && self->ctx_->config) {
                     self->ctx_->config->hidden_ids.clear();

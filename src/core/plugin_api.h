@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,9 +43,11 @@ struct SearchResult {
     std::wstring ghost_text;         // Optional full completion string for Tab ghost-text
     int score = 0;                   // Higher = shown first
     bool keep_open = false;          // If true, pressing Enter keeps the palette open
+    bool is_pinned = false;          // If true, visually marked as pinned (e.g. pinned Clipboard items)
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
     std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat or clipboard item)
+    std::function<void()> on_pin;    // Optional pin/unpin toggle (e.g. Ctrl+P on Clipboard items)
 };
 
 struct AppContext {
@@ -59,11 +62,20 @@ struct AppContext {
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
     std::function<void(const std::wstring& query)> restore_ai_query;
 
-    // Quick AI model switcher & active quota callbacks (registered by QuickAnswerPlugin)
+    // QuickPalette internal action hooks (used by Inline Quick Actions)
+    std::function<void()> open_settings;
+    std::function<void()> clear_icon_cache;
+    std::function<void()> exit_app;
+
+    // Quick AI model switcher, chat lifecycle & quota callbacks (registered by QuickAnswerPlugin)
     std::function<std::vector<AiModelMenuItem>()> get_ai_model_menu;
     std::function<void(const std::wstring& modelId)> select_ai_model;
     std::function<std::wstring()> get_active_ai_model_tag;
     std::function<std::wstring(const std::wstring& modelId)> get_ai_model_usage_summary;
+    std::function<uint64_t()> get_active_ai_chat_id;
+    std::function<void()> start_new_ai_chat;
+    std::function<void(const std::wstring& query)> ask_ai_direct;
+    std::function<void(uint64_t chatId)> on_ai_session_opened;
 };
 
 class IPlugin {
