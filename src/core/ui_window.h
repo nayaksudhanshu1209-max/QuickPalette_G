@@ -1355,59 +1355,70 @@ private:
         if (fn) fn();
     }
 
-    static std::vector<std::wstring> validThinkingLevelsForModel(const std::wstring& model) {
-        std::wstring low = toLower(model);
-        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
-        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
-            return { L"low", L"medium", L"high", L"xhigh" };
+    std::wstring activeAiModel() const {
+        if (!config) return L"gemini-4-hydrogen";
+        if (config->ai_provider == 1) {
+            return config->groq_model.empty() ? L"openai/gpt-oss-120b" : config->groq_model;
         }
-        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
-            return { L"low", L"medium", L"high" };
-        }
-        return { L"minimal", L"low", L"medium", L"high" };
+        return config->gemini_model.empty() ? L"gemini-4-hydrogen" : config->gemini_model;
     }
 
-    static std::wstring clampThinkingForModel(const std::wstring& model, const std::wstring& level) {
-        auto valid = validThinkingLevelsForModel(model);
-        if (valid.empty()) return L"off";
-        std::wstring req = toLower(level);
-        if (req.empty()) req = valid.front();
-        for (const auto& v : valid) {
-            if (v == req) return v;
-        }
-        if (req == L"minimal") return valid.front();
-        if (req == L"xhigh") return valid.back();
-        return valid.front();
-    }
+    std::vector<std::wstring> getPickerModelsForProvider(int provider) const {
+        std::vector<std::wstring> out;
+        auto addUnique = [&](const std::wstring& m) {
+            if (m.empty()) return;
+            std::wstring low = toLower(m);
+            for (const auto& ex : out) {
+                if (toLower(ex) == low) return;
+            }
+            out.push_back(m);
+        };
 
-    static std::wstring shortThinkingTag(const std::wstring& level) {
-        if (level == L"minimal") return L"min";
-        if (level == L"medium") return L"med";
-        return level;
-    }
+        auto live = AiModels::Registry::instance().getModels(provider);
+        for (const auto& m : live) addUnique(m);
 
-    static std::wstring formatModelPillLabel(const std::wstring& model, const std::wstring& level) {
-        std::wstring m = model.empty() ? L"gemini-4-hydrogen" : model;
-        std::wstring shortM = (m.rfind(L"gemini-", 0) == 0 && m.size() > 7) ? m.substr(7) : m;
-        std::wstring eff = clampThinkingForModel(m, level);
-        if (eff == L"off") return shortM;
-        return shortM + L" \u00B7 " + shortThinkingTag(eff);
-    }
-
-    void applyAiModelSelection(const std::wstring& model, const std::wstring& level) {
-        if (!config) return;
-        config->gemini_model = model;
-        config->gemini_thinking_level = clampThinkingForModel(model, level);
-        config->save();
-        {
-            std::lock_guard<std::mutex> lock(answer_mtx);
-            if (answer_open &&
-                answer_title.find(L"Streaming") == std::wstring::npos &&
-                answer_title.find(L"Thinking") == std::wstring::npos &&
-                answer_title.find(L"Switching") == std::wstring::npos) {
-                answer_title = formatModelPillLabel(config->gemini_model, config->gemini_thinking_level);
+        if (provider == 1) {
+            if (config && !config->groq_model.empty()) addUnique(config->groq_model);
+            if (out.empty()) {
+                addUnique(L"openai/gpt-oss-120b");
+                addUnique(L"qwen/qwen3.8-27b");
+                addUnique(L"openai/gpt-oss-20b");
+                addUnique(L"meta-models/muse-spark-open");
+            }
+        } else {
+            if (config && !config->gemini_model.empty()) addUnique(config->gemini_model);
+            if (out.empty()) {
+                addUnique(L"gemini-4-hydrogen");
+                addUnique(L"gemini-3.8-flash");
+                addUnique(L"gemini-3.5-flash-lite");
+                addUnique(L"gemini-3.1-flash-lite");
+                addUnique(L"gemma-4-31b-it");
             }
         }
+        return out;
+    }
+
+    void refreshActiveAiTitle() {
+        if (!config) return;
+        std::lock_guard<std::mutex> lock(answer_mtx);
+        if (answer_open &&
+            answer_title.find(L"Streaming") == std::wstring::npos &&
+            answer_title.find(L"Thinking") == std::wstring::npos &&
+            answer_title.find(L"Switching") == std::wstring::npos) {
+            answer_title = AiModels::formatModelPillLabel(
+                config->ai_provider, activeAiModel(), config->gemini_thinking_level
+            );
+        }
+    }
+
+    void applyAiSelection(int provider, const std::wstring& model, const std::wstring& level) {
+        if (!config) return;
+        config->ai_provider = (provider == 1) ? 1 : 0;
+        if (config->ai_provider == 1) config->groq_model = model;
+        else config->gemini_model = model;
+        config->gemini_thinking_level = AiModels::clampThinkingLevel(config->ai_provider, model, level);
+        config->save();
+        refreshActiveAiTitle();
         menu_open = false;
         ai_picker_menu_ = false;
         recalcTargetHeight();
@@ -1416,28 +1427,32 @@ private:
 
     void cycleAiThinkingLevel() {
         if (!config) return;
-        auto valid = validThinkingLevelsForModel(config->gemini_model);
+        int prov = config->ai_provider;
+        std::wstring m = activeAiModel();
+        auto valid = AiModels::validThinkingLevels(prov, m);
         if (valid.empty()) return;
-        std::wstring cur = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+        std::wstring cur = AiModels::clampThinkingLevel(prov, m, config->gemini_thinking_level);
         size_t nextIdx = 0;
         for (size_t i = 0; i < valid.size(); ++i) {
             if (valid[i] == cur) { nextIdx = (i + 1) % valid.size(); break; }
         }
-        applyAiModelSelection(config->gemini_model, valid[nextIdx]);
+        applyAiSelection(prov, m, valid[nextIdx]);
     }
 
     void openAiThinkingPickerMenu() {
         if (!config) return;
-        auto valid = validThinkingLevelsForModel(config->gemini_model);
+        int prov = config->ai_provider;
+        std::wstring m = activeAiModel();
+        auto valid = AiModels::validThinkingLevels(prov, m);
         menu_items.clear();
         menu_idx = 0;
         ai_picker_menu_ = true;
 
-        std::wstring cur = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+        std::wstring cur = AiModels::clampThinkingLevel(prov, m, config->gemini_thinking_level);
         for (size_t i = 0; i < valid.size(); ++i) {
             std::wstring lvl = valid[i];
             std::wstring lbl = (lvl == cur ? L"\u2713 " : L"   ");
-            if (lvl == L"minimal") lbl += L"Minimal (Instant)";
+            if (lvl == L"minimal") lbl += (prov == 1) ? L"None (Instant)" : L"Minimal (Instant)";
             else if (lvl == L"low") lbl += L"Low (Fast)";
             else if (lvl == L"medium") lbl += L"Medium (Balanced)";
             else if (lvl == L"high") lbl += L"High (Thinking)";
@@ -1445,11 +1460,37 @@ private:
             else lbl += lvl;
 
             if (lvl == cur) menu_idx = (int)i;
-            menu_items.push_back({ lbl, [this, lvl]() {
-                applyAiModelSelection(config->gemini_model, lvl);
+            menu_items.push_back({ lbl, [this, prov, m, lvl]() {
+                applyAiSelection(prov, m, lvl);
             } });
         }
-        menu_items.push_back({ L"\u2190 Back to Models", [this]() { openAiModelPickerMenu(); } });
+        menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
+        menu_open = !menu_items.empty();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void openAiProviderModelsMenu(int provider) {
+        if (!config) return;
+        menu_items.clear();
+        menu_idx = 0;
+        ai_picker_menu_ = true;
+
+        auto models = getPickerModelsForProvider(provider);
+        std::wstring curM = toLower(provider == 1 ? config->groq_model : config->gemini_model);
+        bool isActiveProv = (config->ai_provider == provider);
+
+        size_t limit = std::min<size_t>(models.size(), 9);
+        for (size_t i = 0; i < limit; ++i) {
+            std::wstring m = models[i];
+            bool active = isActiveProv && (toLower(m) == curM);
+            if (active) menu_idx = (int)i;
+            std::wstring lbl = (active ? L"\u2713 " : L"   ") + AiModels::shortModelName(provider, m);
+            menu_items.push_back({ lbl, [this, provider, m]() {
+                applyAiSelection(provider, m, config->gemini_thinking_level);
+            } });
+        }
+        menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
         menu_open = !menu_items.empty();
         recalcTargetHeight();
         presentLayered();
@@ -1461,36 +1502,78 @@ private:
         menu_idx = 0;
         ai_picker_menu_ = true;
 
-        std::wstring curM = toLower(config->gemini_model);
-        std::wstring curL = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+        int prov = config->ai_provider;
+        std::wstring curModel = activeAiModel();
+        std::wstring curModelLow = toLower(curModel);
+        std::wstring curLvl = AiModels::clampThinkingLevel(prov, curModel, config->gemini_thinking_level);
 
-        struct Preset { const wchar_t* label; const wchar_t* model; const wchar_t* lvl; };
-        static const Preset kPresets[] = {
-            { L"Instant \u00B7 3.5-lite (min)", L"gemini-3.5-flash-lite", L"minimal" },
-            { L"Fast \u00B7 4-hydrogen (low)",    L"gemini-4-hydrogen",     L"low"     },
-            { L"Balanced \u00B7 4-hydrogen",      L"gemini-4-hydrogen",     L"medium"  },
-            { L"Thinking \u00B7 4-hydrogen",      L"gemini-4-hydrogen",     L"high"    },
-            { L"Deep \u00B7 4-hydrogen (xhigh)",  L"gemini-4-hydrogen",     L"xhigh"   },
-            { L"Backup \u00B7 3.8-flash (low)",   L"gemini-3.8-flash",      L"low"     },
-            { L"Open \u00B7 gemma-4-31b",         L"gemma-4-31b-it",        L"off"     }
-        };
-
-        const size_t presetCount = sizeof(kPresets) / sizeof(kPresets[0]);
-        for (size_t i = 0; i < presetCount; ++i) {
-            bool active = (curM == kPresets[i].model && curL == kPresets[i].lvl);
+        auto models = getPickerModelsForProvider(prov);
+        size_t quickCount = std::min<size_t>(models.size(), 5);
+        for (size_t i = 0; i < quickCount; ++i) {
+            std::wstring m = models[i];
+            bool active = (toLower(m) == curModelLow);
             if (active) menu_idx = (int)i;
-            std::wstring lbl = (active ? L"\u2713 " : L"   ") + std::wstring(kPresets[i].label);
-            std::wstring m = kPresets[i].model;
-            std::wstring l = kPresets[i].lvl;
-            menu_items.push_back({ lbl, [this, m, l]() { applyAiModelSelection(m, l); } });
+            std::wstring lbl = (active ? L"\u2713 " : L"   ") + AiModels::shortModelName(prov, m);
+            menu_items.push_back({ lbl, [this, prov, m]() {
+                applyAiSelection(prov, m, config->gemini_thinking_level);
+            } });
         }
 
-        if (!validThinkingLevelsForModel(config->gemini_model).empty()) {
+        if (models.size() > quickCount) {
+            std::wstring moreLbl = (prov == 1) ? L"   All Groq Models \u25B8" : L"   All Gemini Models \u25B8";
+            menu_items.push_back({ moreLbl, [this, prov]() { openAiProviderModelsMenu(prov); } });
+        }
+
+        int otherProv = 1 - prov;
+        std::wstring otherLbl = (otherProv == 1) ? L"   Groq Models \u25B8" : L"   Gemini Models \u25B8";
+        menu_items.push_back({ otherLbl, [this, otherProv]() { openAiProviderModelsMenu(otherProv); } });
+
+        if (!AiModels::validThinkingLevels(prov, curModel).empty()) {
             menu_items.push_back({
-                L"   Thinking: " + shortThinkingTag(curL) + L" \u25B8",
+                L"   Thinking: " + AiModels::shortThinkingTag(curLvl) + L" \u25B8",
                 [this]() { openAiThinkingPickerMenu(); }
             });
         }
+
+        if (prov == 1 && AiModels::isGroqToolModel(curModel)) {
+            menu_items.push_back({
+                std::wstring(L"   Browser Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
+                [this]() {
+                    config->groq_browser_search = !config->groq_browser_search;
+                    config->save();
+                    openAiModelPickerMenu();
+                }
+            });
+            menu_items.push_back({
+                std::wstring(L"   Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
+                [this]() {
+                    config->groq_code_exec = !config->groq_code_exec;
+                    config->save();
+                    openAiModelPickerMenu();
+                }
+            });
+        }
+
+        if (prov == 1 && AiModels::isGroqReasoningModel(curModel)) {
+            bool showThink = (config->groq_reasoning_format == L"parsed");
+            menu_items.push_back({
+                std::wstring(L"   Show Thinking: ") + (showThink ? L"On" : L"Off"),
+                [this, showThink]() {
+                    config->groq_reasoning_format = showThink ? L"hidden" : L"parsed";
+                    config->save();
+                    openAiModelPickerMenu();
+                }
+            });
+        }
+
+        menu_items.push_back({
+            std::wstring(L"   Auto Failover: ") + (config->ai_auto_failover ? L"On" : L"Off"),
+            [this]() {
+                config->ai_auto_failover = !config->ai_auto_failover;
+                config->save();
+                openAiModelPickerMenu();
+            }
+        });
 
         menu_open = !menu_items.empty();
         recalcTargetHeight();
@@ -1500,7 +1583,6 @@ private:
     void renderMenuOverlay(int w, int h, float rad, int mX, int mY, int mH,
                            bool isLight, COLORREF fgCol, BYTE acR, BYTE acG, BYTE acB) {
         size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
-        // 1. Dim the palette surface & underlying text
         {
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
             Gdiplus::Graphics g(&canvas);
@@ -1512,7 +1594,6 @@ private:
             g.FillRectangle(&dimBr, 0, 0, w, h);
         }
 
-        // 2. Apply user palette opacity behind the menu so the menu card stays 100% solid opaque
         GdiFlush();
         uint32_t winAlpha = static_cast<uint32_t>(std::clamp((int)std::round(current_alpha), 0, 255));
         if (winAlpha < 255) {
@@ -1531,7 +1612,6 @@ private:
             }
         }
 
-        // 3. Draw 100% solid opaque menu card, shadow, active highlight & border on top
         {
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
             Gdiplus::Graphics g(&canvas);
@@ -1569,7 +1649,6 @@ private:
             g.DrawPath(&mBorder, &mPath);
         }
 
-        // 4. Render ClearType menu text and restore opaque menu alpha
         GdiFlush();
         int rx0 = std::clamp(mX, 0, w);
         int ry0 = std::clamp(mY, 0, h);
@@ -1897,7 +1976,7 @@ private:
 
         float rightReserve = (config->show_settings_icon ? 52.0f : 20.0f);
         if (isChatMode()) rightReserve += 34.0f; // Attach image icon button
-        if ((isChatMode() || answer_open) && config->chat_show_model) rightReserve += 185.0f;
+        if ((isChatMode() || answer_open) && config->chat_show_model) rightReserve += 190.0f;
         float availW = std::max(100.0f, (float)config->win_width - cursorX - rightReserve);
 
         auto lines = wrapInputLines(input_text, availW);
@@ -2218,10 +2297,12 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             if (isAns && !tCopy.empty()) {
                 pillText = isChatMode() ? (tCopy + L" \u25BE") : tCopy;
             } else {
-                pillText = formatModelPillLabel(config->gemini_model, config->gemini_thinking_level) + L" \u25BE";
+                pillText = AiModels::formatModelPillLabel(
+                    config->ai_provider, activeAiModel(), config->gemini_thinking_level
+                ) + L" \u25BE";
             }
             float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, pillText);
-            tagW = std::min(210.0f, std::round(mw) + 18.0f);
+            tagW = std::min(215.0f, std::round(mw) + 18.0f);
             tagX = rightAnchor - tagW;
             tagY = hdrCenterY - tagH * 0.5f;
             rightAnchor = tagX - 8.0f;

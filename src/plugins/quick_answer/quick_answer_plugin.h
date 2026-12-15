@@ -26,6 +26,7 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 5;
     static constexpr wchar_t kGeminiHost[] = L"generativelanguage.googleapis.com";
+    static constexpr wchar_t kGroqHost[]   = L"api.groq.com";
 
     struct ChatTurn {
         bool is_user = true;
@@ -40,6 +41,11 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<ChatTurn> turns;
     };
 
+    struct ModelTarget {
+        int provider = 0; // 0 = Gemini, 1 = Groq
+        std::wstring model;
+    };
+
     AppContext* ctx_ = nullptr;
     std::mutex history_mtx_;
     std::mutex session_mtx_;
@@ -48,12 +54,11 @@ class QuickAnswerPlugin : public IPlugin {
     uint64_t active_chat_id_ = 0;
     uint64_t active_chat_req_id_ = 0;
     std::atomic<uint64_t> req_seq_{ 0 };
+    std::atomic<bool> bg_fetching_models_{ false };
     std::vector<SavedSession> saved_sessions_;
 
-    // Smart traffic routing: per-model cooldowns + live discovered models from /v1beta/models
+    // Per-(provider|model) cooldown map so congested models are skipped immediately
     std::unordered_map<std::wstring, ULONGLONG> model_cooldown_until_;
-    std::vector<std::wstring> discovered_models_;
-    bool models_discovered_ = false;
 
     static std::filesystem::path getSessionsFilePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat";
@@ -81,54 +86,8 @@ class QuickAnswerPlugin : public IPlugin {
         return s;
     }
 
-    // ==================== MODEL & THINKING LEVEL COMPATIBILITY ====================
-    static bool isGemmaModel(const std::wstring& model) {
-        return toLower(model).rfind(L"gemma-", 0) == 0;
-    }
-
-    static std::vector<std::wstring> validThinkingLevelsForModel(const std::wstring& model) {
-        std::wstring low = toLower(model);
-        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
-        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
-            return { L"low", L"medium", L"high", L"xhigh" };
-        }
-        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
-            return { L"low", L"medium", L"high" };
-        }
-        return { L"minimal", L"low", L"medium", L"high" };
-    }
-
-    static std::wstring clampThinkingLevel(const std::wstring& model, const std::wstring& requested) {
-        auto valid = validThinkingLevelsForModel(model);
-        if (valid.empty()) return L"off";
-        std::wstring req = toLower(AppConfig::trim(requested));
-        if (req.empty()) req = valid.front();
-        for (const auto& v : valid) {
-            if (v == req) return v;
-        }
-        if (req == L"minimal") return valid.front();
-        if (req == L"xhigh") return valid.back();
-        return valid.front();
-    }
-
-    static std::wstring shortModelTag(const std::wstring& model) {
-        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
-            return model.substr(7);
-        }
-        return model;
-    }
-
-    static std::wstring shortThinkingTag(const std::wstring& level) {
-        if (level == L"minimal") return L"min";
-        if (level == L"medium") return L"med";
-        return level;
-    }
-
-    static std::wstring formatModelPillTag(const std::wstring& model, const std::wstring& requestedLevel) {
-        std::wstring eff = clampThinkingLevel(model, requestedLevel);
-        std::wstring tag = shortModelTag(model);
-        if (eff == L"off") return tag;
-        return tag + L" \u00B7 " + shortThinkingTag(eff);
+    static std::wstring cooldownKey(int provider, const std::wstring& model) {
+        return (provider == 1 ? L"groq|" : L"gemini|") + toLower(model);
     }
 
     // ==================== PAYLOAD & JSON HELPERS ====================
@@ -141,7 +100,6 @@ class QuickAnswerPlugin : public IPlugin {
         outQuestion.clear();
         size_t pos = 0;
 
-        // 1. Optional leading image list: \x1Cpath1\x1Fpath2\x1C
         if (pos < raw.size() && raw[pos] == kImgMark) {
             size_t endI = raw.find(kImgMark, pos + 1);
             if (endI != std::wstring::npos) {
@@ -159,7 +117,6 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        // 2. Optional quoted excerpt: \x1Dquote\x1D
         if (pos < raw.size() && raw[pos] == kQuoteMark) {
             size_t endQ = raw.find(kQuoteMark, pos + 1);
             if (endQ != std::wstring::npos) {
@@ -260,8 +217,10 @@ class QuickAnswerPlugin : public IPlugin {
         if (pos == std::string::npos) return "";
         pos = json.find(':', pos + key.size());
         if (pos == std::string::npos) return "";
-        pos = json.find('"', pos + 1);
-        if (pos == std::string::npos) return "";
+        pos++;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n'))
+            pos++;
+        if (pos >= json.size() || json[pos] != '"') return "";
         pos++;
         return readJsonStringAt(json, pos);
     }
@@ -316,37 +275,85 @@ class QuickAnswerPlugin : public IPlugin {
             if (!txt.empty()) text += txt;
         }
 
-        // Only run fallback extraction if we didn't intentionally skip a thought-only SSE chunk
         if (text.empty() && !skippedThought) {
             text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
         return text;
     }
 
-    // ==================== SMART MODEL HEALTH & LIVE DISCOVERY ====================
-    void markModelCooldown(const std::wstring& model, DWORD status) {
+    static void extractGroqDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
+        outContent.clear();
+        outReasoning.clear();
+        size_t deltaPos = json.find("\"delta\"");
+        if (deltaPos == std::string::npos) deltaPos = json.find("\"message\"");
+        if (deltaPos == std::string::npos) return;
+        size_t objStart = json.find('{', deltaPos);
+        if (objStart == std::string::npos) return;
+
+        size_t pos = objStart;
+        int depth = 0;
+        bool inStr = false;
+        while (pos < json.size()) {
+            char c = json[pos++];
+            if (inStr) {
+                if (c == '\\' && pos < json.size()) pos++;
+                else if (c == '"') inStr = false;
+            } else {
+                if (c == '"') inStr = true;
+                else if (c == '{') depth++;
+                else if (c == '}') {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+        }
+        std::string deltaObj = json.substr(objStart, pos - objStart);
+        outContent = extractJsonStringField(deltaObj, "content", 0);
+        outReasoning = extractJsonStringField(deltaObj, "reasoning", 0);
+    }
+
+    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content, bool showReasoning) {
+        if (!showReasoning || reasoning.empty()) return content;
+        std::string out = "> *Thinking:* ";
+        for (char c : reasoning) {
+            if (c == '\r') continue;
+            if (c == '\n') out += "\n> ";
+            else out.push_back(c);
+        }
+        if (!content.empty()) {
+            out += "\n\n" + content;
+        }
+        return out;
+    }
+
+    // ==================== LIVE MODEL AUTO-FETCH & COOLDOWN ROUTING ====================
+    void markModelCooldown(int provider, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
         ULONGLONG durationMs = 0;
         if (status == 503 || status == 500 || status == 502 || status == 504) {
-            durationMs = 180000ULL;  // 3 min cooldown for high-demand / overloaded models
+            durationMs = 180000ULL;
         } else if (status == 429) {
-            durationMs = 60000ULL;   // 1 min cooldown for per-minute rate limit
+            if (retryAfterSec > 0 && retryAfterSec <= 300) {
+                durationMs = static_cast<ULONGLONG>(retryAfterSec) * 1000ULL;
+            } else {
+                durationMs = 60000ULL;
+            }
         } else if (status == 404) {
-            durationMs = 3600000ULL; // 1 hour cooldown for unavailable/deprecated model ID
+            durationMs = 3600000ULL;
         }
         if (durationMs == 0) return;
 
         std::lock_guard<std::mutex> lock(model_mtx_);
-        model_cooldown_until_[toLower(model)] = GetTickCount64() + durationMs;
+        model_cooldown_until_[cooldownKey(provider, model)] = GetTickCount64() + durationMs;
     }
 
-    bool isModelCoolingDown(const std::wstring& model) {
+    bool isModelCoolingDown(int provider, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_cooldown_until_.find(toLower(model));
+        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
         if (it == model_cooldown_until_.end()) return false;
         return GetTickCount64() < it->second;
     }
 
-    static int rankDiscoveredModel(const std::string& lowName) {
+    static int rankGeminiModel(const std::string& lowName) {
         bool isGemini = (lowName.rfind("gemini-", 0) == 0);
         bool isGemma  = (lowName.rfind("gemma-4-", 0) == 0);
         if (!isGemini && !isGemma) return -1;
@@ -373,35 +380,50 @@ class QuickAnswerPlugin : public IPlugin {
                  lowName.find("pro") != std::string::npos) score += 60;
         else return -1;
 
-        bool isPreviewOrExp = (lowName.find("preview") != std::string::npos ||
-                               lowName.find("-exp") != std::string::npos ||
-                               lowName.find("experimental") != std::string::npos);
-        if (!isPreviewOrExp) score += 80;
-
+        if (lowName.find("preview") == std::string::npos &&
+            lowName.find("-exp") == std::string::npos &&
+            lowName.find("experimental") == std::string::npos) {
+            score += 80;
+        }
         return score;
     }
 
-    void ensureModelsDiscovered(const std::wstring& apiKey) {
-        {
-            std::lock_guard<std::mutex> lock(model_mtx_);
-            if (models_discovered_) return;
+    static int rankGroqModel(const std::string& lowName) {
+        if (lowName.empty()) return -1;
+        static const char* kExcluded[] = {
+            "whisper", "orpheus", "prompt-guard", "safeguard", "guard",
+            "tts", "playai", "audio", "embed", "rerank", "compound"
+        };
+        for (const char* ex : kExcluded) {
+            if (lowName.find(ex) != std::string::npos) return -1;
         }
 
+        int score = 100;
+        if (lowName.find("gpt-oss-120b") != std::string::npos) score += 320;
+        else if (lowName.find("qwen3.8-27b") != std::string::npos) score += 300;
+        else if (lowName.find("gpt-oss-20b") != std::string::npos) score += 280;
+        else if (lowName.find("muse-spark") != std::string::npos) score += 250;
+        else if (lowName.find("llama-3.3-70b") != std::string::npos) score += 210;
+        else if (lowName.find("llama-3.1-8b") != std::string::npos) score += 190;
+        else if (lowName.find("qwen") != std::string::npos || lowName.find("llama") != std::string::npos) score += 150;
+        return score;
+    }
+
+    static std::vector<std::wstring> fetchGeminiModelsSync(const std::wstring& apiKey) {
+        if (apiKey.empty()) return {};
         std::string resp;
         DWORD status = 0;
         std::wstring err;
-        std::vector<std::string> headers = {
-            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
-        };
-        if (!HttpUtils::httpsRequest(L"GET", kGeminiHost, L"/v1beta/models?pageSize=100",
-                                     headers, "", 8, resp, status, err) || status != 200) {
-            return;
+        std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(apiKey) };
+        if (!HttpUtils::httpsRequest(L"GET", kGeminiHost, L"/v1beta/models?pageSize=200",
+                                     headers, "", 10, resp, status, err) || status != 200) {
+            return {};
         }
 
         size_t modelsPos = resp.find("\"models\"");
-        if (modelsPos == std::string::npos) return;
+        if (modelsPos == std::string::npos) return {};
         size_t arrStart = resp.find('[', modelsPos);
-        if (arrStart == std::string::npos) return;
+        if (arrStart == std::string::npos) return {};
 
         std::vector<std::pair<int, std::wstring>> ranked;
         size_t pos = arrStart + 1;
@@ -436,55 +458,174 @@ class QuickAnswerPlugin : public IPlugin {
             if (name.rfind("models/", 0) == 0) name = name.substr(7);
             if (name.empty()) continue;
 
-            int score = rankDiscoveredModel(toLowerAscii(name));
-            if (score > 0) {
-                ranked.push_back({ score, AppConfig::fromUtf8(name) });
-            }
+            int score = rankGeminiModel(toLowerAscii(name));
+            if (score > 0) ranked.push_back({ score, AppConfig::fromUtf8(name) });
         }
 
-        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-            return a.first > b.first;
-        });
-
-        std::lock_guard<std::mutex> lock(model_mtx_);
-        discovered_models_.clear();
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::wstring> out;
         for (const auto& item : ranked) {
-            if (discovered_models_.size() >= 8) break;
-            discovered_models_.push_back(item.second);
+            if (out.size() >= 12) break;
+            bool dup = false;
+            for (const auto& e : out) if (toLower(e) == toLower(item.second)) { dup = true; break; }
+            if (!dup) out.push_back(item.second);
         }
-        models_discovered_ = !discovered_models_.empty();
+        return out;
     }
 
-    std::vector<std::wstring> buildCandidateModels(const std::wstring& primary) {
-        std::vector<std::wstring> all;
-        auto addUnique = [&](const std::wstring& m) {
-            if (m.empty()) return;
-            std::wstring low = toLower(m);
-            for (const auto& existing : all) {
-                if (toLower(existing) == low) return;
-            }
-            all.push_back(m);
-        };
-
-        addUnique(primary);
-        // Active free-tier serving pools in priority order
-        addUnique(L"gemini-4-hydrogen");
-        addUnique(L"gemini-3.8-flash");
-        addUnique(L"gemini-3.5-flash-lite");
-        addUnique(L"gemini-3.1-flash-lite");
-        addUnique(L"gemma-4-31b-it");
-
-        {
-            std::lock_guard<std::mutex> lock(model_mtx_);
-            for (const auto& m : discovered_models_) addUnique(m);
+    static std::vector<std::wstring> fetchGroqModelsSync(const std::wstring& apiKey) {
+        if (apiKey.empty()) return {};
+        std::string resp;
+        DWORD status = 0;
+        std::wstring err;
+        std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(apiKey) };
+        if (!HttpUtils::httpsRequest(L"GET", kGroqHost, L"/openai/v1/models",
+                                     headers, "", 10, resp, status, err) || status != 200) {
+            return {};
         }
 
-        // Route healthy (non-cooling-down) models first, keep cooling-down ones at the end as last resort
-        std::vector<std::wstring> healthy;
-        std::vector<std::wstring> cooling;
-        for (const auto& m : all) {
-            if (isModelCoolingDown(m)) cooling.push_back(m);
-            else healthy.push_back(m);
+        size_t dataPos = resp.find("\"data\"");
+        if (dataPos == std::string::npos) return {};
+        size_t arrStart = resp.find('[', dataPos);
+        if (arrStart == std::string::npos) return {};
+
+        std::vector<std::pair<int, std::wstring>> ranked;
+        size_t pos = arrStart + 1;
+        while (pos < resp.size()) {
+            while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
+                pos++;
+            if (pos >= resp.size() || resp[pos] == ']') break;
+            if (resp[pos] != '{') { pos++; continue; }
+
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < resp.size()) {
+                char c = resp[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < resp.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+            }
+
+            std::string obj = resp.substr(objStart, pos - objStart);
+            if (obj.find("\"active\":false") != std::string::npos ||
+                obj.find("\"active\": false") != std::string::npos) {
+                continue;
+            }
+            std::string id = extractJsonStringField(obj, "id", 0);
+            if (id.empty()) continue;
+
+            int score = rankGroqModel(toLowerAscii(id));
+            if (score > 0) ranked.push_back({ score, AppConfig::fromUtf8(id) });
+        }
+
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::wstring> out;
+        for (const auto& item : ranked) {
+            if (out.size() >= 12) break;
+            bool dup = false;
+            for (const auto& e : out) if (toLower(e) == toLower(item.second)) { dup = true; break; }
+            if (!dup) out.push_back(item.second);
+        }
+        return out;
+    }
+
+    void triggerBackgroundModelDiscovery(bool forceRefresh = false) {
+        if (!ctx_ || !ctx_->config) return;
+        std::wstring gKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
+        std::wstring qKey = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
+
+        bool needG = !gKey.empty() && (forceRefresh || !AiModels::Registry::instance().isLoaded(0));
+        bool needQ = !qKey.empty() && (forceRefresh || !AiModels::Registry::instance().isLoaded(1));
+        if (!needG && !needQ) return;
+
+        bool expected = false;
+        if (!bg_fetching_models_.compare_exchange_strong(expected, true)) return;
+
+        std::thread([this, gKey, qKey, needG, needQ]() {
+            if (needG) {
+                auto list = fetchGeminiModelsSync(gKey);
+                if (!list.empty()) AiModels::Registry::instance().setGeminiModels(list);
+            }
+            if (needQ) {
+                auto list = fetchGroqModelsSync(qKey);
+                if (!list.empty()) AiModels::Registry::instance().setGroqModels(list);
+            }
+            bg_fetching_models_.store(false, std::memory_order_relaxed);
+        }).detach();
+    }
+
+    std::vector<ModelTarget> buildCandidateTargets(int primaryProvider,
+                                                   const std::wstring& geminiPrimary,
+                                                   const std::wstring& groqPrimary,
+                                                   bool hasGeminiKey,
+                                                   bool hasGroqKey,
+                                                   bool autoFailover,
+                                                   bool hasImages) {
+        std::vector<ModelTarget> ordered;
+        auto addUnique = [&](int prov, const std::wstring& m) {
+            if (m.empty()) return;
+            if (prov == 0 && !hasGeminiKey) return;
+            if (prov == 1 && !hasGroqKey) return;
+            if (prov == 1 && hasImages && !AiModels::isGroqVisionModel(m)) return;
+
+            std::wstring low = toLower(m);
+            for (const auto& ex : ordered) {
+                if (ex.provider == prov && toLower(ex.model) == low) return;
+            }
+            ordered.push_back({ prov, m });
+        };
+
+        auto appendProviderPool = [&](int prov) {
+            if (prov == 0) {
+                addUnique(0, geminiPrimary);
+                for (const auto& m : AiModels::Registry::instance().getModels(0)) addUnique(0, m);
+                addUnique(0, L"gemini-4-hydrogen");
+                addUnique(0, L"gemini-3.8-flash");
+                addUnique(0, L"gemini-3.5-flash-lite");
+                addUnique(0, L"gemini-3.1-flash-lite");
+                addUnique(0, L"gemma-4-31b-it");
+            } else {
+                addUnique(1, groqPrimary);
+                for (const auto& m : AiModels::Registry::instance().getModels(1)) addUnique(1, m);
+                if (hasImages) {
+                    addUnique(1, L"qwen/qwen3.8-27b");
+                    addUnique(1, L"meta-models/muse-spark-open");
+                } else {
+                    addUnique(1, L"openai/gpt-oss-120b");
+                    addUnique(1, L"qwen/qwen3.8-27b");
+                    addUnique(1, L"openai/gpt-oss-20b");
+                    addUnique(1, L"meta-models/muse-spark-open");
+                }
+            }
+        };
+
+        int firstProv = primaryProvider;
+        if (firstProv == 0 && !hasGeminiKey && hasGroqKey) firstProv = 1;
+        if (firstProv == 1 && !hasGroqKey && hasGeminiKey) firstProv = 0;
+
+        appendProviderPool(firstProv);
+        if (autoFailover) {
+            appendProviderPool(1 - firstProv);
+        } else if (hasImages && firstProv == 1 && ordered.empty() && hasGeminiKey) {
+            // Even without general failover, rescue image prompt if Groq has no vision model
+            appendProviderPool(0);
+        }
+
+        // Healthy (non-cooling-down) models first, cooling-down models last as fallback
+        std::vector<ModelTarget> healthy;
+        std::vector<ModelTarget> cooling;
+        for (const auto& t : ordered) {
+            if (isModelCoolingDown(t.provider, t.model)) cooling.push_back(t);
+            else healthy.push_back(t);
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
         return healthy;
@@ -782,12 +923,16 @@ class QuickAnswerPlugin : public IPlugin {
             turns_ = found.turns;
         }
 
-        std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
-            ? ctx_->config->gemini_model
-            : (found.model.empty() ? L"gemini-4-hydrogen" : found.model);
+        int prov = ctx_->config ? ctx_->config->ai_provider : 0;
+        std::wstring activeModel = ctx_->config
+            ? (prov == 1 ? ctx_->config->groq_model : ctx_->config->gemini_model)
+            : found.model;
         std::wstring activeThink = ctx_->config ? ctx_->config->gemini_thinking_level : L"low";
 
-        ctx_->show_answer_card(formatModelPillTag(activeModel, activeThink), formatTranscript(found.turns));
+        ctx_->show_answer_card(
+            AiModels::formatModelPillLabel(prov, activeModel, activeThink),
+            formatTranscript(found.turns)
+        );
     }
 
     void deleteSavedSession(uint64_t chatId) {
@@ -813,9 +958,9 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    static std::string buildContentsJson(const std::vector<ChatTurn>& list) {
+    // ==================== REQUEST JSON BUILDERS ====================
+    static std::string buildGeminiContentsJson(const std::vector<ChatTurn>& list) {
         std::string contents = "[";
-        // Include uploaded image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
         size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
         bool wroteTurn = false;
 
@@ -857,16 +1002,14 @@ class QuickAnswerPlugin : public IPlugin {
         return contents;
     }
 
-    static std::string buildRequestJsonForModel(const std::string& contentsJson,
-                                                const std::wstring& model,
-                                                const std::wstring& requestedThinkingLevel) {
+    static std::string buildGeminiRequestJson(const std::string& contentsJson,
+                                              const std::wstring& model,
+                                              const std::wstring& requestedThinkingLevel) {
         const std::wstring lowModel = toLower(model);
-        const std::wstring effThink = clampThinkingLevel(model, requestedThinkingLevel);
-        const bool isGemma = isGemmaModel(model);
+        const std::wstring effThink = AiModels::clampThinkingLevel(0, model, requestedThinkingLevel);
+        const bool isGemma = AiModels::isGemmaModel(model);
 
         std::string body = "{";
-
-        // Gemma endpoints do not always allow developer/systemInstruction; keep it strictly for Gemini models
         if (!isGemma) {
             std::string sysPrompt =
                 "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
@@ -876,7 +1019,6 @@ class QuickAnswerPlugin : public IPlugin {
             body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
         }
 
-        // Attach clamped thinkingConfig when supported (skip native minimal default on flash-lite for zero overhead)
         bool isFlashLiteNativeMinimal = (lowModel.find(L"flash-lite") != std::wstring::npos && effThink == L"minimal");
         if (effThink != L"off" && !isFlashLiteNativeMinimal) {
             std::string lvlUpper = toUpperAscii(AppConfig::toUtf8(effThink));
@@ -887,14 +1029,91 @@ class QuickAnswerPlugin : public IPlugin {
         return body;
     }
 
-    void fetchGeminiAnswer(const std::wstring& rawPayload) {
+    static std::string buildGroqRequestJson(const std::vector<ChatTurn>& list,
+                                            const std::wstring& model,
+                                            const std::wstring& requestedThinkingLevel,
+                                            bool browserSearch,
+                                            bool codeExec,
+                                            bool showReasoning) {
+        const std::string effApi = AiModels::groqReasoningEffortApiValue(model, requestedThinkingLevel);
+        const bool isReasoning = AiModels::isGroqReasoningModel(model);
+        const bool supportsTools = AiModels::isGroqToolModel(model);
+        const size_t maxImgs = AiModels::maxImagesForGroqModel(model);
+
+        std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) + "\",\"stream\":true";
+
+        if (!effApi.empty()) {
+            body += ",\"reasoning_effort\":\"" + effApi + "\"";
+        }
+        if (isReasoning) {
+            // Mutually exclusive with reasoning_format; works safely alongside built-in tools
+            body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
+        }
+
+        if (supportsTools && (browserSearch || codeExec)) {
+            body += ",\"tools\":[";
+            bool firstTool = true;
+            if (browserSearch) {
+                body += "{\"type\":\"browser_search\"}";
+                firstTool = false;
+            }
+            if (codeExec) {
+                if (!firstTool) body += ",";
+                body += "{\"type\":\"code_interpreter\"}";
+            }
+            body += "]";
+        }
+
+        // Stable system message maximizes Groq automatic Prompt Caching (cached tokens bypass rate limits)
+        const std::string sysPrompt =
+            "Respond clearly using text and Markdown. Be direct and concise without unnecessary preamble.";
+        body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
+
+        // Cap Groq history to the latest 6 turns so free-tier 8K TPM does not overflow on long threads
+        size_t startIdx = (list.size() > 6) ? (list.size() - 6) : 0;
+        size_t imgStartIdx = (list.size() > 2) ? (list.size() - 2) : 0;
+
+        for (size_t i = startIdx; i < list.size(); ++i) {
+            const auto& t = list[i];
+            std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
+            std::string role = t.is_user ? "user" : "assistant";
+
+            bool attachImgs = (t.is_user && maxImgs > 0 && i >= imgStartIdx && !t.images.empty());
+            if (attachImgs) {
+                if (contentW.empty()) contentW = L"Analyze this image.";
+                std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+                size_t added = 0;
+                for (const auto& imgPath : t.images) {
+                    if (added >= maxImgs) break;
+                    std::string b64 = readFileAsBase64(imgPath);
+                    if (b64.empty()) continue;
+                    parts += ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" +
+                             mimeFromPath(imgPath) + ";base64," + b64 + "\"}}";
+                    added++;
+                }
+                parts += "]";
+                body += ",{\"role\":\"user\",\"content\":" + parts + "}";
+            } else {
+                if (contentW.empty()) continue;
+                body += ",{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+            }
+        }
+
+        body += "]}";
+        return body;
+    }
+
+    // ==================== MAIN FETCH & DUAL-PROVIDER STREAMING ENGINE ====================
+    void fetchAiAnswer(const std::wstring& rawPayload) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
-        std::wstring apiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
-        if (apiKey.empty()) {
+        std::wstring geminiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
+        std::wstring groqKey   = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
+
+        if (geminiKey.empty() && groqKey.empty()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"Open QuickPalette Settings (click the gear icon or press Ctrl+,) -> AI & Clipboard -> paste your Gemini API key and click Save & Apply.");
+                L"Open QuickPalette Settings (gear icon or Ctrl+,) -> AI & Clipboard -> paste your Gemini and/or Groq API key and click Save & Apply.");
             ctx_->show_answer_card(L"API Key Needed", msg);
             return;
         }
@@ -903,14 +1122,15 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring quote, question;
         parseIncomingPayload(rawPayload, rawImages, quote, question);
 
-        std::wstring primaryModel = ctx_->config->gemini_model.empty()
-            ? L"gemini-4-hydrogen"
-            : ctx_->config->gemini_model;
-        std::wstring thinkingLevel = ctx_->config->gemini_thinking_level.empty()
-            ? L"low"
-            : ctx_->config->gemini_thinking_level;
+        const int primaryProvider = ctx_->config->ai_provider;
+        const bool autoFailover = ctx_->config->ai_auto_failover;
+        const std::wstring geminiPrimary = ctx_->config->gemini_model.empty() ? L"gemini-4-hydrogen" : ctx_->config->gemini_model;
+        const std::wstring groqPrimary   = ctx_->config->groq_model.empty() ? L"openai/gpt-oss-120b" : ctx_->config->groq_model;
+        const std::wstring thinkingLevel = ctx_->config->gemini_thinking_level.empty() ? L"low" : ctx_->config->gemini_thinking_level;
+        const bool groqBrowserSearch = ctx_->config->groq_browser_search;
+        const bool groqCodeExec      = ctx_->config->groq_code_exec;
+        const bool groqShowReasoning = (ctx_->config->groq_reasoning_format == L"parsed");
 
-        // Rebuild stored text without the leading \x1C image block (images live cleanly in turn.images)
         std::wstring storedText;
         if (!quote.empty()) {
             storedText.push_back(kQuoteMark);
@@ -932,7 +1152,6 @@ class QuickAnswerPlugin : public IPlugin {
             active_chat_req_id_ = myReqId;
         }
 
-        // Persist & resize attached images into ai_images/ so Recent Chats keep them safely
         std::vector<std::wstring> savedImages;
         ULONGLONG tick = GetTickCount64();
         auto aiImgDir = getAiImagesDir();
@@ -951,18 +1170,36 @@ class QuickAnswerPlugin : public IPlugin {
             snapshot = turns_;
         }
 
-        // Persist the query right away so it is never lost even if the palette closes mid-request
-        upsertSavedSession(chatId, primaryModel, snapshot);
+        bool hasImages = !savedImages.empty();
+        if (!hasImages) {
+            size_t imgStartIdx = (snapshot.size() > 2) ? (snapshot.size() - 2) : 0;
+            for (size_t i = imgStartIdx; i < snapshot.size(); ++i) {
+                if (!snapshot[i].images.empty()) { hasImages = true; break; }
+            }
+        }
 
-        std::vector<std::wstring> initialOrder = buildCandidateModels(primaryModel);
-        std::wstring firstDisplayModel = initialOrder.empty() ? primaryModel : initialOrder.front();
+        std::vector<ModelTarget> initialTargets = buildCandidateTargets(
+            primaryProvider, geminiPrimary, groqPrimary,
+            !geminiKey.empty(), !groqKey.empty(), autoFailover, hasImages
+        );
+
+        std::wstring initialModel = initialTargets.empty()
+            ? (primaryProvider == 1 ? groqPrimary : geminiPrimary)
+            : initialTargets.front().model;
+        int initialProv = initialTargets.empty() ? primaryProvider : initialTargets.front().provider;
+
+        upsertSavedSession(chatId, initialModel, snapshot);
+
         ctx_->show_answer_card(
-            formatModelPillTag(firstDisplayModel, thinkingLevel) + L" \u00B7 Thinking...",
+            AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel) + L" \u00B7 Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, storedText, savedImages, apiKey, primaryModel, thinkingLevel, chatId, myReqId, snapshot]() {
-            const std::string contentsJson = buildContentsJson(snapshot);
+        std::thread([this, storedText, savedImages, geminiKey, groqKey,
+                     primaryProvider, autoFailover, geminiPrimary, groqPrimary,
+                     thinkingLevel, groqBrowserSearch, groqCodeExec, groqShowReasoning,
+                     hasImages, chatId, myReqId, snapshot]() {
+            const std::string geminiContentsJson = !geminiKey.empty() ? buildGeminiContentsJson(snapshot) : "";
 
             auto isUiActive = [&]() -> bool {
                 std::lock_guard<std::mutex> lock(session_mtx_);
@@ -987,12 +1224,17 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            std::vector<std::wstring> candidates = buildCandidateModels(primaryModel);
-            std::vector<std::wstring> triedLower;
-            bool discoveredThisReq = false;
+            std::vector<ModelTarget> candidates = buildCandidateTargets(
+                primaryProvider, geminiPrimary, groqPrimary,
+                !geminiKey.empty(), !groqKey.empty(), autoFailover, hasImages
+            );
+            std::vector<std::wstring> triedKeys;
+            bool discoveredGeminiThisReq = false;
+            bool discoveredGroqThisReq = false;
 
-            std::string repText;
-            std::wstring usedModel = primaryModel;
+            std::string finalAnswerUtf8;
+            int usedProvider = primaryProvider;
+            std::wstring usedModel = (primaryProvider == 1) ? groqPrimary : geminiPrimary;
             bool succeeded = false;
             bool lastNetOk = false;
             DWORD lastStatus = 0;
@@ -1000,40 +1242,49 @@ class QuickAnswerPlugin : public IPlugin {
             std::wstring lastNetErr;
 
             for (size_t idx = 0; idx < candidates.size() && !succeeded; ++idx) {
-                const std::wstring tryModel = candidates[idx];
-                const std::wstring lowModel = toLower(tryModel);
-                if (std::find(triedLower.begin(), triedLower.end(), lowModel) != triedLower.end()) {
+                const ModelTarget target = candidates[idx];
+                const std::wstring tKey = cooldownKey(target.provider, target.model);
+                if (std::find(triedKeys.begin(), triedKeys.end(), tKey) != triedKeys.end()) {
                     continue;
                 }
-                triedLower.push_back(lowModel);
+                triedKeys.push_back(tKey);
 
-                const std::string body = buildRequestJsonForModel(contentsJson, tryModel, thinkingLevel);
-                const std::wstring pillLabel = formatModelPillTag(tryModel, thinkingLevel);
+                const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
+                const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider, target.model)) ? 2 : 1;
 
-                // Allow 1 quick retry on the first healthy model for brief blips; on busy/429/404 move immediately
-                const int maxTries = (idx == 0 && !isModelCoolingDown(tryModel)) ? 2 : 1;
+                const std::string body = (target.provider == 1)
+                    ? buildGroqRequestJson(snapshot, target.model, thinkingLevel,
+                                           groqBrowserSearch, groqCodeExec, groqShowReasoning)
+                    : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel);
 
                 for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
                     if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
                         ctx_->show_answer_card(
                             pillLabel + L" \u00B7 Switching...",
-                            formatTranscript(snapshot, L"High demand detected, routing to " + pillLabel + L"...")
+                            formatTranscript(snapshot, L"Routing to " + pillLabel + L"...")
                         );
                     }
 
-                    repText.clear();
+                    std::string repContent;
+                    std::string repReasoning;
                     lastErrorBody.clear();
                     lastNetErr.clear();
                     lastStatus = 0;
                     int retryAfterSec = 0;
                     bool sseEmbeddedError = false;
 
-                    std::wstring path = L"/v1beta/models/" + tryModel + L":streamGenerateContent?alt=sse";
+                    std::wstring host = (target.provider == 1) ? kGroqHost : kGeminiHost;
+                    std::wstring path = (target.provider == 1)
+                        ? L"/openai/v1/chat/completions"
+                        : (L"/v1beta/models/" + target.model + L":streamGenerateContent?alt=sse");
+
                     std::vector<std::string> headers = {
                         "Content-Type: application/json",
                         "Accept: text/event-stream",
                         "Cache-Control: no-cache",
-                        "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+                        (target.provider == 1)
+                            ? ("Authorization: Bearer " + AppConfig::toUtf8(groqKey))
+                            : ("x-goog-api-key: " + AppConfig::toUtf8(geminiKey))
                     };
 
                     std::string sseBuf;
@@ -1051,32 +1302,41 @@ class QuickAnswerPlugin : public IPlugin {
                         std::string payload = line.substr(start);
                         if (payload.empty() || payload == "[DONE]") return;
 
-                        if (payload.find("\"error\"") != std::string::npos && repText.empty()) {
+                        if (payload.find("\"error\"") != std::string::npos && repContent.empty()) {
                             sseEmbeddedError = true;
                             lastErrorBody = payload;
                             return;
                         }
 
-                        std::string delta = extractGeminiReplyText(payload);
-                        if (!delta.empty()) {
-                            repText += delta;
-                            if (isUiActive() && ctx_ && ctx_->show_answer_card) {
-                                ULONGLONG now = GetTickCount64();
-                                // Immediate paint on first token, then smooth ~22 FPS throttled updates
-                                if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
-                                    lastUiTick = now;
-                                    liveTurns.back().text = AppConfig::fromUtf8(repText);
-                                    ctx_->show_answer_card(
-                                        pillLabel + L" \u00B7 Streaming...",
-                                        formatTranscript(liveTurns)
-                                    );
-                                }
+                        bool changed = false;
+                        if (target.provider == 1) {
+                            std::string dc, dr;
+                            extractGroqDelta(payload, dc, dr);
+                            if (!dr.empty()) { repReasoning += dr; if (groqShowReasoning) changed = true; }
+                            if (!dc.empty()) { repContent += dc; changed = true; }
+                        } else {
+                            std::string delta = extractGeminiReplyText(payload);
+                            if (!delta.empty()) { repContent += delta; changed = true; }
+                        }
+
+                        if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                            ULONGLONG now = GetTickCount64();
+                            if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
+                                lastUiTick = now;
+                                std::string disp = (target.provider == 1)
+                                    ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                                    : repContent;
+                                liveTurns.back().text = AppConfig::fromUtf8(disp);
+                                ctx_->show_answer_card(
+                                    pillLabel + L" \u00B7 Streaming...",
+                                    formatTranscript(liveTurns)
+                                );
                             }
                         }
                     };
 
                     lastNetOk = HttpUtils::httpsStreamRequest(
-                        L"POST", kGeminiHost, path, headers, body, 60,
+                        L"POST", host, path, headers, body, 60,
                         [&](const char* data, size_t len) -> bool {
                             sseBuf.append(data, len);
                             size_t nl = 0;
@@ -1091,8 +1351,12 @@ class QuickAnswerPlugin : public IPlugin {
 
                     if (lastNetOk && lastStatus == 200) {
                         if (!sseBuf.empty()) processSseLine(sseBuf);
-                        if (!repText.empty()) {
-                            usedModel = tryModel;
+                        if (!repContent.empty() || (target.provider == 1 && groqShowReasoning && !repReasoning.empty())) {
+                            finalAnswerUtf8 = (target.provider == 1)
+                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                                : repContent;
+                            usedProvider = target.provider;
+                            usedModel = target.model;
                             succeeded = true;
                             break;
                         }
@@ -1101,45 +1365,72 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     }
 
-                    // Fatal auth errors (401, 403): stop immediately
+                    // Fatal auth errors (401/403): if auto-failover is on, skip remaining models of THIS provider; else stop
                     if (lastNetOk && (lastStatus == 401 || lastStatus == 403)) {
-                        idx = candidates.size();
+                        if (!autoFailover) {
+                            idx = candidates.size();
+                            break;
+                        }
+                        for (const auto& c : candidates) {
+                            if (c.provider == target.provider) {
+                                triedKeys.push_back(cooldownKey(c.provider, c.model));
+                            }
+                        }
                         break;
                     }
 
-                    // Model-specific 400 (e.g., unsupported parameter on a backup model): try next model
+                    // Model-specific 400 (unsupported param/payload on a particular model): move straight to next candidate
                     if (lastNetOk && lastStatus == 400) {
                         break;
                     }
 
-                    // On first failover error, fetch real live models enabled for this API key
-                    if (lastNetOk && isFailoverStatus(lastStatus) && !discoveredThisReq) {
-                        discoveredThisReq = true;
-                        ensureModelsDiscovered(apiKey);
-                        std::vector<std::wstring> fresh = buildCandidateModels(primaryModel);
-                        for (const auto& m : fresh) {
-                            std::wstring mLow = toLower(m);
-                            bool present = false;
-                            for (const auto& c : candidates) {
-                                if (toLower(c) == mLow) { present = true; break; }
+                    // Discover live models on first failover error for this provider
+                    if (lastNetOk && isFailoverStatus(lastStatus)) {
+                        bool refreshed = false;
+                        if (target.provider == 0 && !discoveredGeminiThisReq && !geminiKey.empty()) {
+                            discoveredGeminiThisReq = true;
+                            auto list = fetchGeminiModelsSync(geminiKey);
+                            if (!list.empty()) {
+                                AiModels::Registry::instance().setGeminiModels(list);
+                                refreshed = true;
                             }
-                            if (!present) candidates.push_back(m);
+                        } else if (target.provider == 1 && !discoveredGroqThisReq && !groqKey.empty()) {
+                            discoveredGroqThisReq = true;
+                            auto list = fetchGroqModelsSync(groqKey);
+                            if (!list.empty()) {
+                                AiModels::Registry::instance().setGroqModels(list);
+                                refreshed = true;
+                            }
+                        }
+                        if (refreshed) {
+                            auto fresh = buildCandidateTargets(
+                                primaryProvider, geminiPrimary, groqPrimary,
+                                !geminiKey.empty(), !groqKey.empty(), autoFailover, hasImages
+                            );
+                            for (const auto& f : fresh) {
+                                std::wstring fk = cooldownKey(f.provider, f.model);
+                                bool present = false;
+                                for (const auto& c : candidates) {
+                                    if (cooldownKey(c.provider, c.model) == fk) { present = true; break; }
+                                }
+                                if (!present) candidates.push_back(f);
+                            }
                         }
                     }
 
-                    // 429 or 404: put model on cooldown and switch to next model immediately
+                    // 429 or 404: cool down immediately and jump to next model / other provider
                     if (lastNetOk && (lastStatus == 429 || lastStatus == 404)) {
-                        markModelCooldown(tryModel, lastStatus);
+                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
                         std::this_thread::sleep_for(std::chrono::milliseconds(100 + (GetTickCount64() % 120)));
                         break;
                     }
 
-                    // 503 / 5xx high demand: cool down after retries on tryModel are exhausted
+                    // 503 / 5xx high demand: cool down after retries on this model are exhausted
                     if (lastNetOk && isFailoverStatus(lastStatus) && (attempt + 1 >= maxTries)) {
-                        markModelCooldown(tryModel, lastStatus);
+                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
                     }
 
-                    int waitMs = 350 + static_cast<int>(GetTickCount64() % 250);
+                    int waitMs = 300 + static_cast<int>(GetTickCount64() % 220);
                     if (retryAfterSec > 0 && retryAfterSec <= 2) {
                         waitMs = retryAfterSec * 1000;
                     }
@@ -1162,8 +1453,8 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), repText);
-            std::wstring ansW = AppConfig::fromUtf8(repText);
+            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), finalAnswerUtf8);
+            std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
 
             bool stillActive = false;
             std::vector<ChatTurn> updated;
@@ -1176,7 +1467,7 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
 
-            std::wstring finalTag = formatModelPillTag(usedModel, thinkingLevel);
+            std::wstring finalTag = AiModels::formatModelPillLabel(usedProvider, usedModel, thinkingLevel);
             if (stillActive) {
                 upsertSavedSession(chatId, usedModel, updated);
                 if (ctx_ && ctx_->show_answer_card) {
@@ -1196,8 +1487,10 @@ public:
     void init(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
-        if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
-            HttpUtils::prewarmHost(kGeminiHost);
+        if (ctx_ && ctx_->config) {
+            if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
+            if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
+            triggerBackgroundModelDiscovery(false);
         }
     }
 
@@ -1207,11 +1500,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(model_mtx_);
             model_cooldown_until_.clear();
-            discovered_models_.clear();
-            models_discovered_ = false;
         }
-        if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
-            HttpUtils::prewarmHost(kGeminiHost);
+        if (ctx_ && ctx_->config) {
+            if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
+            if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
+            triggerBackgroundModelDiscovery(false);
         }
     }
 
@@ -1224,8 +1517,10 @@ public:
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
-            if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
-                HttpUtils::prewarmHost(kGeminiHost);
+            if (ctx_ && ctx_->config) {
+                if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
+                if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
+                const_cast<QuickAnswerPlugin*>(this)->triggerBackgroundModelDiscovery(false);
             }
             return ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
         }
@@ -1258,7 +1553,7 @@ public:
             r.keep_open = true;
             r.accent = RGB(167, 139, 250);
             std::wstring fullPayload = text;
-            r.on_execute = [this, fullPayload]() { fetchGeminiAnswer(fullPayload); };
+            r.on_execute = [this, fullPayload]() { fetchAiAnswer(fullPayload); };
             out.push_back(std::move(r));
             return;
         }
@@ -1274,7 +1569,7 @@ public:
             SearchResult r;
             r.id = L"qa:ask";
             r.title = L"Type a question, or Ctrl+V / Ctrl+O to attach images";
-            r.subtitle = L"Click model pill or press Ctrl+M / Ctrl+T to switch speed & thinking";
+            r.subtitle = L"Click model pill or press Ctrl+M / Ctrl+T to switch Gemini, Groq & thinking";
             r.category = L"Quick Answer";
             r.badge = L"?";
             r.score = 2000;

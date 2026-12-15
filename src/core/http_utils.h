@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <thread>
+#include <cmath>
 #include "config.h"
 
 namespace HttpUtils {
@@ -24,7 +25,7 @@ namespace HttpUtils {
     }
 
     inline std::wstring describeWinHttpError(DWORD err, const wchar_t* stage) {
-        if (err == 12007) return L"DNS failed (12007) - cannot resolve generativelanguage.googleapis.com.";
+        if (err == 12007) return L"DNS failed (12007) - cannot resolve API host.";
         if (err == 12002) return L"Connection timed out (12002) at " + std::wstring(stage) + L".";
         if (err == 12029) return L"Cannot connect (12029) - check firewall, VPN, or internet.";
         if (err == 12175) return L"TLS/SSL error (12175) - check system date/time or VPN.";
@@ -88,7 +89,7 @@ namespace HttpUtils {
                 DWORD keepAliveMs = 15000;
                 WinHttpSetOption(hSession, kOptionHttp2KeepAlive, &keepAliveMs, sizeof(keepAliveMs));
 
-                // Never follow redirects automatically so x-goog-api-key cannot leak or downgrade to HTTP
+                // Never follow redirects automatically so API keys / Bearer tokens cannot leak or downgrade
                 DWORD redirectPolicy = kRedirectPolicyNever;
                 WinHttpSetOption(hSession, kOptionRedirectPolicy, &redirectPolicy, sizeof(redirectPolicy));
 
@@ -147,15 +148,51 @@ namespace HttpUtils {
             }
         };
 
+        // Parses Go-style duration headers (e.g. "12s", "1m5s", "500ms", "3.5s") used by Groq rate-limit headers
+        inline int parseDurationSeconds(const std::wstring& val) {
+            if (val.empty()) return 0;
+            double totalSec = 0.0;
+            size_t i = 0;
+            while (i < val.size()) {
+                while (i < val.size() && (val[i] == L' ' || val[i] == L'\t')) ++i;
+                size_t numStart = i;
+                while (i < val.size() && ((val[i] >= L'0' && val[i] <= L'9') || val[i] == L'.')) ++i;
+                if (i == numStart) { ++i; continue; }
+                double num = _wtof(val.substr(numStart, i - numStart).c_str());
+                size_t unitStart = i;
+                while (i < val.size() && ((val[i] >= L'a' && val[i] <= L'z') || (val[i] >= L'A' && val[i] <= L'Z'))) ++i;
+                std::wstring unit = val.substr(unitStart, i - unitStart);
+                if (unit == L"ms") totalSec += num / 1000.0;
+                else if (unit == L"m") totalSec += num * 60.0;
+                else if (unit == L"h") totalSec += num * 3600.0;
+                else totalSec += num; // "s" or bare seconds
+            }
+            if (totalSec <= 0.0) return 0;
+            return static_cast<int>(std::ceil(totalSec));
+        }
+
+        inline std::wstring queryCustomHeader(HINTERNET hRequest, const wchar_t* headerName) {
+            wchar_t buf[128]{};
+            DWORD sz = sizeof(buf) - sizeof(wchar_t);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CUSTOM, headerName, buf, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                return std::wstring(buf, sz / sizeof(wchar_t));
+            }
+            return L"";
+        }
+
         inline int queryRetryAfterSeconds(HINTERNET hRequest) {
             DWORD retrySec = 0;
             DWORD sz = sizeof(retrySec);
             if (WinHttpQueryHeaders(hRequest,
                     WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
-                    WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                    WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX) && retrySec > 0) {
                 return static_cast<int>(retrySec);
             }
-            return 0;
+            // Fallback to Groq's x-ratelimit-reset-tokens / x-ratelimit-reset-requests headers
+            int tokReset = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
+            int reqReset = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
+            if (tokReset > 0 && reqReset > 0) return (tokReset < reqReset) ? tokReset : reqReset;
+            return (tokReset > 0) ? tokReset : reqReset;
         }
 
         inline bool executeHttpsInternal(const std::wstring& method,
@@ -300,13 +337,21 @@ namespace HttpUtils {
         }
     } // namespace detail
 
-    // Background DNS + TCP/QUIC + TLS 1.3 connection pre-warmer (no API key sent, zero quota cost)
+    // Per-host background DNS + TCP/QUIC + TLS 1.3 connection pre-warmer (no API key sent, zero quota cost)
     inline void prewarmHost(const std::wstring& host) {
-        static std::atomic<ULONGLONG> lastWarmMs{ 0 };
+        if (host.empty()) return;
+        static std::mutex warmMtx;
+        static std::unordered_map<std::wstring, ULONGLONG> lastWarmByHost;
+
         const ULONGLONG now = GetTickCount64();
-        ULONGLONG prev = lastWarmMs.load(std::memory_order_relaxed);
-        if (prev != 0 && (now - prev) < 45000ULL) return;
-        if (!lastWarmMs.compare_exchange_strong(prev, now)) return;
+        {
+            std::lock_guard<std::mutex> lock(warmMtx);
+            auto it = lastWarmByHost.find(host);
+            if (it != lastWarmByHost.end() && (now - it->second) < 45000ULL) {
+                return;
+            }
+            lastWarmByHost[host] = now;
+        }
 
         std::thread([host]() {
             std::string discardBody;
@@ -337,7 +382,7 @@ namespace HttpUtils {
         );
     }
 
-    // Streaming HTTPS request for SSE (:streamGenerateContent?alt=sse) with instant chunk delivery
+    // Streaming HTTPS request for SSE (Gemini & Groq) with instant chunk delivery
     inline bool httpsStreamRequest(const std::wstring& method,
                                    const std::wstring& host,
                                    const std::wstring& path,

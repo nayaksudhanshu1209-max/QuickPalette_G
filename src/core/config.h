@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 
 struct BangDef {
     std::wstring trigger;
@@ -60,10 +61,17 @@ struct AppConfig {
     int max_results = 8;
 
     // [AI]
+    int ai_provider = 0; // 0 = Gemini primary, 1 = Groq primary
+    bool ai_auto_failover = true;
     std::wstring gemini_api_key;
     std::wstring gemini_model = L"gemini-4-hydrogen";
     std::wstring gemini_thinking_level = L"low";
     std::wstring gemini_image_model = L"gemini-2.5-flash-image";
+    std::wstring groq_api_key;
+    std::wstring groq_model = L"openai/gpt-oss-120b";
+    bool groq_browser_search = false;
+    bool groq_code_exec = false;
+    std::wstring groq_reasoning_format = L"hidden"; // "hidden" or "parsed" 
     int ai_input_pos = 1;
     int chat_style = 0;
     bool chat_show_model = true;
@@ -384,9 +392,15 @@ struct AppConfig {
         anim_scroll = true;
         max_results = 8;
 
+        ai_provider = 0;
+        ai_auto_failover = true;
         gemini_model = L"gemini-4-hydrogen";
         gemini_thinking_level = L"low";
         gemini_image_model = L"gemini-2.5-flash-image";
+        groq_model = L"openai/gpt-oss-120b";
+        groq_browser_search = false;
+        groq_code_exec = false;
+        groq_reasoning_format = L"hidden";
         ai_input_pos = 1;
         chat_style = 0;
         chat_show_model = true;
@@ -481,6 +495,7 @@ struct AppConfig {
 
         setDefaults();
         gemini_api_key.clear();
+        groq_api_key.clear();
         search_folders.clear();
         bangs.clear();
         custom_commands.clear();
@@ -519,9 +534,18 @@ struct AppConfig {
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
             } else if (section == L"AI") {
                 if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
+                else if (key == L"groq_api_key_enc") groq_api_key = decryptSecret(val);
+                else if (key == L"provider") ai_provider = (val == L"groq" || val == L"1") ? 1 : 0;
+                else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
                 else if (key == L"model" && !val.empty()) gemini_model = val;
                 else if (key == L"thinking_level" && !val.empty()) gemini_thinking_level = val;
                 else if (key == L"image_model" && !val.empty()) gemini_image_model = val;
+                else if (key == L"groq_model" && !val.empty()) groq_model = val;
+                else if (key == L"groq_browser_search") groq_browser_search = parseBool(val);
+                else if (key == L"groq_code_exec") groq_code_exec = parseBool(val);
+                else if (key == L"groq_reasoning_format" && !val.empty()) {
+                    groq_reasoning_format = (val == L"parsed") ? L"parsed" : L"hidden";
+                }
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -638,9 +662,15 @@ struct AppConfig {
         f << "max_results=" << max_results << "\n\n";
 
         f << "[AI]\n";
+        f << "provider=" << (ai_provider == 1 ? "groq" : "gemini") << "\n";
+        f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
         f << "model=" << toUtf8(gemini_model) << "\n";
         f << "thinking_level=" << toUtf8(gemini_thinking_level) << "\n";
         f << "image_model=" << toUtf8(gemini_image_model) << "\n";
+        f << "groq_model=" << toUtf8(groq_model) << "\n";
+        f << "groq_browser_search=" << bStr(groq_browser_search) << "\n";
+        f << "groq_code_exec=" << bStr(groq_code_exec) << "\n";
+        f << "groq_reasoning_format=" << toUtf8(groq_reasoning_format) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -650,6 +680,8 @@ struct AppConfig {
         f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n";
         if (!gemini_api_key.empty())
             f << "api_key_enc=" << toUtf8(encryptSecret(gemini_api_key)) << "\n";
+        if (!groq_api_key.empty())
+            f << "groq_api_key_enc=" << toUtf8(encryptSecret(groq_api_key)) << "\n";
         f << "\n";
 
         f << "[Clipboard]\n";
@@ -759,3 +791,170 @@ struct AppConfig {
         return mods != 0;
     }
 };
+namespace AiModels {
+
+    inline std::wstring lowerCopy(std::wstring s) {
+        for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+        return s;
+    }
+
+    inline bool isGemmaModel(const std::wstring& model) {
+        return lowerCopy(model).rfind(L"gemma-", 0) == 0;
+    }
+
+    inline bool isGroqToolModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(model);
+        return (low.find(L"gpt-oss") != std::wstring::npos);
+    }
+
+    inline bool isGroqVisionModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(model);
+        return (low.find(L"qwen3.8") != std::wstring::npos ||
+                low.find(L"muse-spark") != std::wstring::npos ||
+                low.find(L"llama-4") != std::wstring::npos ||
+                low.find(L"vision") != std::wstring::npos);
+    }
+
+    inline size_t maxImagesForGroqModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(model);
+        if (low.find(L"qwen3.8") != std::wstring::npos) return 3;
+        if (isGroqVisionModel(model)) return 5;
+        return 0;
+    }
+
+    inline bool isGroqReasoningModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(model);
+        return (low.find(L"gpt-oss") != std::wstring::npos ||
+                low.find(L"qwen3") != std::wstring::npos ||
+                low.find(L"muse-spark") != std::wstring::npos ||
+                low.find(L"deepseek-r1") != std::wstring::npos ||
+                low.find(L"qwq") != std::wstring::npos);
+    }
+
+    inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
+        std::wstring low = lowerCopy(model);
+        if (provider == 1) { // Groq
+            if (low.find(L"muse-spark") != std::wstring::npos) {
+                return { L"low", L"medium", L"high", L"xhigh" };
+            }
+            if (low.find(L"qwen3") != std::wstring::npos) {
+                return { L"minimal", L"low", L"medium", L"high" }; // minimal maps to "none" on Groq Qwen3
+            }
+            if (low.find(L"gpt-oss") != std::wstring::npos) {
+                return { L"low", L"medium", L"high" };
+            }
+            return {};
+        }
+
+        // Gemini
+        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
+        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
+            return { L"low", L"medium", L"high", L"xhigh" };
+        }
+        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
+            return { L"low", L"medium", L"high" };
+        }
+        return { L"minimal", L"low", L"medium", L"high" };
+    }
+
+    inline std::wstring clampThinkingLevel(int provider, const std::wstring& model, const std::wstring& requested) {
+        auto valid = validThinkingLevels(provider, model);
+        if (valid.empty()) return L"off";
+        std::wstring req = lowerCopy(AppConfig::trim(requested));
+        if (req == L"none") req = L"minimal";
+        if (req.empty()) req = valid.front();
+        for (const auto& v : valid) {
+            if (v == req) return v;
+        }
+        if (req == L"minimal") return valid.front();
+        if (req == L"xhigh") return valid.back();
+        return valid.front();
+    }
+
+    // Exact string value sent to Groq's reasoning_effort parameter
+    inline std::string groqReasoningEffortApiValue(const std::wstring& model, const std::wstring& requested) {
+        std::wstring eff = clampThinkingLevel(1, model, requested);
+        if (eff == L"off") return "";
+        if (eff == L"minimal") return "none";
+        return AppConfig::toUtf8(eff);
+    }
+
+    inline std::wstring shortModelName(int provider, const std::wstring& model) {
+        if (model.empty()) return (provider == 1) ? L"gpt-oss-120b" : L"4-hydrogen";
+        if (provider == 0 && model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
+            return model.substr(7);
+        }
+        size_t slash = model.find(L'/');
+        if (slash != std::wstring::npos && slash + 1 < model.size()) {
+            return model.substr(slash + 1);
+        }
+        return model;
+    }
+
+    inline std::wstring shortThinkingTag(const std::wstring& level) {
+        if (level == L"minimal" || level == L"none") return L"min";
+        if (level == L"medium") return L"med";
+        return level;
+    }
+
+    inline std::wstring formatModelPillLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
+        std::wstring m = model.empty()
+            ? (provider == 1 ? L"openai/gpt-oss-120b" : L"gemini-4-hydrogen")
+            : model;
+        std::wstring name = shortModelName(provider, m);
+        std::wstring eff = clampThinkingLevel(provider, m, requestedLevel);
+        if (eff == L"off") return name;
+        return name + L" \u00B7 " + shortThinkingTag(eff);
+    }
+
+    // Thread-safe shared cache of auto-fetched live models across Settings GUI, QuickAnswer, and PaletteWindow
+    class Registry {
+        std::mutex mtx_;
+        std::vector<std::wstring> gemini_;
+        std::vector<std::wstring> groq_;
+        bool gemini_loaded_ = false;
+        bool groq_loaded_ = false;
+    public:
+        static Registry& instance() {
+            static Registry r;
+            return r;
+        }
+
+        void setGeminiModels(const std::vector<std::wstring>& list) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            gemini_ = list;
+            gemini_loaded_ = !list.empty();
+        }
+
+        void setGroqModels(const std::vector<std::wstring>& list) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            groq_ = list;
+            groq_loaded_ = !list.empty();
+        }
+
+        void clearProvider(int provider) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (provider == 1) { groq_.clear(); groq_loaded_ = false; }
+            else { gemini_.clear(); gemini_loaded_ = false; }
+        }
+
+        void clearAll() {
+            std::lock_guard<std::mutex> lock(mtx_);
+            gemini_.clear();
+            groq_.clear();
+            gemini_loaded_ = false;
+            groq_loaded_ = false;
+        }
+
+        bool isLoaded(int provider) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            return (provider == 1) ? groq_loaded_ : gemini_loaded_;
+        }
+
+        std::vector<std::wstring> getModels(int provider) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            return (provider == 1) ? groq_ : gemini_;
+        }
+    };
+
+} // namespace AiModels

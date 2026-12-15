@@ -57,10 +57,11 @@ class SettingsGuiPlugin : public IPlugin {
     // Live draft config synced with controls & live preview (committed on Save & Apply)
     AppConfig draft_;
 
-    // Live model dropdown fetch state
+    // Live model dropdown fetch state (Gemini + Groq)
     std::shared_ptr<std::atomic<bool>> dlg_alive_;
     std::mutex models_mtx_;
-    std::vector<std::wstring> fetched_models_;
+    std::vector<std::wstring> fetched_gemini_models_;
+    std::vector<std::wstring> fetched_groq_models_;
     std::wstring fetched_model_status_;
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
@@ -213,8 +214,18 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_API_KEY = 660,
         IDC_API_STATUS,
         IDC_CLEAR_KEY,
+        IDC_GROQ_KEY,
+        IDC_GROQ_STATUS,
+        IDC_CLEAR_GROQ_KEY,
+        IDC_PROV_GEMINI,
+        IDC_PROV_GROQ,
+        IDC_AI_FAILOVER,
         IDC_AI_MODEL,
-        IDC_AI_IMG_MODEL,
+        IDC_GROQ_MODEL,
+        IDC_AI_THINKING,
+        IDC_GROQ_SEARCH,
+        IDC_GROQ_CODE,
+        IDC_GROQ_SHOW_THINK,
         IDC_REFRESH_MODELS,
         IDC_MODEL_STATUS,
         IDC_AI_POS_BOT,
@@ -369,9 +380,13 @@ private:
         return out;
     }
 
-    static std::vector<std::wstring> parseAvailableModels(const std::string& json) {
-        std::vector<std::wstring> geminiModels;
-        std::vector<std::wstring> otherModels;
+    static std::string toLowerAscii(std::string s) {
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s;
+    }
+
+    static std::vector<std::wstring> parseGeminiModels(const std::string& json) {
+        std::vector<std::pair<int, std::wstring>> ranked;
         std::set<std::wstring> seen;
 
         size_t pos = 0;
@@ -395,79 +410,223 @@ private:
                 size_t methodsPos = block.find("\"supportedGenerationMethods\"");
                 if (methodsPos != std::string::npos &&
                     block.find("\"generateContent\"", methodsPos) != std::string::npos) {
-                    std::wstring id = AppConfig::fromUtf8(rawName.substr(7));
-                    if (!id.empty() && seen.insert(id).second) {
-                        if (id.rfind(L"gemini", 0) == 0) geminiModels.push_back(id);
-                        else otherModels.push_back(id);
+                    std::string idUtf8 = rawName.substr(7);
+                    std::string low = toLowerAscii(idUtf8);
+                    bool excluded = (low.find("image") != std::string::npos || low.find("tts") != std::string::npos ||
+                                     low.find("audio") != std::string::npos || low.find("embedding") != std::string::npos ||
+                                     low.find("imagen") != std::string::npos || low.find("veo") != std::string::npos ||
+                                     low.find("aqa") != std::string::npos || low.find("robotics") != std::string::npos);
+                    if (!excluded) {
+                        std::wstring id = AppConfig::fromUtf8(idUtf8);
+                        if (!id.empty() && seen.insert(id).second) {
+                            int sc = 10;
+                            if (low.find("4-hydrogen") != std::string::npos) sc = 400;
+                            else if (low.find("3.8-flash") != std::string::npos) sc = 360;
+                            else if (low.find("3.5-flash-lite") != std::string::npos) sc = 340;
+                            else if (low.find("3.1-flash-lite") != std::string::npos) sc = 320;
+                            else if (low.find("gemini-4") != std::string::npos) sc = 300;
+                            else if (low.find("flash-lite") != std::string::npos) sc = 260;
+                            else if (low.find("flash") != std::string::npos) sc = 240;
+                            else if (low.find("gemma-4") != std::string::npos) sc = 180;
+                            else if (low.rfind("gemini-", 0) == 0) sc = 140;
+                            ranked.push_back({ sc, id });
+                        }
                     }
                 }
             }
             pos = q2 + 1;
         }
 
-        geminiModels.insert(geminiModels.end(), otherModels.begin(), otherModels.end());
-        return geminiModels;
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::wstring> out;
+        out.reserve(ranked.size());
+        for (auto& item : ranked) out.push_back(std::move(item.second));
+        return out;
+    }
+
+    static std::vector<std::wstring> parseGroqModels(const std::string& json) {
+        std::vector<std::pair<int, std::wstring>> ranked;
+        std::set<std::wstring> seen;
+
+        size_t dataPos = json.find("\"data\"");
+        if (dataPos == std::string::npos) return {};
+        size_t arrStart = json.find('[', dataPos);
+        if (arrStart == std::string::npos) return {};
+
+        size_t pos = arrStart + 1;
+        while (pos < json.size()) {
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+                pos++;
+            if (pos >= json.size() || json[pos] == ']') break;
+            if (json[pos] != '{') { pos++; continue; }
+
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char c = json[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < json.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+            }
+
+            std::string obj = json.substr(objStart, pos - objStart);
+            if (obj.find("\"active\":false") != std::string::npos ||
+                obj.find("\"active\": false") != std::string::npos) {
+                continue;
+            }
+
+            size_t idKey = obj.find("\"id\"");
+            if (idKey == std::string::npos) continue;
+            size_t colon = obj.find(':', idKey + 4);
+            if (colon == std::string::npos) continue;
+            size_t q1 = obj.find('"', colon + 1);
+            if (q1 == std::string::npos) continue;
+            size_t q2 = obj.find('"', q1 + 1);
+            if (q2 == std::string::npos) continue;
+
+            std::string idUtf8 = obj.substr(q1 + 1, q2 - q1 - 1);
+            std::string low = toLowerAscii(idUtf8);
+
+            static const char* kExcluded[] = {
+                "whisper", "orpheus", "prompt-guard", "safeguard", "guard",
+                "tts", "playai", "audio", "embed", "rerank", "compound"
+            };
+            bool excluded = false;
+            for (const char* ex : kExcluded) {
+                if (low.find(ex) != std::string::npos) { excluded = true; break; }
+            }
+            if (excluded) continue;
+
+            std::wstring id = AppConfig::fromUtf8(idUtf8);
+            if (!id.empty() && seen.insert(id).second) {
+                int sc = 100;
+                if (low.find("gpt-oss-120b") != std::string::npos) sc = 360;
+                else if (low.find("qwen3.8-27b") != std::string::npos) sc = 340;
+                else if (low.find("gpt-oss-20b") != std::string::npos) sc = 320;
+                else if (low.find("muse-spark") != std::string::npos) sc = 280;
+                else if (low.find("llama-3.3-70b") != std::string::npos) sc = 240;
+                else if (low.find("llama-3.1-8b") != std::string::npos) sc = 220;
+                ranked.push_back({ sc, id });
+            }
+        }
+
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::wstring> out;
+        out.reserve(ranked.size());
+        for (auto& item : ranked) out.push_back(std::move(item.second));
+        return out;
+    }
+
+    static std::wstring thinkingLevelFromIndex(int idx) {
+        switch (idx) {
+        case 0: return L"minimal";
+        case 1: return L"low";
+        case 2: return L"medium";
+        case 3: return L"high";
+        case 4: return L"xhigh";
+        default: return L"low";
+        }
+    }
+
+    static int thinkingIndexFromLevel(const std::wstring& lvl) {
+        std::wstring low = toLower(AppConfig::trim(lvl));
+        if (low == L"minimal" || low == L"none") return 0;
+        if (low == L"low") return 1;
+        if (low == L"medium" || low == L"med") return 2;
+        if (low == L"high") return 3;
+        if (low == L"xhigh") return 4;
+        return 1;
     }
 
     void refreshAvailableModels(HWND h) {
         if (!h || models_loading_) return;
 
-        std::wstring apiKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        if (apiKey.empty()) apiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
+        std::wstring geminiKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (geminiKey.empty()) geminiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
 
-        if (apiKey.empty()) {
-            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter & save your Gemini API key first to load live models.");
+        std::wstring groqKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_GROQ_KEY)));
+        if (groqKey.empty()) groqKey = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
+
+        if (geminiKey.empty() && groqKey.empty()) {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter & save a Gemini or Groq API key first to load live models.");
             return;
         }
 
         models_loading_ = true;
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching available models from Gemini API...");
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching live models from Gemini / Groq APIs...");
         auto alive = dlg_alive_;
 
-        std::thread([this, h, apiKey, alive]() {
-            std::vector<std::string> headers = {
-                "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
-            };
-            std::string response;
-            DWORD statusCode = 0;
-            std::wstring netErr;
+        std::thread([this, h, geminiKey, groqKey, alive]() {
+            std::vector<std::wstring> gParsed;
+            std::vector<std::wstring> qParsed;
+            std::wstring gMsg, qMsg;
 
-            bool ok = HttpUtils::httpsRequest(
-                L"GET",
-                L"generativelanguage.googleapis.com",
-                L"/v1beta/models?pageSize=200",
-                headers,
-                "",
-                20,
-                response,
-                statusCode,
-                netErr
-            );
-
-            std::vector<std::wstring> parsed;
-            std::wstring msg;
-            if (!ok) {
-                msg = netErr;
-            } else if (statusCode != 200) {
-                std::string err = extractJsonError(response);
-                msg = err.empty()
-                    ? (L"Failed to list models (HTTP " + std::to_wstring(statusCode) + L")")
-                    : (L"API Error: " + AppConfig::fromUtf8(err));
-            } else if (response.empty()) {
-                msg = L"Empty response from Gemini API (HTTP 200).";
-            } else {
-                parsed = parseAvailableModels(response);
-                if (parsed.empty()) {
-                    msg = L"No generateContent models returned for this API key.";
+            if (!geminiKey.empty()) {
+                std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(geminiKey) };
+                std::string resp;
+                DWORD sc = 0;
+                std::wstring err;
+                bool ok = HttpUtils::httpsRequest(
+                    L"GET", L"generativelanguage.googleapis.com", L"/v1beta/models?pageSize=200",
+                    headers, "", 15, resp, sc, err
+                );
+                if (!ok) gMsg = L"Gemini: " + err;
+                else if (sc != 200) {
+                    std::string je = extractJsonError(resp);
+                    gMsg = je.empty() ? (L"Gemini HTTP " + std::to_wstring(sc)) : (L"Gemini: " + AppConfig::fromUtf8(je));
                 } else {
-                    msg = L"Loaded " + std::to_wstring(parsed.size()) + L" available models from your API.";
+                    gParsed = parseGeminiModels(resp);
+                    if (!gParsed.empty()) {
+                        AiModels::Registry::instance().setGeminiModels(gParsed);
+                        gMsg = L"Gemini: " + std::to_wstring(gParsed.size()) + L" models";
+                    } else {
+                        gMsg = L"Gemini: 0 models";
+                    }
                 }
             }
 
+            if (!groqKey.empty()) {
+                std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(groqKey) };
+                std::string resp;
+                DWORD sc = 0;
+                std::wstring err;
+                bool ok = HttpUtils::httpsRequest(
+                    L"GET", L"api.groq.com", L"/openai/v1/models",
+                    headers, "", 15, resp, sc, err
+                );
+                if (!ok) qMsg = L"Groq: " + err;
+                else if (sc != 200) {
+                    std::string je = extractJsonError(resp);
+                    qMsg = je.empty() ? (L"Groq HTTP " + std::to_wstring(sc)) : (L"Groq: " + AppConfig::fromUtf8(je));
+                } else {
+                    qParsed = parseGroqModels(resp);
+                    if (!qParsed.empty()) {
+                        AiModels::Registry::instance().setGroqModels(qParsed);
+                        qMsg = L"Groq: " + std::to_wstring(qParsed.size()) + L" models";
+                    } else {
+                        qMsg = L"Groq: 0 models";
+                    }
+                }
+            }
+
+            std::wstring combined;
+            if (!gMsg.empty() && !qMsg.empty()) combined = gMsg + L"  |  " + qMsg;
+            else combined = !gMsg.empty() ? gMsg : qMsg;
+
             {
                 std::lock_guard<std::mutex> lock(models_mtx_);
-                fetched_models_ = std::move(parsed);
-                fetched_model_status_ = std::move(msg);
+                fetched_gemini_models_ = std::move(gParsed);
+                fetched_groq_models_ = std::move(qParsed);
+                fetched_model_status_ = std::move(combined);
             }
 
             if (alive && alive->load()) {
@@ -476,37 +635,41 @@ private:
         }).detach();
     }
 
+    static void populateComboWithModels(HWND combo, const std::vector<std::wstring>& list, const std::wstring& fallbackCur) {
+        if (!combo || list.empty()) return;
+        std::wstring current = AppConfig::trim(getEditText(combo));
+        if (current.empty()) current = fallbackCur;
+
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        int matchIdx = -1;
+        for (int i = 0; i < (int)list.size(); ++i) {
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
+            if (list[i] == current) matchIdx = i;
+        }
+        if (matchIdx >= 0) {
+            SendMessageW(combo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
+        } else if (!current.empty()) {
+            SetWindowTextW(combo, current.c_str());
+        } else {
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        }
+    }
+
     void applyLoadedModelsToCombo(HWND h) {
         models_loading_ = false;
         models_loaded_once_ = true;
 
-        std::vector<std::wstring> list;
+        std::vector<std::wstring> gList, qList;
         std::wstring status;
         {
             std::lock_guard<std::mutex> lock(models_mtx_);
-            list = fetched_models_;
+            gList = fetched_gemini_models_;
+            qList = fetched_groq_models_;
             status = fetched_model_status_;
         }
 
-        HWND combo = GetDlgItem(h, IDC_AI_MODEL);
-        if (combo && !list.empty()) {
-            std::wstring current = AppConfig::trim(getEditText(combo));
-            if (current.empty()) current = ctx_->config->gemini_model;
-
-            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-            int matchIdx = -1;
-            for (int i = 0; i < (int)list.size(); ++i) {
-                SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
-                if (list[i] == current) matchIdx = i;
-            }
-            if (matchIdx >= 0) {
-                SendMessageW(combo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
-            } else if (!current.empty()) {
-                SetWindowTextW(combo, current.c_str());
-            } else {
-                SendMessageW(combo, CB_SETCURSEL, 0, 0);
-            }
-        }
+        populateComboWithModels(GetDlgItem(h, IDC_AI_MODEL), gList, ctx_->config->gemini_model);
+        populateComboWithModels(GetDlgItem(h, IDC_GROQ_MODEL), qList, ctx_->config->groq_model);
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
 
@@ -1171,7 +1334,8 @@ private:
 
         if (active_tab_ != 1 && active_tab_ != 2) hidePreviewWindow();
         if (active_tab_ == 4) populateIconList(dlg_, getEditText(GetDlgItem(dlg_, IDC_ICON_SEARCH)));
-        if (active_tab_ == 6 && !models_loaded_once_ && !ctx_->config->gemini_api_key.empty()) {
+        if (active_tab_ == 6 && !models_loaded_once_ &&
+            (!ctx_->config->gemini_api_key.empty() || !ctx_->config->groq_api_key.empty())) {
             refreshAvailableModels(dlg_);
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1510,79 +1674,133 @@ private:
             L"Define custom launch commands searchable by name.", true);
 
         // ==================== TAB 6: AI & CLIPBOARD ====================
-        addCtrl(6, L"STATIC", L"Gemini API Key (encrypted locally via Windows DPAPI):", 0, cx, 52, cw, 18, 0);
-        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 72, 480, 26, IDC_API_KEY,
+        // Row 1: Gemini & Groq API Keys (encrypted locally via Windows DPAPI)
+        addCtrl(6, L"STATIC", L"Gemini API Key (DPAPI encrypted):", 0, cx, 48, 310, 16, 0);
+        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx, 66, 248, 24, IDC_API_KEY,
             L"Paste your Google AI Studio Gemini API key. Encrypted securely per Windows user.");
-        addCtrl(6, L"BUTTON", L"Clear Key", BS_OWNERDRAW, cx + 490, 71, 135, 28, IDC_CLEAR_KEY,
-            L"Erases your saved API key from config.ini.");
+        addCtrl(6, L"BUTTON", L"Clear", BS_OWNERDRAW, cx + 252, 65, 58, 26, IDC_CLEAR_KEY,
+            L"Erases your saved Gemini API key from config.ini.");
+        const wchar_t* gKeyStat = ctx_->config->gemini_api_key.empty()
+            ? L"Gemini: Not saved yet"
+            : L"Gemini: Saved (leave blank to keep)";
+        addCtrl(6, L"STATIC", gKeyStat, 0, cx, 93, 310, 16, IDC_API_STATUS);
 
-        const wchar_t* keyStat = ctx_->config->gemini_api_key.empty()
-            ? L"Status: No API key saved yet"
-            : L"Status: API key saved (leave box blank to keep current key)";
-        addCtrl(6, L"STATIC", keyStat, 0, cx, 102, cw, 18, IDC_API_STATUS);
+        addCtrl(6, L"STATIC", L"Groq API Key (DPAPI encrypted):", 0, cx + 324, 48, 314, 16, 0);
+        addCtrl(6, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, cx + 324, 66, 250, 24, IDC_GROQ_KEY,
+            L"Paste your Groq Console API key (gsk_...). Encrypted securely per Windows user.");
+        addCtrl(6, L"BUTTON", L"Clear", BS_OWNERDRAW, cx + 578, 65, 60, 26, IDC_CLEAR_GROQ_KEY,
+            L"Erases your saved Groq API key from config.ini.");
+        const wchar_t* qKeyStat = ctx_->config->groq_api_key.empty()
+            ? L"Groq: Not saved yet"
+            : L"Groq: Saved (leave blank to keep)";
+        addCtrl(6, L"STATIC", qKeyStat, 0, cx + 324, 93, 314, 16, IDC_GROQ_STATUS);
 
-        addCtrl(6, L"STATIC", L"Chat & Vision Model:", 0, cx, 124, 245, 18, 0);
-        HWND combo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 144, 255, 210, IDC_AI_MODEL,
-            L"Gemini model used for text Q&A and analyzing up to 5 attached images in ? mode.", true);
-        if (!draft_.gemini_model.empty()) {
-            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str());
-            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        // Row 2: Primary Provider + Auto Failover + Refresh Models
+        addCtrl(6, L"STATIC", L"Primary:", 0, cx, 119, 58, 18, 0);
+        addCtrl(6, L"BUTTON", L"Gemini", BS_OWNERDRAW, cx + 60,  114, 78, 26, IDC_PROV_GEMINI,
+            L"Use Gemini as your primary AI provider.");
+        addCtrl(6, L"BUTTON", L"Groq",   BS_OWNERDRAW, cx + 144, 114, 74, 26, IDC_PROV_GROQ,
+            L"Use Groq as your primary AI provider.");
+        setChk(addCtrl(6, L"BUTTON", L"Auto Failover (503 / 429)", BS_AUTOCHECKBOX, cx + 230, 116, 185, 22, IDC_AI_FAILOVER,
+            L"Tries your selected provider/model first, then automatically switches to healthy backup models or the other provider on 503/429."), draft_.ai_auto_failover);
+        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 498, 114, 140, 26, IDC_REFRESH_MODELS,
+            L"Auto-fetches live available models from both Gemini and Groq APIs.");
+
+        // Row 3: Auto-fetched Gemini Model, Auto-fetched Groq Model, Thinking Level
+        addCtrl(6, L"STATIC", L"Gemini Model (Auto-Fetched):", 0, cx, 148, 210, 16, 0);
+        HWND gCombo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx, 166, 210, 210, IDC_AI_MODEL,
+            L"Primary Gemini model for text Q&A and analyzing up to 5 attached images.", true);
+        {
+            auto cachedG = AiModels::Registry::instance().getModels(0);
+            if (!cachedG.empty()) {
+                populateComboWithModels(gCombo, cachedG, draft_.gemini_model);
+            } else if (!draft_.gemini_model.empty()) {
+                SendMessageW(gCombo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str());
+                SendMessageW(gCombo, CB_SETCURSEL, 0, 0);
+            }
         }
 
-        addCtrl(6, L"STATIC", L"Image Gen Model (/img):", 0, cx + 265, 124, 215, 18, 0);
-        addCtrl(6, L"EDIT", draft_.gemini_image_model.c_str(), WS_BORDER | ES_AUTOHSCROLL, cx + 265, 144, 215, 26, IDC_AI_IMG_MODEL,
-            L"Gemini model used ONLY when you start a prompt with /img to generate or edit an image (e.g. gemini-2.5-flash-image).", true);
+        addCtrl(6, L"STATIC", L"Groq Model (Auto-Fetched):", 0, cx + 220, 148, 215, 16, 0);
+        HWND qCombo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, cx + 220, 166, 215, 210, IDC_GROQ_MODEL,
+            L"Primary Groq model (e.g. openai/gpt-oss-120b, qwen/qwen3.8-27b, openai/gpt-oss-20b).", true);
+        {
+            auto cachedQ = AiModels::Registry::instance().getModels(1);
+            if (!cachedQ.empty()) {
+                populateComboWithModels(qCombo, cachedQ, draft_.groq_model);
+            } else if (!draft_.groq_model.empty()) {
+                SendMessageW(qCombo, CB_ADDSTRING, 0, (LPARAM)draft_.groq_model.c_str());
+                SendMessageW(qCombo, CB_SETCURSEL, 0, 0);
+            }
+        }
 
-        addCtrl(6, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, cx + 490, 143, 135, 28, IDC_REFRESH_MODELS,
-            L"Queries Gemini API for the live list of models supported by your key.");
+        addCtrl(6, L"STATIC", L"Thinking Level:", 0, cx + 445, 148, 193, 16, 0);
+        HWND tCombo = addCtrl(6, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, cx + 445, 166, 193, 180, IDC_AI_THINKING,
+            L"Controls thinking depth across Gemini & Groq (auto-clamped to valid levels per model).");
+        SendMessageW(tCombo, CB_ADDSTRING, 0, (LPARAM)L"Minimal / None (Instant)");
+        SendMessageW(tCombo, CB_ADDSTRING, 0, (LPARAM)L"Low (Fast)");
+        SendMessageW(tCombo, CB_ADDSTRING, 0, (LPARAM)L"Medium (Balanced)");
+        SendMessageW(tCombo, CB_ADDSTRING, 0, (LPARAM)L"High (Thinking)");
+        SendMessageW(tCombo, CB_ADDSTRING, 0, (LPARAM)L"XHigh (Deep)");
+        SendMessageW(tCombo, CB_SETCURSEL, (WPARAM)thinkingIndexFromLevel(draft_.gemini_thinking_level), 0);
 
-        const wchar_t* modStat = ctx_->config->gemini_api_key.empty()
-            ? L"Enter your API key and click 'Refresh Models' to load available models."
-            : L"Click 'Refresh Models' to reload currently available models.";
-        addCtrl(6, L"STATIC", modStat, 0, cx, 178, cw, 22, IDC_MODEL_STATUS);
+        // Row 4: Fetch status + Groq Feature Toggles
+        const wchar_t* modStat = (ctx_->config->gemini_api_key.empty() && ctx_->config->groq_api_key.empty())
+            ? L"Enter a Gemini or Groq API key and click 'Refresh Models' to auto-fetch live models."
+            : L"Click 'Refresh Models' to reload available Gemini & Groq models.";
+        addCtrl(6, L"STATIC", modStat, 0, cx, 196, cw, 18, IDC_MODEL_STATUS);
 
-        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 212, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  208, 88, 28, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
-        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 208, 88, 28, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
+        addCtrl(6, L"STATIC", L"Groq Tools:", 0, cx, 221, 86, 18, 0);
+        setChk(addCtrl(6, L"BUTTON", L"Browser Search (GPT-OSS)", BS_AUTOCHECKBOX, cx + 92,  219, 178, 22, IDC_GROQ_SEARCH,
+            L"Enables Groq built-in server-side web browsing on GPT-OSS models (default: Off)."), draft_.groq_browser_search);
+        setChk(addCtrl(6, L"BUTTON", L"Python Exec (GPT-OSS)",    BS_AUTOCHECKBOX, cx + 278, 219, 162, 22, IDC_GROQ_CODE,
+            L"Enables Groq built-in Python code interpreter sandbox on GPT-OSS models (default: Off)."), draft_.groq_code_exec);
+        setChk(addCtrl(6, L"BUTTON", L"Show Thinking",            BS_AUTOCHECKBOX, cx + 448, 219, 150, 22, IDC_GROQ_SHOW_THINK,
+            L"Displays Groq reasoning steps above the answer (unchecked = hidden clean answer only)."), draft_.groq_reasoning_format == L"parsed");
 
-        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 212, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 208, 86, 28, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
-        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 208, 82, 28, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
-        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 208, 82, 28, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
+        // Row 5..8: Chat Appearance
+        addCtrl(6, L"STATIC", L"Chat Input:", 0, cx, 256, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Bottom", BS_OWNERDRAW, cx + 92,  252, 88, 26, IDC_AI_POS_BOT, L"Pins the AI prompt box to the bottom edge for natural chat flow.");
+        addCtrl(6, L"BUTTON", L"Top",    BS_OWNERDRAW, cx + 186, 252, 88, 26, IDC_AI_POS_TOP, L"Keeps the AI prompt box at the top of the palette.");
 
-        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 250, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  246, 88, 28, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
-        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 246, 88, 28, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
+        addCtrl(6, L"STATIC", L"Msg Style:", 0, cx + 296, 256, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"User Pills", BS_OWNERDRAW, cx + 376, 252, 86, 26, IDC_CHAT_PILL,     L"Right-aligned compact pill for your prompts.");
+        addCtrl(6, L"BUTTON", L"Hairline",   BS_OWNERDRAW, cx + 468, 252, 82, 26, IDC_CHAT_HAIRLINE, L"Left-aligned bold editorial prompt with a vertical accent hairline.");
+        addCtrl(6, L"BUTTON", L"Indented",   BS_OWNERDRAW, cx + 556, 252, 82, 26, IDC_CHAT_INDENT,   L"Minimal borderless accent prompt with no bubble or bar.");
 
-        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 250, 76, 20, 0);
-        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 246, 86, 28, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
-        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 246, 82, 28, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
-        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 246, 82, 28, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
+        addCtrl(6, L"STATIC", L"Code Box:", 0, cx, 290, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Recessed", BS_OWNERDRAW, cx + 92,  286, 88, 26, IDC_CODE_RECESSED, L"Slightly darker recessed box for AI code blocks (with Copy button).");
+        addCtrl(6, L"BUTTON", L"Outline",  BS_OWNERDRAW, cx + 186, 286, 88, 26, IDC_CODE_OUTLINE,  L"Transparent outlined box for AI code blocks.");
 
-        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 288, 86, 20, 0);
-        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  284, 80, 28, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
-        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 284, 80, 28, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
-        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 284, 80, 28, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
-        setChk(addCtrl(6, L"BUTTON", L"Show Model Badge in Chat", BS_AUTOCHECKBOX, cx + 376, 286, 220, 24, IDC_CHAT_SHOW_MODEL,
-            L"Shows the small active model tag inside the chat header."), draft_.chat_show_model);
+        addCtrl(6, L"STATIC", L"Scrollbar:", 0, cx + 296, 290, 76, 20, 0);
+        addCtrl(6, L"BUTTON", L"Thin",   BS_OWNERDRAW, cx + 376, 286, 86, 26, IDC_SCROLL_THIN, L"Always shows a minimal 4px accent scrollbar when scrollable.");
+        addCtrl(6, L"BUTTON", L"Auto",   BS_OWNERDRAW, cx + 468, 286, 82, 26, IDC_SCROLL_AUTO, L"Faint scrollbar that brightens when dragging.");
+        addCtrl(6, L"BUTTON", L"Hidden", BS_OWNERDRAW, cx + 556, 286, 82, 26, IDC_SCROLL_HIDE, L"Hides scrollbar completely (scroll with mouse wheel or Up/Down).");
 
-        addColSlider(6, cx, 326, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
+        addCtrl(6, L"STATIC", L"Line Space:", 0, cx, 324, 86, 20, 0);
+        addCtrl(6, L"BUTTON", L"Compact", BS_OWNERDRAW, cx + 92,  320, 80, 26, IDC_SPACE_COMPACT, L"Tighter line spacing to fit more text per screen.");
+        addCtrl(6, L"BUTTON", L"Comfy",   BS_OWNERDRAW, cx + 178, 320, 80, 26, IDC_SPACE_COMFY,   L"Default comfortable reading line height.");
+        addCtrl(6, L"BUTTON", L"Airy",    BS_OWNERDRAW, cx + 264, 320, 80, 26, IDC_SPACE_AIRY,    L"Generous airy line spacing for long explanations.");
+        setChk(addCtrl(6, L"BUTTON", L"Show Model Picker Pill in Chat", BS_AUTOCHECKBOX, cx + 376, 322, 235, 22, IDC_CHAT_SHOW_MODEL,
+            L"Shows the clickable model & thinking switcher pill inside the AI chat header."), draft_.chat_show_model);
+
+        addColSlider(6, cx, 358, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH,
             L"Maximum chat viewport height as a percentage of your monitor height.");
-        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 324, 124, 28, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
-        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 508, 324, 124, 28, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and saved AI images.");
+        addCtrl(6, L"BUTTON", L"Open History", BS_OWNERDRAW, cx + 376, 356, 126, 26, IDC_OPEN_HISTORY,  L"Opens the readable ai_history.txt transcript in Notepad.");
+        addCtrl(6, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, cx + 510, 356, 128, 26, IDC_CLEAR_HISTORY, L"Clears ai_history.txt, Recent Chats, and saved AI images.");
 
-        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 376, cw, 20, 0);
-        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 404, 205, 24, IDC_CB_ENABLE,
+        // Row 9..11: Clipboard History
+        addCtrl(6, L"STATIC", L"Clipboard History (cb + Space opens no-focus paste panel for text & full-res images):", 0, cx, 402, cw, 18, 0);
+        setChk(addCtrl(6, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, cx, 428, 205, 24, IDC_CB_ENABLE,
             L"Records copied text and full-resolution screenshots via Windows WM_CLIPBOARDUPDATE (0% idle CPU)."), draft_.clipboard_enabled);
-        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 404, 200, 24, IDC_CB_PERSIST,
+        setChk(addCtrl(6, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, cx + 220, 428, 200, 24, IDC_CB_PERSIST,
             L"Saves your clipboard history locally so clips and screenshots remain available after restarting Windows."), draft_.clipboard_persist);
-        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 490, 402, 135, 28, IDC_CB_CLEAR,
+        addCtrl(6, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, cx + 498, 426, 140, 26, IDC_CB_CLEAR,
             L"Deletes all saved clipboard text entries and PNG image files immediately.");
 
-        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 446, 135, 20, 0);
-        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 442, 65, 26, IDC_CB_MAX,
+        addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 466, 135, 20, 0);
+        addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 462, 65, 26, IDC_CB_MAX,
             L"Maximum number of recent copied text & image items kept in memory/disk.");
-        addCtrl(6, L"STATIC", L"AI Tips: Ctrl+V / Ctrl+O attach up to 5 images, type /img <prompt> to generate an image, Ctrl+Shift+C copies code.", 0, cx + 220, 442, 420, 36, 0);
+        addCtrl(6, L"STATIC", L"AI Tips: Click model pill or press Ctrl+M / Ctrl+T to switch Gemini, Groq & thinking. Ctrl+V / Ctrl+O attach up to 5 images.", 0, cx + 220, 460, 420, 36, 0);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
@@ -1727,15 +1945,36 @@ private:
             draft_.gemini_api_key = newKey;
             keyUpdated = true;
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
-            SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: API key saved (leave box blank to keep current key)");
+            SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Gemini: Saved (leave blank to keep)");
         } else {
             draft_.gemini_api_key = cfg->gemini_api_key;
         }
+
+        std::wstring newGroqKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_GROQ_KEY)));
+        if (!newGroqKey.empty()) {
+            draft_.groq_api_key = newGroqKey;
+            keyUpdated = true;
+            SetWindowTextW(GetDlgItem(h, IDC_GROQ_KEY), L"");
+            SetWindowTextW(GetDlgItem(h, IDC_GROQ_STATUS), L"Groq: Saved (leave blank to keep)");
+        } else {
+            draft_.groq_api_key = cfg->groq_api_key;
+        }
+
+        draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
+
         std::wstring newModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
         if (!newModel.empty()) draft_.gemini_model = newModel;
 
-        std::wstring newImgModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_IMG_MODEL)));
-        if (!newImgModel.empty()) draft_.gemini_image_model = newImgModel;
+        std::wstring newGroqModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_GROQ_MODEL)));
+        if (!newGroqModel.empty()) draft_.groq_model = newGroqModel;
+
+        int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
+        if (thinkSel >= 0) draft_.gemini_thinking_level = thinkingLevelFromIndex(thinkSel);
+
+        draft_.groq_browser_search = (SendMessageW(GetDlgItem(h, IDC_GROQ_SEARCH), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.groq_code_exec      = (SendMessageW(GetDlgItem(h, IDC_GROQ_CODE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.groq_reasoning_format = (SendMessageW(GetDlgItem(h, IDC_GROQ_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED)
+            ? L"parsed" : L"hidden";
 
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.clipboard_enabled = (SendMessageW(GetDlgItem(h, IDC_CB_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1960,6 +2199,8 @@ private:
         case IDC_ICON_MODE_HIDE:  return draft_.icon_mode == 3;
         case IDC_ICON_TINT_MONO:  return draft_.icon_tint == 0;
         case IDC_ICON_TINT_ACC:   return draft_.icon_tint == 1;
+        case IDC_PROV_GEMINI:     return draft_.ai_provider == 0;
+        case IDC_PROV_GROQ:       return draft_.ai_provider == 1;
         case IDC_AI_POS_BOT:      return draft_.ai_input_pos == 1;
         case IDC_AI_POS_TOP:      return draft_.ai_input_pos == 0;
         case IDC_CHAT_PILL:       return draft_.chat_style == 0;
@@ -2319,6 +2560,8 @@ private:
             case IDC_ICON_RESET_IMG_BTN: self->resetCustomStudioImage(h); break;
 
             // Tab 6 AI & Clipboard
+            case IDC_PROV_GEMINI:   self->draft_.ai_provider = 0; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ }); break;
+            case IDC_PROV_GROQ:     self->draft_.ai_provider = 1; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ }); break;
             case IDC_AI_POS_BOT:    self->draft_.ai_input_pos = 1; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_AI_POS_TOP:    self->draft_.ai_input_pos = 0; self->repaintButtons(h, { IDC_AI_POS_BOT, IDC_AI_POS_TOP }); break;
             case IDC_CHAT_PILL:     self->draft_.chat_style = 0; self->repaintButtons(h, { IDC_CHAT_PILL, IDC_CHAT_HAIRLINE, IDC_CHAT_INDENT }); break;
@@ -2337,11 +2580,22 @@ private:
                 self->ctx_->config->gemini_api_key.clear();
                 self->draft_.gemini_api_key.clear();
                 self->ctx_->config->save();
+                AiModels::Registry::instance().clearProvider(0);
                 self->models_loaded_once_ = false;
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
-                SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Status: No API key saved yet");
-                SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter your API key and click 'Refresh Models' to load available models.");
-                self->setStatus(h, L"Saved API key cleared.");
+                SetWindowTextW(GetDlgItem(h, IDC_API_STATUS), L"Gemini: Not saved yet");
+                self->setStatus(h, L"Saved Gemini API key cleared.");
+                break;
+
+            case IDC_CLEAR_GROQ_KEY:
+                self->ctx_->config->groq_api_key.clear();
+                self->draft_.groq_api_key.clear();
+                self->ctx_->config->save();
+                AiModels::Registry::instance().clearProvider(1);
+                self->models_loaded_once_ = false;
+                SetWindowTextW(GetDlgItem(h, IDC_GROQ_KEY), L"");
+                SetWindowTextW(GetDlgItem(h, IDC_GROQ_STATUS), L"Groq: Not saved yet");
+                self->setStatus(h, L"Saved Groq API key cleared.");
                 break;
 
             case IDC_REFRESH_MODELS:
