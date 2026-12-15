@@ -3,6 +3,11 @@
 #include <winhttp.h>
 #include <string>
 #include <vector>
+#include <functional>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <thread>
 #include "config.h"
 
 namespace HttpUtils {
@@ -26,7 +31,296 @@ namespace HttpUtils {
         return L"Network error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
     }
 
-    // Simple, native HTTPS request with IPv6 Fast Fallback (Happy Eyeballs)
+    namespace detail {
+        // Explicit WinHTTP option constants for compatibility across all Windows SDK / MinGW versions
+        static constexpr DWORD kOptionRedirectPolicy      = 88;         // WINHTTP_OPTION_REDIRECT_POLICY
+        static constexpr DWORD kRedirectPolicyNever       = 0;          // WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        static constexpr DWORD kOptionDecompression       = 118;        // WINHTTP_OPTION_DECOMPRESSION
+        static constexpr DWORD kDecompFlagAll             = 0x00000003; // GZIP (0x1) | DEFLATE (0x2)
+        static constexpr DWORD kOptionEnableHttpProtocol  = 133;        // WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+        static constexpr DWORD kProtoHttp2                = 0x00000001; // WINHTTP_PROTOCOL_FLAG_HTTP2
+        static constexpr DWORD kProtoHttp3                = 0x00000002; // WINHTTP_PROTOCOL_FLAG_HTTP3
+        static constexpr DWORD kOptionIpv6FastFallback    = 140;        // WINHTTP_OPTION_IPV6_FAST_FALLBACK
+        static constexpr DWORD kOptionHttp2KeepAlive      = 164;        // WINHTTP_OPTION_HTTP2_KEEPALIVE
+        static constexpr DWORD kTls12                     = 0x00000800;
+        static constexpr DWORD kTls13                     = 0x00002000;
+
+        inline void enableFastestHttpProtocol(HINTERNET handle) {
+            // Try HTTP/3 (QUIC) + HTTP/2 first; fall back to HTTP/2 on older Windows 10 builds
+            DWORD proto = kProtoHttp2 | kProtoHttp3;
+            if (!WinHttpSetOption(handle, kOptionEnableHttpProtocol, &proto, sizeof(proto))) {
+                proto = kProtoHttp2;
+                WinHttpSetOption(handle, kOptionEnableHttpProtocol, &proto, sizeof(proto));
+            }
+        }
+
+        // Thread-safe persistent session & connection pool so TLS 1.3 + HTTP/2/3 sockets stay warm
+        class SessionPool {
+            std::mutex mtx_;
+            HINTERNET sessions_[2] = { nullptr, nullptr };
+            std::unordered_map<std::wstring, HINTERNET> connects_[2];
+            std::atomic<int> preferredMode_{ 0 }; // 0 = direct (fast, avoids WPAD hangs), 1 = system auto-proxy
+
+            HINTERNET getSessionLocked(int mode) {
+                if (sessions_[mode]) return sessions_[mode];
+
+                const DWORD accessType = (mode == 0)
+                    ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                    : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+
+                HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", accessType,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                if (!hSession) return nullptr;
+
+                // Happy Eyeballs IPv4 fallback so broken IPv6 routes don't cause 12002 timeouts
+                BOOL fastFallback = TRUE;
+                WinHttpSetOption(hSession, kOptionIpv6FastFallback, &fastFallback, sizeof(fastFallback));
+
+                // Enforce TLS 1.3 + TLS 1.2 only (no legacy TLS 1.0/1.1)
+                DWORD prot = kTls12 | kTls13;
+                if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot))) {
+                    prot = kTls12;
+                    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+                }
+
+                // Negotiate HTTP/3 (QUIC) + HTTP/2 with 15s keep-alive pings to preserve warm sockets
+                enableFastestHttpProtocol(hSession);
+                DWORD keepAliveMs = 15000;
+                WinHttpSetOption(hSession, kOptionHttp2KeepAlive, &keepAliveMs, sizeof(keepAliveMs));
+
+                // Never follow redirects automatically so x-goog-api-key cannot leak or downgrade to HTTP
+                DWORD redirectPolicy = kRedirectPolicyNever;
+                WinHttpSetOption(hSession, kOptionRedirectPolicy, &redirectPolicy, sizeof(redirectPolicy));
+
+                sessions_[mode] = hSession;
+                return hSession;
+            }
+
+        public:
+            static SessionPool& instance() {
+                static SessionPool pool;
+                return pool;
+            }
+
+            ~SessionPool() {
+                std::lock_guard<std::mutex> lock(mtx_);
+                for (int m = 0; m < 2; ++m) {
+                    for (auto& kv : connects_[m]) {
+                        if (kv.second) WinHttpCloseHandle(kv.second);
+                    }
+                    connects_[m].clear();
+                    if (sessions_[m]) {
+                        WinHttpCloseHandle(sessions_[m]);
+                        sessions_[m] = nullptr;
+                    }
+                }
+            }
+
+            int preferredMode() const {
+                return preferredMode_.load(std::memory_order_relaxed);
+            }
+
+            void setPreferredMode(int mode) {
+                preferredMode_.store(mode, std::memory_order_relaxed);
+            }
+
+            HINTERNET getConnect(int mode, const std::wstring& host, DWORD& outErr, const wchar_t*& outStage) {
+                std::lock_guard<std::mutex> lock(mtx_);
+                HINTERNET hSession = getSessionLocked(mode);
+                if (!hSession) {
+                    outErr = GetLastError();
+                    outStage = L"Open";
+                    return nullptr;
+                }
+                auto it = connects_[mode].find(host);
+                if (it != connects_[mode].end() && it->second) {
+                    return it->second;
+                }
+                HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+                if (!hConnect) {
+                    outErr = GetLastError();
+                    outStage = L"Connect";
+                    return nullptr;
+                }
+                connects_[mode][host] = hConnect;
+                return hConnect;
+            }
+        };
+
+        inline int queryRetryAfterSeconds(HINTERNET hRequest) {
+            DWORD retrySec = 0;
+            DWORD sz = sizeof(retrySec);
+            if (WinHttpQueryHeaders(hRequest,
+                    WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                return static_cast<int>(retrySec);
+            }
+            return 0;
+        }
+
+        inline bool executeHttpsInternal(const std::wstring& method,
+                                         const std::wstring& host,
+                                         const std::wstring& path,
+                                         const std::vector<std::string>& headersUtf8,
+                                         const std::string& bodyUtf8,
+                                         int receiveTimeoutSec,
+                                         bool enableCompression,
+                                         const std::function<bool(const char*, size_t)>& streamCallback,
+                                         std::string& outBody,
+                                         DWORD& outStatus,
+                                         int& outRetryAfterSec,
+                                         std::wstring& outErr,
+                                         const std::atomic<bool>* cancelFlag = nullptr) {
+            std::wstring winHeaders;
+            for (const auto& h : headersUtf8) {
+                winHeaders += AppConfig::fromUtf8(h) + L"\r\n";
+            }
+
+            outBody.clear();
+            outStatus = 0;
+            outRetryAfterSec = 0;
+            outErr.clear();
+
+            auto& pool = SessionPool::instance();
+            const int pref = pool.preferredMode();
+            const int other = 1 - pref;
+            // Try preferred mode first, retry once on stale keep-alive reset, then try alternate proxy mode
+            const int attemptModes[3] = { pref, pref, other };
+
+            DWORD lastErr = 0;
+            const wchar_t* stage = L"Open";
+
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    outErr = L"Request cancelled.";
+                    return false;
+                }
+
+                // Skip redundant same-mode retry unless the prior error was a stale/reset keep-alive socket
+                if (attempt == 1 && lastErr != 12030 && lastErr != 12152) {
+                    continue;
+                }
+
+                const int mode = attemptModes[attempt];
+                HINTERNET hConnect = pool.getConnect(mode, host, lastErr, stage);
+                if (!hConnect) continue;
+
+                HINTERNET hRequest = WinHttpOpenRequest(hConnect, method.c_str(), path.c_str(),
+                    nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                if (!hRequest) {
+                    lastErr = GetLastError();
+                    stage = L"OpenRequest";
+                    continue;
+                }
+
+                enableFastestHttpProtocol(hRequest);
+
+                DWORD redirectPolicy = kRedirectPolicyNever;
+                WinHttpSetOption(hRequest, kOptionRedirectPolicy, &redirectPolicy, sizeof(redirectPolicy));
+
+                // Enable gzip/deflate for buffered responses; leave off for SSE so chunks flush immediately
+                if (enableCompression) {
+                    DWORD decomp = kDecompFlagAll;
+                    WinHttpSetOption(hRequest, kOptionDecompression, &decomp, sizeof(decomp));
+                }
+
+                WinHttpSetTimeouts(hRequest, 4000, 6000, 15000, receiveTimeoutSec * 1000);
+
+                LPCWSTR hdrPtr = winHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : winHeaders.c_str();
+                DWORD hdrLen = winHeaders.empty() ? 0 : static_cast<DWORD>(-1L);
+                LPVOID pBody = (method == L"POST" && !bodyUtf8.empty())
+                    ? const_cast<char*>(bodyUtf8.data())
+                    : WINHTTP_NO_REQUEST_DATA;
+                DWORD bodyLen = (method == L"POST") ? static_cast<DWORD>(bodyUtf8.size()) : 0;
+
+                bool ok = false;
+                bool streamedAnyBytes = false;
+
+                if (!WinHttpSendRequest(hRequest, hdrPtr, hdrLen, pBody, bodyLen, bodyLen, 0)) {
+                    lastErr = GetLastError();
+                    stage = L"SendRequest";
+                } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+                    lastErr = GetLastError();
+                    stage = L"ReceiveResponse";
+                } else {
+                    DWORD sz = sizeof(outStatus);
+                    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
+
+                    if (outStatus == 429 || outStatus == 503) {
+                        outRetryAfterSec = queryRetryAfterSeconds(hRequest);
+                    }
+
+                    if (streamCallback && outStatus == 200) {
+                        char buf[4096];
+                        DWORD read = 0;
+                        bool readFailed = false;
+                        while (true) {
+                            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                                break;
+                            }
+                            if (!WinHttpReadData(hRequest, buf, sizeof(buf), &read)) {
+                                lastErr = GetLastError();
+                                stage = L"ReadData";
+                                readFailed = true;
+                                break;
+                            }
+                            if (read == 0) break;
+                            streamedAnyBytes = true;
+                            if (!streamCallback(buf, static_cast<size_t>(read))) {
+                                break;
+                            }
+                        }
+                        ok = !readFailed || streamedAnyBytes;
+                    } else {
+                        char buf[8192];
+                        DWORD read = 0;
+                        while (WinHttpReadData(hRequest, buf, sizeof(buf), &read) && read > 0) {
+                            outBody.append(buf, read);
+                            if (streamCallback && outBody.size() >= 65536) break; // Cap error body size
+                        }
+                        ok = true;
+                    }
+                }
+
+                WinHttpCloseHandle(hRequest);
+
+                if (ok) {
+                    pool.setPreferredMode(mode);
+                    return true;
+                }
+                if (streamedAnyBytes) {
+                    // Do not silently retry after partial tokens were already emitted
+                    return true;
+                }
+            }
+
+            outErr = describeWinHttpError(lastErr, stage);
+            return false;
+        }
+    } // namespace detail
+
+    // Background DNS + TCP/QUIC + TLS 1.3 connection pre-warmer (no API key sent, zero quota cost)
+    inline void prewarmHost(const std::wstring& host) {
+        static std::atomic<ULONGLONG> lastWarmMs{ 0 };
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG prev = lastWarmMs.load(std::memory_order_relaxed);
+        if (prev != 0 && (now - prev) < 45000ULL) return;
+        if (!lastWarmMs.compare_exchange_strong(prev, now)) return;
+
+        std::thread([host]() {
+            std::string discardBody;
+            DWORD discardStatus = 0;
+            int discardRetry = 0;
+            std::wstring discardErr;
+            detail::executeHttpsInternal(
+                L"HEAD", host, L"/", {}, {}, 3, false, nullptr,
+                discardBody, discardStatus, discardRetry, discardErr, nullptr
+            );
+        }).detach();
+    }
+
+    // Backwards-compatible buffered HTTPS request (now with HTTP/3+HTTP/2, pooling, gzip, TLS 1.3)
     inline bool httpsRequest(const std::wstring& method,
                              const std::wstring& host,
                              const std::wstring& path,
@@ -36,94 +330,30 @@ namespace HttpUtils {
                              std::string& outBody,
                              DWORD& outStatus,
                              std::wstring& outErr) {
-        static constexpr DWORD kOptionIpv6FastFallback = 140; // WINHTTP_OPTION_IPV6_FAST_FALLBACK
-        static constexpr DWORD kTls12 = 0x00000800;
-        static constexpr DWORD kTls13 = 0x00002000;
+        int discardRetry = 0;
+        return detail::executeHttpsInternal(
+            method, host, path, headersUtf8, bodyUtf8, receiveTimeoutSec,
+            true, nullptr, outBody, outStatus, discardRetry, outErr, nullptr
+        );
+    }
 
-        // Try direct connection first (avoids slow WPAD auto-proxy hangs), then system proxy if needed
-        const DWORD accessModes[2] = { WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
-
-        std::wstring winHeaders;
-        for (const auto& h : headersUtf8) {
-            winHeaders += AppConfig::fromUtf8(h) + L"\r\n";
-        }
-
-        outBody.clear();
-        outStatus = 0;
-        outErr.clear();
-
-        DWORD lastErr = 0;
-        const wchar_t* stage = L"Open";
-
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            HINTERNET hSession = WinHttpOpen(L"QuickPalette/1.0", accessModes[attempt],
-                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (!hSession) {
-                lastErr = GetLastError();
-                stage = L"Open";
-                continue;
-            }
-
-            // Enable Happy Eyeballs IPv4 fallback so broken IPv6 routes don't cause 12002 timeouts
-            BOOL fastFallback = TRUE;
-            WinHttpSetOption(hSession, kOptionIpv6FastFallback, &fastFallback, sizeof(fastFallback));
-
-            DWORD prot = kTls12 | kTls13;
-            if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot))) {
-                prot = kTls12;
-                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
-            }
-            WinHttpSetTimeouts(hSession, 5000, 8000, 15000, receiveTimeoutSec * 1000);
-
-            bool ok = false;
-            HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-            if (!hConnect) {
-                lastErr = GetLastError();
-                stage = L"Connect";
-            } else {
-                HINTERNET hRequest = WinHttpOpenRequest(hConnect, method.c_str(), path.c_str(),
-                    nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-                if (!hRequest) {
-                    lastErr = GetLastError();
-                    stage = L"OpenRequest";
-                } else {
-                    LPVOID pBody = (method == L"POST" && !bodyUtf8.empty())
-                        ? (LPVOID)bodyUtf8.data()
-                        : WINHTTP_NO_REQUEST_DATA;
-                    DWORD bodyLen = (method == L"POST") ? (DWORD)bodyUtf8.size() : 0;
-
-                    if (!WinHttpSendRequest(hRequest, winHeaders.c_str(), (DWORD)-1L,
-                            pBody, bodyLen, bodyLen, 0)) {
-                        lastErr = GetLastError();
-                        stage = L"SendRequest";
-                    } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-                        lastErr = GetLastError();
-                        stage = L"ReceiveResponse";
-                    } else {
-                        DWORD sz = sizeof(outStatus);
-                        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
-
-                        DWORD avail = 0;
-                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                            std::string chunk(avail, '\0');
-                            DWORD read = 0;
-                            if (WinHttpReadData(hRequest, chunk.data(), avail, &read) && read > 0) {
-                                outBody.append(chunk.data(), read);
-                            }
-                        }
-                        ok = true;
-                    }
-                    WinHttpCloseHandle(hRequest);
-                }
-                WinHttpCloseHandle(hConnect);
-            }
-            WinHttpCloseHandle(hSession);
-            if (ok) return true;
-        }
-
-        outErr = describeWinHttpError(lastErr, stage);
-        return false;
+    // Streaming HTTPS request for SSE (:streamGenerateContent?alt=sse) with instant chunk delivery
+    inline bool httpsStreamRequest(const std::wstring& method,
+                                   const std::wstring& host,
+                                   const std::wstring& path,
+                                   const std::vector<std::string>& headersUtf8,
+                                   const std::string& bodyUtf8,
+                                   int receiveTimeoutSec,
+                                   const std::function<bool(const char*, size_t)>& onChunk,
+                                   std::string& outErrorBody,
+                                   DWORD& outStatus,
+                                   int& outRetryAfterSec,
+                                   std::wstring& outErr,
+                                   const std::atomic<bool>* cancelFlag = nullptr) {
+        return detail::executeHttpsInternal(
+            method, host, path, headersUtf8, bodyUtf8, receiveTimeoutSec,
+            false, onChunk, outErrorBody, outStatus, outRetryAfterSec, outErr, cancelFlag
+        );
     }
 
 } // namespace HttpUtils

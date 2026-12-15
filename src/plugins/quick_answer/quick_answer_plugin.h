@@ -3,6 +3,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -23,6 +24,7 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kFieldMark = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 5;
+    static constexpr wchar_t kGeminiHost[] = L"generativelanguage.googleapis.com";
 
     struct ChatTurn {
         bool is_user = true;
@@ -42,6 +44,8 @@ class QuickAnswerPlugin : public IPlugin {
     std::mutex session_mtx_;
     std::vector<ChatTurn> turns_;
     uint64_t active_chat_id_ = 0;
+    uint64_t active_chat_req_id_ = 0;
+    std::atomic<uint64_t> req_seq_{ 0 };
     std::vector<SavedSession> saved_sessions_;
 
     static std::filesystem::path getSessionsFilePath() {
@@ -223,6 +227,7 @@ class QuickAnswerPlugin : public IPlugin {
             return rep;
         }
 
+        bool skippedThought = false;
         size_t pos = arrStart + 1;
         while (pos < json.size()) {
             while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
@@ -251,7 +256,10 @@ class QuickAnswerPlugin : public IPlugin {
             std::string partObj = json.substr(objStart, pos - objStart);
             bool isThought = (partObj.find("\"thought\":true") != std::string::npos ||
                               partObj.find("\"thought\": true") != std::string::npos);
-            if (isThought) continue;
+            if (isThought) {
+                skippedThought = true;
+                continue;
+            }
 
             size_t inlPos = partObj.find("\"inlineData\"");
             if (inlPos == std::string::npos) inlPos = partObj.find("\"inline_data\"");
@@ -269,10 +277,40 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        if (rep.text.empty() && rep.inline_images.empty()) {
+        // Only run fallback extraction if we didn't intentionally filter out a thought-only SSE chunk
+        if (rep.text.empty() && rep.inline_images.empty() && !skippedThought) {
             rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
         return rep;
+    }
+
+    static std::vector<std::wstring> buildModelFallbackChain(const std::wstring& primary, bool isImageGen) {
+        std::vector<std::wstring> chain;
+        auto addUnique = [&](const std::wstring& m) {
+            if (m.empty()) return;
+            std::wstring low = toLower(m);
+            for (const auto& existing : chain) {
+                if (toLower(existing) == low) return;
+            }
+            chain.push_back(m);
+        };
+
+        addUnique(primary);
+        if (isImageGen) {
+            addUnique(L"gemini-3.1-flash-lite-image");
+            addUnique(L"gemini-3.1-flash-image");
+            addUnique(L"gemini-2.5-flash-image");
+        } else {
+            addUnique(L"gemini-3.5-flash-lite");
+            addUnique(L"gemini-3.1-flash-lite");
+            addUnique(L"gemini-2.5-flash-lite");
+            addUnique(L"gemini-3.8-flash");
+        }
+        return chain;
+    }
+
+    static bool isFailoverStatus(DWORD status) {
+        return status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 404;
     }
 
     static std::string mimeFromPath(const std::wstring& path) {
@@ -576,6 +614,7 @@ class QuickAnswerPlugin : public IPlugin {
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             active_chat_id_ = found.id;
+            active_chat_req_id_ = 0;
             turns_ = found.turns;
         }
 
@@ -705,12 +744,14 @@ class QuickAnswerPlugin : public IPlugin {
             : question;
 
         uint64_t chatId = 0;
+        uint64_t myReqId = ++req_seq_;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             if (active_chat_id_ == 0) {
                 active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
             }
             chatId = active_chat_id_;
+            active_chat_req_id_ = myReqId;
         }
 
         // Persist & resize attached images into ai_images/ so Recent Chats keep them safely
@@ -741,36 +782,21 @@ class QuickAnswerPlugin : public IPlugin {
             formatTranscript(snapshot, waitLabel)
         );
 
-        std::thread([this, storedText, savedImages, apiKey, model, chatId, snapshot, isImageGen]() {
-            std::wstring path = L"/v1beta/models/" + model + L":generateContent";
-            std::vector<std::string> headers = {
-                "Content-Type: application/json",
-                "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+        std::thread([this, storedText, savedImages, apiKey, model, chatId, myReqId, snapshot, isImageGen]() {
+            const std::string body = buildRequestJson(snapshot, isImageGen);
+            const std::vector<std::wstring> candidateModels = buildModelFallbackChain(model, isImageGen);
+
+            auto isUiActive = [&]() -> bool {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                return (active_chat_id_ == chatId && active_chat_req_id_ == myReqId);
             };
-            std::string body = buildRequestJson(snapshot, isImageGen);
-
-            std::string response;
-            DWORD statusCode = 0;
-            std::wstring netErr;
-
-            bool ok = HttpUtils::httpsRequest(
-                L"POST",
-                L"generativelanguage.googleapis.com",
-                path,
-                headers,
-                body,
-                isImageGen ? 120 : 60,
-                response,
-                statusCode,
-                netErr
-            );
 
             auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
                 bool stillActive = false;
                 std::vector<ChatTurn> cur;
                 {
                     std::lock_guard<std::mutex> lock(session_mtx_);
-                    if (active_chat_id_ == chatId) {
+                    if (active_chat_id_ == chatId && active_chat_req_id_ == myReqId) {
                         stillActive = true;
                         if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
                             turns_.pop_back();
@@ -783,21 +809,160 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            if (!ok) {
-                showError(L"Connection Error", netErr);
-                return;
+            ExtractedReply rep;
+            std::wstring usedModel = model;
+            bool succeeded = false;
+            bool lastNetOk = false;
+            DWORD lastStatus = 0;
+            std::string lastErrorBody;
+            std::wstring lastNetErr;
+
+            for (size_t mIdx = 0; mIdx < candidateModels.size() && !succeeded; ++mIdx) {
+                const std::wstring& tryModel = candidateModels[mIdx];
+                // Allow 1 quick retry on the primary model for transient 5xx/network hiccups;
+                // on 429/404 switch straight to the next model pool for near-instant recovery.
+                const int maxTriesForModel = (mIdx == 0) ? 2 : 1;
+
+                for (int attempt = 0; attempt < maxTriesForModel && !succeeded; ++attempt) {
+                    if (mIdx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                        ctx_->show_answer_card(
+                            shortModelTag(tryModel) + L" \u00B7 Switching...",
+                            formatTranscript(snapshot, L"Primary model busy, routing to " + shortModelTag(tryModel) + L"...")
+                        );
+                    }
+
+                    rep = ExtractedReply{};
+                    lastErrorBody.clear();
+                    lastNetErr.clear();
+                    lastStatus = 0;
+                    int retryAfterSec = 0;
+
+                    if (isImageGen) {
+                        std::wstring path = L"/v1beta/models/" + tryModel + L":generateContent";
+                        std::vector<std::string> headers = {
+                            "Content-Type: application/json",
+                            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+                        };
+                        std::string response;
+                        lastNetOk = HttpUtils::httpsRequest(
+                            L"POST", kGeminiHost, path, headers, body, 120,
+                            response, lastStatus, lastNetErr
+                        );
+                        if (lastNetOk && lastStatus == 200) {
+                            rep = extractGeminiReplyParts(response);
+                            if (!rep.text.empty() || !rep.inline_images.empty()) {
+                                usedModel = tryModel;
+                                succeeded = true;
+                            }
+                        } else if (lastNetOk) {
+                            lastErrorBody = std::move(response);
+                        }
+                    } else {
+                        std::wstring path = L"/v1beta/models/" + tryModel + L":streamGenerateContent?alt=sse";
+                        std::vector<std::string> headers = {
+                            "Content-Type: application/json",
+                            "Accept: text/event-stream",
+                            "Cache-Control: no-cache",
+                            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+                        };
+
+                        std::string sseBuf;
+                        ULONGLONG lastUiTick = 0;
+                        std::vector<ChatTurn> liveTurns = snapshot;
+                        liveTurns.push_back({ false, L"", {} });
+
+                        auto processSseLine = [&](const std::string& rawLine) {
+                            std::string line = rawLine;
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (line.rfind("data:", 0) != 0) return;
+
+                            size_t start = 5;
+                            while (start < line.size() && line[start] == ' ') start++;
+                            std::string payload = line.substr(start);
+                            if (payload.empty() || payload == "[DONE]") return;
+
+                            ExtractedReply delta = extractGeminiReplyParts(payload);
+                            bool changed = false;
+                            if (!delta.text.empty()) {
+                                rep.text += delta.text;
+                                changed = true;
+                            }
+                            for (auto& img : delta.inline_images) {
+                                rep.inline_images.push_back(std::move(img));
+                            }
+
+                            if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                                ULONGLONG now = GetTickCount64();
+                                // Immediate paint on first token, then smooth ~22 FPS throttled updates
+                                if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
+                                    lastUiTick = now;
+                                    liveTurns.back().text = AppConfig::fromUtf8(rep.text);
+                                    ctx_->show_answer_card(
+                                        shortModelTag(tryModel) + L" \u00B7 Streaming...",
+                                        formatTranscript(liveTurns)
+                                    );
+                                }
+                            }
+                        };
+
+                        lastNetOk = HttpUtils::httpsStreamRequest(
+                            L"POST", kGeminiHost, path, headers, body, 60,
+                            [&](const char* data, size_t len) -> bool {
+                                sseBuf.append(data, len);
+                                size_t nl = 0;
+                                while ((nl = sseBuf.find('\n')) != std::string::npos) {
+                                    processSseLine(sseBuf.substr(0, nl));
+                                    sseBuf.erase(0, nl + 1);
+                                }
+                                return true;
+                            },
+                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr
+                        );
+
+                        if (lastNetOk && lastStatus == 200) {
+                            if (!sseBuf.empty()) processSseLine(sseBuf);
+                            if (!rep.text.empty() || !rep.inline_images.empty()) {
+                                usedModel = tryModel;
+                                succeeded = true;
+                            }
+                        }
+                    }
+
+                    if (succeeded) break;
+
+                    // Fatal client/auth errors (400, 401, 403): stop immediately without wasting retries
+                    if (lastNetOk && lastStatus != 200 && !isFailoverStatus(lastStatus)) {
+                        mIdx = candidateModels.size();
+                        break;
+                    }
+
+                    // Rate-limited (429) or deprecated (404): immediately jump to next fallback model
+                    if (lastNetOk && (lastStatus == 429 || lastStatus == 404)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(120 + (GetTickCount64() % 130)));
+                        break;
+                    }
+
+                    // Transient 5xx or network error: brief jittered backoff before retry / failover
+                    int waitMs = 300 + static_cast<int>(GetTickCount64() % 250);
+                    if (retryAfterSec > 0 && retryAfterSec <= 2) {
+                        waitMs = retryAfterSec * 1000;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+                }
             }
 
-            if (statusCode != 200) {
-                std::string err = extractJsonStringField(response, "message");
-                std::wstring errW = err.empty() ? (L"HTTP Error " + std::to_wstring(statusCode)) : AppConfig::fromUtf8(err);
-                showError(L"API Error", errW);
-                return;
-            }
-
-            ExtractedReply rep = extractGeminiReplyParts(response);
-            if (rep.text.empty() && rep.inline_images.empty()) {
-                showError(L"Empty Reply", L"Model returned an empty response.");
+            if (!succeeded) {
+                if (!lastNetOk) {
+                    showError(L"Connection Error", lastNetErr);
+                } else if (lastStatus != 200) {
+                    std::string err = extractJsonStringField(lastErrorBody, "message");
+                    std::wstring errW = err.empty()
+                        ? (L"HTTP Error " + std::to_wstring(lastStatus))
+                        : AppConfig::fromUtf8(err);
+                    showError(L"API Error", errW);
+                } else {
+                    showError(L"Empty Reply", L"Model returned an empty response.");
+                }
                 return;
             }
 
@@ -823,7 +988,7 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
 
-            appendChatHistoryTxt(model, storedText, savedImages.size(), rep.text, generatedPaths.size());
+            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), rep.text, generatedPaths.size());
             std::wstring ansW = AppConfig::fromUtf8(rep.text);
 
             bool stillActive = false;
@@ -838,14 +1003,14 @@ class QuickAnswerPlugin : public IPlugin {
             }
 
             if (stillActive) {
-                upsertSavedSession(chatId, model, updated);
+                upsertSavedSession(chatId, usedModel, updated);
                 if (ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(shortModelTag(model), formatTranscript(updated));
+                    ctx_->show_answer_card(shortModelTag(usedModel), formatTranscript(updated));
                 }
             } else {
                 std::vector<ChatTurn> bgCompleted = snapshot;
                 bgCompleted.push_back({ false, ansW, generatedPaths });
-                upsertSavedSession(chatId, model, bgCompleted);
+                upsertSavedSession(chatId, usedModel, bgCompleted);
             }
         }).detach();
     }
@@ -856,21 +1021,31 @@ public:
     void init(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
+        if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
+            HttpUtils::prewarmHost(kGeminiHost);
+        }
     }
 
     void onConfigReload(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
+        if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
+            HttpUtils::prewarmHost(kGeminiHost);
+        }
     }
 
     void onPaletteHide() override {
         std::lock_guard<std::mutex> lock(session_mtx_);
         turns_.clear();
         active_chat_id_ = 0;
+        active_chat_req_id_ = 0;
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
+            if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
+                HttpUtils::prewarmHost(kGeminiHost);
+            }
             return ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
         }
         return std::nullopt;
