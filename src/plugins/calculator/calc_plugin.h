@@ -4,19 +4,13 @@
 #include <sstream>
 #include <iomanip>
 #include "../../core/plugin_api.h"
-#include "../../core/shell_utils.h"
 
 class CalcPlugin : public IPlugin {
     struct Parser {
-        static constexpr int kMaxDepth = 64;
-        const wchar_t* s = nullptr;
+        const wchar_t* s;
         bool ok = true;
-        int depth = 0;
-
-        void skip() { while (*s == L' ' || *s == L'\t') s++; }
-
+        void skip() { while (*s == L' ') s++; }
         double parseExpr() {
-            if (++depth > kMaxDepth) { ok = false; return 0.0; }
             double v = parseTerm();
             while (ok) {
                 skip();
@@ -24,10 +18,8 @@ class CalcPlugin : public IPlugin {
                 else if (*s == L'-') { s++; v -= parseTerm(); }
                 else break;
             }
-            --depth;
             return v;
         }
-
         double parseTerm() {
             double v = parsePow();
             while (ok) {
@@ -36,51 +28,33 @@ class CalcPlugin : public IPlugin {
                 else if (*s == L'/') {
                     s++;
                     double d = parsePow();
-                    if (d == 0.0) { ok = false; return 0.0; }
+                    if (d == 0.0) { ok = false; return 0; }
                     v /= d;
                 } else break;
             }
             return v;
         }
-
         double parsePow() {
-            if (++depth > kMaxDepth) { ok = false; return 0.0; }
             double v = parseFactor();
             skip();
-            if (*s == L'^') {
-                s++;
-                double expVal = parsePow();
-                v = std::pow(v, expVal);
-                if (!std::isfinite(v)) ok = false;
-            }
-            --depth;
+            if (*s == L'^') { s++; v = std::pow(v, parsePow()); }
             return v;
         }
-
         double parseFactor() {
-            if (++depth > kMaxDepth) { ok = false; return 0.0; }
             skip();
-            double v = 0.0;
             if (*s == L'(') {
                 s++;
-                v = parseExpr();
+                double v = parseExpr();
                 skip();
                 if (*s == L')') s++; else ok = false;
-            } else if (*s == L'-') {
-                s++;
-                v = -parseFactor();
-            } else if (*s == L'+') {
-                s++;
-                v = parseFactor();
-            } else if ((*s >= L'0' && *s <= L'9') || *s == L'.') {
-                wchar_t* end = nullptr;
-                v = wcstod(s, &end);
-                if (end == s || !std::isfinite(v)) ok = false;
-                else s = end;
-            } else {
-                ok = false;
+                return v;
             }
-            --depth;
+            if (*s == L'-') { s++; return -parseFactor(); }
+            if (*s == L'+') { s++; return parseFactor(); }
+            wchar_t* end = nullptr;
+            double v = wcstod(s, &end);
+            if (end == s) { ok = false; return 0; }
+            s = end;
             return v;
         }
     };
@@ -94,18 +68,14 @@ public:
         bool hasOp = text.find_first_of(L"+-*/^()") != std::wstring::npos;
         if (!hasOp) return;
 
-        Parser p{ text.c_str(), true, 0 };
+        Parser p{ text.c_str(), true };
         double res = p.parseExpr();
         p.skip();
         if (!p.ok || *p.s != L'\0' || !std::isfinite(res)) return;
-        if (std::fabs(res) < 1e-12) res = 0.0; // Normalize -0.0
 
         std::wostringstream oss;
-        if (std::fabs(res) < 9e15 && std::fabs(res - std::round(res)) < 1e-9) {
-            oss << static_cast<long long>(std::llround(res));
-        } else {
-            oss << std::setprecision(10) << res;
-        }
+        if (std::fabs(res - std::round(res)) < 1e-9) oss << (long long)std::llround(res);
+        else oss << std::setprecision(8) << res;
         std::wstring ans = oss.str();
 
         SearchResult r;
@@ -117,7 +87,16 @@ public:
         r.score = 1500;
         r.accent = RGB(167, 139, 250);
         r.on_execute = [ans]() {
-            ShellUtils::copyTextToClipboard(nullptr, ans);
+            if (OpenClipboard(nullptr)) {
+                EmptyClipboard();
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (ans.size() + 1) * sizeof(wchar_t));
+                if (hMem) {
+                    memcpy(GlobalLock(hMem), ans.c_str(), (ans.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                }
+                CloseClipboard();
+            }
         };
         out.push_back(std::move(r));
     }

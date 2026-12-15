@@ -18,13 +18,7 @@ target_compile_definitions(QuickPalette PRIVATE
 target_include_directories(QuickPalette PRIVATE src)
 
 if(MSVC)
-    target_compile_options(QuickPalette PRIVATE
-        /W3 /utf-8 /Gy /Gw
-        $<$<CONFIG:Release>:/O2 /GL>
-    )
-    target_link_options(QuickPalette PRIVATE
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
-    )
+    target_compile_options(QuickPalette PRIVATE /O2 /W3 /utf-8)
 endif()
 
 target_link_libraries(QuickPalette PRIVATE

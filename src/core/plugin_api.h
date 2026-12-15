@@ -1,6 +1,5 @@
 #pragma once
 #include <windows.h>
-#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,15 +21,6 @@ struct ChipInfo {
     COLORREF color = RGB(59, 130, 246);
 };
 
-struct AiModelMenuItem {
-    std::wstring id;          // Full Gemini model ID (e.g. "gemini-3.5-flash-lite")
-    std::wstring label;       // Short display name (e.g. "3.5-flash-lite")
-    std::wstring meta;        // Live usage or cooldown badge (e.g. "2/15m · 14/1000d" or "Busy 42s")
-    bool is_active = false;
-    bool is_free = true;
-    bool on_cooldown = false;
-};
-
 struct SearchResult {
     std::wstring id;                 // Unique ID (used for hiding & frecency tracking)
     std::wstring title;              // Main display text
@@ -43,11 +33,9 @@ struct SearchResult {
     std::wstring ghost_text;         // Optional full completion string for Tab ghost-text
     int score = 0;                   // Higher = shown first
     bool keep_open = false;          // If true, pressing Enter keeps the palette open
-    bool is_pinned = false;          // If true, visually marked as pinned (e.g. pinned Clipboard items)
     COLORREF accent = RGB(99, 179, 237);
     std::function<void()> on_execute;
     std::function<void()> on_delete; // Optional delete action (e.g. remove a saved chat or clipboard item)
-    std::function<void()> on_pin;    // Optional pin/unpin toggle (e.g. Ctrl+P on Clipboard items)
 };
 
 struct AppContext {
@@ -60,22 +48,6 @@ struct AppContext {
     std::function<void(const std::wstring& trigger)> activate_chip;
     std::function<void(const std::wstring& imagePath)> attach_ai_image;
     std::function<void(const std::wstring& title, const std::wstring& body)> show_answer_card;
-    std::function<void(const std::wstring& query)> restore_ai_query;
-
-    // QuickPalette internal action hooks (used by Inline Quick Actions)
-    std::function<void()> open_settings;
-    std::function<void()> clear_icon_cache;
-    std::function<void()> exit_app;
-
-    // Quick AI model switcher, chat lifecycle & quota callbacks (registered by QuickAnswerPlugin)
-    std::function<std::vector<AiModelMenuItem>()> get_ai_model_menu;
-    std::function<void(const std::wstring& modelId)> select_ai_model;
-    std::function<std::wstring()> get_active_ai_model_tag;
-    std::function<std::wstring(const std::wstring& modelId)> get_ai_model_usage_summary;
-    std::function<uint64_t()> get_active_ai_chat_id;
-    std::function<void()> start_new_ai_chat;
-    std::function<void(const std::wstring& query)> ask_ai_direct;
-    std::function<void(uint64_t chatId)> on_ai_session_opened;
 };
 
 class IPlugin {
@@ -118,13 +90,6 @@ inline wchar_t fastLowerChar(wchar_t c) {
     return static_cast<wchar_t>(towlower(c));
 }
 
-inline bool fastIsAlnum(wchar_t c) {
-    if (c < 128) {
-        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
-    }
-    return iswalnum(c) != 0;
-}
-
 inline std::wstring toLower(std::wstring s) {
     for (auto& c : s) c = fastLowerChar(c);
     return s;
@@ -134,14 +99,14 @@ inline std::vector<std::wstring> splitWords(const std::wstring& s) {
     std::vector<std::wstring> out;
     std::wstring cur;
     for (wchar_t c : s) {
-        if (fastIsAlnum(c)) {
+        if (iswalnum(c)) {
             cur.push_back(fastLowerChar(c));
         } else if (!cur.empty()) {
-            out.push_back(std::move(cur));
+            out.push_back(cur);
             cur.clear();
         }
     }
-    if (!cur.empty()) out.push_back(std::move(cur));
+    if (!cur.empty()) out.push_back(cur);
     return out;
 }
 
@@ -150,10 +115,10 @@ inline size_t splitWordsView(std::wstring_view s, std::wstring_view* out, size_t
     size_t i = 0;
     const size_t n = s.size();
     while (i < n && count < maxOut) {
-        while (i < n && !fastIsAlnum(s[i])) ++i;
+        while (i < n && !iswalnum(s[i])) ++i;
         if (i >= n) break;
         size_t start = i;
-        while (i < n && fastIsAlnum(s[i])) ++i;
+        while (i < n && iswalnum(s[i])) ++i;
         out[count++] = s.substr(start, i - start);
     }
     return count;
@@ -216,28 +181,10 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
     std::wstring_view t(tData, tLen);
 
     if (t == q) return 1000;
-    if (tLen >= qLen && t.compare(0, qLen, q) == 0) {
-        return 820 - std::min<int>(static_cast<int>(tLen), 180);
-    }
+    if (tLen >= qLen && t.compare(0, qLen, q) == 0) return 820 - static_cast<int>(tLen);
 
     size_t pos = t.find(q);
-    if (pos != std::wstring_view::npos) {
-        int boundaryBonus = (pos > 0 && !fastIsAlnum(t[pos - 1])) ? 35 : 0;
-        int posPenalty = std::min<int>(static_cast<int>(pos) * 2, 240);
-        return 550 + boundaryBonus - posPenalty;
-    }
-
-    if (tLen > 256) {
-        std::wstring_view qWords[12];
-        size_t qCnt = splitWordsView(q, qWords, 12);
-        if (qCnt > 1) {
-            for (size_t wi = 0; wi < qCnt; ++wi) {
-                if (t.find(qWords[wi]) == std::wstring_view::npos) return 0;
-            }
-            return 280;
-        }
-        return 0;
-    }
+    if (pos != std::wstring_view::npos) return 550 - static_cast<int>(pos) * 4;
 
     if (qLen <= tLen) {
         size_t qi = 0;
@@ -248,10 +195,7 @@ inline int fuzzyScore(const std::wstring& query_lower, const std::wstring& targe
                 ++qi;
             }
         }
-        if (qi == qLen) {
-            int lenPenalty = std::min<int>(static_cast<int>(tLen), 160);
-            return std::max(80, 260 + std::min(bonus, 120) - lenPenalty);
-        }
+        if (qi == qLen) return 260 + bonus - static_cast<int>(tLen);
     }
 
     if (qLen >= 3) {
