@@ -4,6 +4,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <unordered_map>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -29,7 +30,7 @@ class QuickAnswerPlugin : public IPlugin {
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
-        std::vector<std::wstring> images; // Disk paths under ai_images/
+        std::vector<std::wstring> images; // User-attached disk paths under ai_images/
     };
 
     struct SavedSession {
@@ -42,11 +43,17 @@ class QuickAnswerPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
     std::mutex history_mtx_;
     std::mutex session_mtx_;
+    std::mutex model_mtx_;
     std::vector<ChatTurn> turns_;
     uint64_t active_chat_id_ = 0;
     uint64_t active_chat_req_id_ = 0;
     std::atomic<uint64_t> req_seq_{ 0 };
     std::vector<SavedSession> saved_sessions_;
+
+    // Smart traffic routing: per-model cooldowns + live discovered models from /v1beta/models
+    std::unordered_map<std::wstring, ULONGLONG> model_cooldown_until_;
+    std::vector<std::wstring> discovered_models_;
+    bool models_discovered_ = false;
 
     static std::filesystem::path getSessionsFilePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat";
@@ -58,6 +65,13 @@ class QuickAnswerPlugin : public IPlugin {
 
     static std::filesystem::path getAiImagesDir() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"ai_images";
+    }
+
+    static std::string toLowerAscii(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
     }
 
     static void parseIncomingPayload(const std::wstring& raw,
@@ -99,25 +113,11 @@ class QuickAnswerPlugin : public IPlugin {
         outQuestion = AppConfig::trim(raw.substr(pos));
     }
 
-    static bool parseImageGenCommand(const std::wstring& question, std::wstring& outCleanPrompt) {
-        std::wstring q = AppConfig::trim(question);
-        if (q.size() < 4) return false;
-        std::wstring lowPref = toLower(q.substr(0, 4));
-        if (lowPref != L"/img") return false;
-        if (q.size() > 4 && !iswspace(q[4])) return false;
-        outCleanPrompt = AppConfig::trim(q.substr(4));
-        return true;
-    }
-
-    static std::wstring formatPromptForModel(const std::wstring& rawText, bool stripImgPrefix = false) {
+    static std::wstring formatPromptForModel(const std::wstring& rawText) {
         std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
         parseIncomingPayload(rawText, dummyImgs, quote, question);
 
-        if (stripImgPrefix) {
-            std::wstring clean;
-            if (parseImageGenCommand(question, clean)) question = clean;
-        }
         if (quote.empty()) return question;
 
         std::wstring out = L"Regarding the following excerpt from our conversation:\n> ";
@@ -208,23 +208,16 @@ class QuickAnswerPlugin : public IPlugin {
         return readJsonStringAt(json, pos);
     }
 
-    struct ExtractedReply {
+    static std::string extractGeminiReplyText(const std::string& json) {
         std::string text;
-        std::vector<std::pair<std::string, std::string>> inline_images; // (mimeType, base64)
-    };
-
-    static ExtractedReply extractGeminiReplyParts(const std::string& json) {
-        ExtractedReply rep;
         size_t candPos = json.find("\"candidates\"");
         size_t partsPos = json.find("\"parts\"", candPos == std::string::npos ? 0 : candPos);
         if (partsPos == std::string::npos) {
-            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
-            return rep;
+            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
         }
         size_t arrStart = json.find('[', partsPos);
         if (arrStart == std::string::npos) {
-            rep.text = extractJsonStringField(json, "text", partsPos);
-            return rep;
+            return extractJsonStringField(json, "text", partsPos);
         }
 
         bool skippedThought = false;
@@ -261,52 +254,178 @@ class QuickAnswerPlugin : public IPlugin {
                 continue;
             }
 
-            size_t inlPos = partObj.find("\"inlineData\"");
-            if (inlPos == std::string::npos) inlPos = partObj.find("\"inline_data\"");
-            if (inlPos != std::string::npos) {
-                std::string mime = extractJsonStringField(partObj, "mimeType", inlPos);
-                if (mime.empty()) mime = extractJsonStringField(partObj, "mime_type", inlPos);
-                std::string data = extractJsonStringField(partObj, "data", inlPos);
-                if (!data.empty()) {
-                    if (mime.empty()) mime = "image/png";
-                    rep.inline_images.push_back({ std::move(mime), std::move(data) });
+            std::string txt = extractJsonStringField(partObj, "text", 0);
+            if (!txt.empty()) text += txt;
+        }
+
+        // Only run fallback extraction if we didn't intentionally skip a thought-only SSE chunk
+        if (text.empty() && !skippedThought) {
+            text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+        }
+        return text;
+    }
+
+    // ==================== SMART MODEL HEALTH & LIVE DISCOVERY ====================
+    void markModelCooldown(const std::wstring& model, DWORD status) {
+        ULONGLONG durationMs = 0;
+        if (status == 503 || status == 500 || status == 502 || status == 504) {
+            durationMs = 180000ULL; // 3 min cooldown for high-demand / overloaded models
+        } else if (status == 429) {
+            durationMs = 60000ULL;  // 1 min cooldown for per-minute rate limit
+        } else if (status == 404) {
+            durationMs = 3600000ULL; // 1 hour cooldown for unavailable/deprecated model ID
+        }
+        if (durationMs == 0) return;
+
+        std::lock_guard<std::mutex> lock(model_mtx_);
+        model_cooldown_until_[toLower(model)] = GetTickCount64() + durationMs;
+    }
+
+    bool isModelCoolingDown(const std::wstring& model) {
+        std::lock_guard<std::mutex> lock(model_mtx_);
+        auto it = model_cooldown_until_.find(toLower(model));
+        if (it == model_cooldown_until_.end()) return false;
+        return GetTickCount64() < it->second;
+    }
+
+    static int rankDiscoveredModel(const std::string& lowName) {
+        if (lowName.rfind("gemini-", 0) != 0) return -1;
+
+        // Exclude non-chat / specialized endpoints
+        static const char* kExcluded[] = {
+            "image", "tts", "audio", "embedding", "aqa", "robotics",
+            "computer-use", "deep-research", "live", "imagen", "veo",
+            "thinking-exp", "learnlm", "gemma", "vision", "customtools"
+        };
+        for (const char* ex : kExcluded) {
+            if (lowName.find(ex) != std::string::npos) return -1;
+        }
+
+        int score = 0;
+        if (lowName.find("flash-lite") != std::string::npos) score += 300;
+        else if (lowName.find("flash") != std::string::npos) score += 200;
+        else if (lowName.find("pro") != std::string::npos) score += 50;
+        else return -1;
+
+        // Strongly prefer stable GA releases over preview/experimental (far fewer 503 spikes)
+        bool isPreviewOrExp = (lowName.find("preview") != std::string::npos ||
+                               lowName.find("-exp") != std::string::npos ||
+                               lowName.find("experimental") != std::string::npos);
+        if (!isPreviewOrExp) score += 120;
+
+        if (lowName.find("latest") != std::string::npos) score += 25;
+        if (lowName.find("2.5") != std::string::npos) score += 20;
+        else if (lowName.find("3.") != std::string::npos) score += 18;
+        else if (lowName.find("2.0") != std::string::npos) score += 10;
+
+        return score;
+    }
+
+    void ensureModelsDiscovered(const std::wstring& apiKey) {
+        {
+            std::lock_guard<std::mutex> lock(model_mtx_);
+            if (models_discovered_) return;
+        }
+
+        std::string resp;
+        DWORD status = 0;
+        std::wstring err;
+        std::vector<std::string> headers = {
+            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+        };
+        if (!HttpUtils::httpsRequest(L"GET", kGeminiHost, L"/v1beta/models?pageSize=100",
+                                     headers, "", 8, resp, status, err) || status != 200) {
+            return;
+        }
+
+        size_t modelsPos = resp.find("\"models\"");
+        if (modelsPos == std::string::npos) return;
+        size_t arrStart = resp.find('[', modelsPos);
+        if (arrStart == std::string::npos) return;
+
+        std::vector<std::pair<int, std::wstring>> ranked;
+        size_t pos = arrStart + 1;
+        while (pos < resp.size()) {
+            while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
+                pos++;
+            if (pos >= resp.size() || resp[pos] == ']') break;
+            if (resp[pos] != '{') { pos++; continue; }
+
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < resp.size()) {
+                char c = resp[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < resp.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
                 }
-            } else {
-                std::string txt = extractJsonStringField(partObj, "text", 0);
-                if (!txt.empty()) rep.text += txt;
+            }
+
+            std::string obj = resp.substr(objStart, pos - objStart);
+            if (obj.find("\"generateContent\"") == std::string::npos) continue;
+
+            std::string name = extractJsonStringField(obj, "name", 0);
+            if (name.rfind("models/", 0) == 0) name = name.substr(7);
+            if (name.empty()) continue;
+
+            int score = rankDiscoveredModel(toLowerAscii(name));
+            if (score > 0) {
+                ranked.push_back({ score, AppConfig::fromUtf8(name) });
             }
         }
 
-        // Only run fallback extraction if we didn't intentionally filter out a thought-only SSE chunk
-        if (rep.text.empty() && rep.inline_images.empty() && !skippedThought) {
-            rep.text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+
+        std::lock_guard<std::mutex> lock(model_mtx_);
+        discovered_models_.clear();
+        for (const auto& item : ranked) {
+            if (discovered_models_.size() >= 8) break;
+            discovered_models_.push_back(item.second);
         }
-        return rep;
+        models_discovered_ = !discovered_models_.empty();
     }
 
-    static std::vector<std::wstring> buildModelFallbackChain(const std::wstring& primary, bool isImageGen) {
-        std::vector<std::wstring> chain;
+    std::vector<std::wstring> buildCandidateModels(const std::wstring& primary) {
+        std::vector<std::wstring> all;
         auto addUnique = [&](const std::wstring& m) {
             if (m.empty()) return;
             std::wstring low = toLower(m);
-            for (const auto& existing : chain) {
+            for (const auto& existing : all) {
                 if (toLower(existing) == low) return;
             }
-            chain.push_back(m);
+            all.push_back(m);
         };
 
         addUnique(primary);
-        if (isImageGen) {
-            addUnique(L"gemini-3.1-flash-lite-image");
-            addUnique(L"gemini-3.1-flash-image");
-            addUnique(L"gemini-2.5-flash-image");
-        } else {
-            addUnique(L"gemini-3.5-flash-lite");
-            addUnique(L"gemini-3.1-flash-lite");
-            addUnique(L"gemini-2.5-flash-lite");
-            addUnique(L"gemini-3.8-flash");
+        {
+            std::lock_guard<std::mutex> lock(model_mtx_);
+            for (const auto& m : discovered_models_) addUnique(m);
         }
-        return chain;
+        // Safe GA fallbacks in case /v1beta/models has not been fetched yet
+        addUnique(L"gemini-2.5-flash-lite");
+        addUnique(L"gemini-2.5-flash");
+        addUnique(L"gemini-2.0-flash-lite");
+        addUnique(L"gemini-2.0-flash");
+
+        // Route healthy (non-cooling-down) models first, keep cooling-down ones at the end as last resort
+        std::vector<std::wstring> healthy;
+        std::vector<std::wstring> cooling;
+        for (const auto& m : all) {
+            if (isModelCoolingDown(m)) cooling.push_back(m);
+            else healthy.push_back(m);
+        }
+        healthy.insert(healthy.end(), cooling.begin(), cooling.end());
+        return healthy;
     }
 
     static bool isFailoverStatus(DWORD status) {
@@ -318,12 +437,6 @@ class QuickAnswerPlugin : public IPlugin {
         if (low.size() > 4 && low.substr(low.size() - 4) == L".png") return "image/png";
         if (low.size() > 5 && low.substr(low.size() - 5) == L".webp") return "image/webp";
         return "image/jpeg";
-    }
-
-    static std::wstring extFromMime(const std::string& mime) {
-        if (mime.find("jpeg") != std::string::npos || mime.find("jpg") != std::string::npos) return L".jpg";
-        if (mime.find("webp") != std::string::npos) return L".webp";
-        return L".png";
     }
 
     static std::string readFileAsBase64(const std::wstring& path) {
@@ -562,7 +675,7 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     void appendChatHistoryTxt(const std::wstring& model, const std::wstring& promptText,
-                              size_t userImgCount, const std::string& answerUtf8, size_t aiImgCount) {
+                              size_t userImgCount, const std::string& answerUtf8) {
         std::lock_guard<std::mutex> lock(history_mtx_);
 
         std::time_t now = std::time(nullptr);
@@ -587,11 +700,7 @@ class QuickAnswerPlugin : public IPlugin {
             f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
         }
         f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
-        f << "A: " << answerUtf8;
-        if (aiImgCount > 0) {
-            f << (answerUtf8.empty() ? "" : "\r\n") << "[Generated " << aiImgCount << " image(s)]";
-        }
-        f << "\r\n\r\n";
+        f << "A: " << answerUtf8 << "\r\n\r\n";
     }
 
     void openSavedSession(uint64_t chatId) {
@@ -620,7 +729,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
             ? ctx_->config->gemini_model
-            : (found.model.empty() ? L"gemini-3.5-flash-lite" : found.model);
+            : (found.model.empty() ? L"gemini-2.5-flash-lite" : found.model);
 
         ctx_->show_answer_card(shortModelTag(activeModel), formatTranscript(found.turns));
     }
@@ -648,18 +757,12 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    static std::string buildRequestJson(const std::vector<ChatTurn>& list, bool isImageGen) {
-        std::string body = "{";
-        if (isImageGen) {
-            body += "\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"]},";
-        } else {
-            const std::string sysPrompt =
-                "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
-            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
-        }
+    static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
+        const std::string sysPrompt =
+            "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
+        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},\"contents\":[";
 
-        body += "\"contents\":[";
-        // Include full image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
+        // Include uploaded image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
         size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
         bool wroteTurn = false;
 
@@ -679,11 +782,9 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
 
-            std::wstring contentW = t.is_user
-                ? formatPromptForModel(t.text, isImageGen && (i + 1 == list.size()))
-                : t.text;
+            std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
             if (contentW.empty() && t.is_user && !t.images.empty()) {
-                contentW = isImageGen ? L"Edit or recreate this image." : L"Analyze this image.";
+                contentW = L"Analyze this image.";
             }
 
             if (!contentW.empty()) {
@@ -719,18 +820,9 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring quote, question;
         parseIncomingPayload(rawPayload, rawImages, quote, question);
 
-        std::wstring imgGenPrompt;
-        bool isImageGen = parseImageGenCommand(question, imgGenPrompt);
-        if (isImageGen && imgGenPrompt.empty() && rawImages.empty()) {
-            std::wstring msg;
-            appendTaggedBlock(msg, L"INFO", L"Usage: /img <describe the image to generate>");
-            ctx_->show_answer_card(L"Image Prompt Needed", msg);
-            return;
-        }
-
-        std::wstring model = isImageGen
-            ? (ctx_->config->gemini_image_model.empty() ? L"gemini-2.5-flash-image" : ctx_->config->gemini_image_model)
-            : (ctx_->config->gemini_model.empty() ? L"gemini-3.5-flash-lite" : ctx_->config->gemini_model);
+        std::wstring primaryModel = ctx_->config->gemini_model.empty()
+            ? L"gemini-2.5-flash-lite"
+            : ctx_->config->gemini_model;
 
         // Rebuild stored text without the leading \x1C image block (images live cleanly in turn.images)
         std::wstring storedText;
@@ -774,17 +866,17 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         // Persist the query right away so it is never lost even if the palette closes mid-request
-        upsertSavedSession(chatId, model, snapshot);
+        upsertSavedSession(chatId, primaryModel, snapshot);
 
-        std::wstring waitLabel = isImageGen ? L"Generating image..." : L"Thinking...";
+        std::vector<std::wstring> initialOrder = buildCandidateModels(primaryModel);
+        std::wstring firstDisplayModel = initialOrder.empty() ? primaryModel : initialOrder.front();
         ctx_->show_answer_card(
-            shortModelTag(model) + L" \u00B7 " + waitLabel,
-            formatTranscript(snapshot, waitLabel)
+            shortModelTag(firstDisplayModel) + L" \u00B7 Thinking...",
+            formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, storedText, savedImages, apiKey, model, chatId, myReqId, snapshot, isImageGen]() {
-            const std::string body = buildRequestJson(snapshot, isImageGen);
-            const std::vector<std::wstring> candidateModels = buildModelFallbackChain(model, isImageGen);
+        std::thread([this, storedText, savedImages, apiKey, primaryModel, chatId, myReqId, snapshot]() {
+            const std::string body = buildRequestJson(snapshot);
 
             auto isUiActive = [&]() -> bool {
                 std::lock_guard<std::mutex> lock(session_mtx_);
@@ -809,141 +901,151 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            ExtractedReply rep;
-            std::wstring usedModel = model;
+            std::vector<std::wstring> candidates = buildCandidateModels(primaryModel);
+            std::vector<std::wstring> triedLower;
+            bool discoveredThisReq = false;
+
+            std::string repText;
+            std::wstring usedModel = primaryModel;
             bool succeeded = false;
             bool lastNetOk = false;
             DWORD lastStatus = 0;
             std::string lastErrorBody;
             std::wstring lastNetErr;
 
-            for (size_t mIdx = 0; mIdx < candidateModels.size() && !succeeded; ++mIdx) {
-                const std::wstring& tryModel = candidateModels[mIdx];
-                // Allow 1 quick retry on the primary model for transient 5xx/network hiccups;
-                // on 429/404 switch straight to the next model pool for near-instant recovery.
-                const int maxTriesForModel = (mIdx == 0) ? 2 : 1;
+            for (size_t idx = 0; idx < candidates.size() && !succeeded; ++idx) {
+                const std::wstring tryModel = candidates[idx];
+                const std::wstring lowModel = toLower(tryModel);
+                if (std::find(triedLower.begin(), triedLower.end(), lowModel) != triedLower.end()) {
+                    continue;
+                }
+                triedLower.push_back(lowModel);
 
-                for (int attempt = 0; attempt < maxTriesForModel && !succeeded; ++attempt) {
-                    if (mIdx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                // Allow 1 quick retry on the first healthy model for brief blips; on busy/429/404 move immediately
+                const int maxTries = (idx == 0 && !isModelCoolingDown(tryModel)) ? 2 : 1;
+
+                for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
+                    if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
                         ctx_->show_answer_card(
                             shortModelTag(tryModel) + L" \u00B7 Switching...",
-                            formatTranscript(snapshot, L"Primary model busy, routing to " + shortModelTag(tryModel) + L"...")
+                            formatTranscript(snapshot, L"High demand detected, routing to " + shortModelTag(tryModel) + L"...")
                         );
                     }
 
-                    rep = ExtractedReply{};
+                    repText.clear();
                     lastErrorBody.clear();
                     lastNetErr.clear();
                     lastStatus = 0;
                     int retryAfterSec = 0;
+                    bool sseEmbeddedError = false;
 
-                    if (isImageGen) {
-                        std::wstring path = L"/v1beta/models/" + tryModel + L":generateContent";
-                        std::vector<std::string> headers = {
-                            "Content-Type: application/json",
-                            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
-                        };
-                        std::string response;
-                        lastNetOk = HttpUtils::httpsRequest(
-                            L"POST", kGeminiHost, path, headers, body, 120,
-                            response, lastStatus, lastNetErr
-                        );
-                        if (lastNetOk && lastStatus == 200) {
-                            rep = extractGeminiReplyParts(response);
-                            if (!rep.text.empty() || !rep.inline_images.empty()) {
-                                usedModel = tryModel;
-                                succeeded = true;
-                            }
-                        } else if (lastNetOk) {
-                            lastErrorBody = std::move(response);
+                    std::wstring path = L"/v1beta/models/" + tryModel + L":streamGenerateContent?alt=sse";
+                    std::vector<std::string> headers = {
+                        "Content-Type: application/json",
+                        "Accept: text/event-stream",
+                        "Cache-Control: no-cache",
+                        "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
+                    };
+
+                    std::string sseBuf;
+                    ULONGLONG lastUiTick = 0;
+                    std::vector<ChatTurn> liveTurns = snapshot;
+                    liveTurns.push_back({ false, L"", {} });
+
+                    auto processSseLine = [&](const std::string& rawLine) {
+                        std::string line = rawLine;
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        if (line.rfind("data:", 0) != 0) return;
+
+                        size_t start = 5;
+                        while (start < line.size() && line[start] == ' ') start++;
+                        std::string payload = line.substr(start);
+                        if (payload.empty() || payload == "[DONE]") return;
+
+                        if (payload.find("\"error\"") != std::string::npos && repText.empty()) {
+                            sseEmbeddedError = true;
+                            lastErrorBody = payload;
+                            return;
                         }
-                    } else {
-                        std::wstring path = L"/v1beta/models/" + tryModel + L":streamGenerateContent?alt=sse";
-                        std::vector<std::string> headers = {
-                            "Content-Type: application/json",
-                            "Accept: text/event-stream",
-                            "Cache-Control: no-cache",
-                            "x-goog-api-key: " + AppConfig::toUtf8(apiKey)
-                        };
 
-                        std::string sseBuf;
-                        ULONGLONG lastUiTick = 0;
-                        std::vector<ChatTurn> liveTurns = snapshot;
-                        liveTurns.push_back({ false, L"", {} });
-
-                        auto processSseLine = [&](const std::string& rawLine) {
-                            std::string line = rawLine;
-                            if (!line.empty() && line.back() == '\r') line.pop_back();
-                            if (line.rfind("data:", 0) != 0) return;
-
-                            size_t start = 5;
-                            while (start < line.size() && line[start] == ' ') start++;
-                            std::string payload = line.substr(start);
-                            if (payload.empty() || payload == "[DONE]") return;
-
-                            ExtractedReply delta = extractGeminiReplyParts(payload);
-                            bool changed = false;
-                            if (!delta.text.empty()) {
-                                rep.text += delta.text;
-                                changed = true;
-                            }
-                            for (auto& img : delta.inline_images) {
-                                rep.inline_images.push_back(std::move(img));
-                            }
-
-                            if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                        std::string delta = extractGeminiReplyText(payload);
+                        if (!delta.empty()) {
+                            repText += delta;
+                            if (isUiActive() && ctx_ && ctx_->show_answer_card) {
                                 ULONGLONG now = GetTickCount64();
                                 // Immediate paint on first token, then smooth ~22 FPS throttled updates
                                 if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
                                     lastUiTick = now;
-                                    liveTurns.back().text = AppConfig::fromUtf8(rep.text);
+                                    liveTurns.back().text = AppConfig::fromUtf8(repText);
                                     ctx_->show_answer_card(
                                         shortModelTag(tryModel) + L" \u00B7 Streaming...",
                                         formatTranscript(liveTurns)
                                     );
                                 }
                             }
-                        };
+                        }
+                    };
 
-                        lastNetOk = HttpUtils::httpsStreamRequest(
-                            L"POST", kGeminiHost, path, headers, body, 60,
-                            [&](const char* data, size_t len) -> bool {
-                                sseBuf.append(data, len);
-                                size_t nl = 0;
-                                while ((nl = sseBuf.find('\n')) != std::string::npos) {
-                                    processSseLine(sseBuf.substr(0, nl));
-                                    sseBuf.erase(0, nl + 1);
-                                }
-                                return true;
-                            },
-                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr
-                        );
-
-                        if (lastNetOk && lastStatus == 200) {
-                            if (!sseBuf.empty()) processSseLine(sseBuf);
-                            if (!rep.text.empty() || !rep.inline_images.empty()) {
-                                usedModel = tryModel;
-                                succeeded = true;
+                    lastNetOk = HttpUtils::httpsStreamRequest(
+                        L"POST", kGeminiHost, path, headers, body, 60,
+                        [&](const char* data, size_t len) -> bool {
+                            sseBuf.append(data, len);
+                            size_t nl = 0;
+                            while ((nl = sseBuf.find('\n')) != std::string::npos) {
+                                processSseLine(sseBuf.substr(0, nl));
+                                sseBuf.erase(0, nl + 1);
                             }
+                            return true;
+                        },
+                        lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr
+                    );
+
+                    if (lastNetOk && lastStatus == 200) {
+                        if (!sseBuf.empty()) processSseLine(sseBuf);
+                        if (!repText.empty()) {
+                            usedModel = tryModel;
+                            succeeded = true;
+                            break;
+                        }
+                        if (sseEmbeddedError) {
+                            lastStatus = 503; // Treat stream-level overload error as failover-eligible
                         }
                     }
 
-                    if (succeeded) break;
-
-                    // Fatal client/auth errors (400, 401, 403): stop immediately without wasting retries
+                    // Fatal client/auth errors (400, 401, 403): stop immediately
                     if (lastNetOk && lastStatus != 200 && !isFailoverStatus(lastStatus)) {
-                        mIdx = candidateModels.size();
+                        idx = candidates.size();
                         break;
                     }
 
-                    // Rate-limited (429) or deprecated (404): immediately jump to next fallback model
+                    // On first failover error, fetch real live models enabled for this API key
+                    if (lastNetOk && isFailoverStatus(lastStatus) && !discoveredThisReq) {
+                        discoveredThisReq = true;
+                        ensureModelsDiscovered(apiKey);
+                        std::vector<std::wstring> fresh = buildCandidateModels(primaryModel);
+                        for (const auto& m : fresh) {
+                            std::wstring mLow = toLower(m);
+                            bool present = false;
+                            for (const auto& c : candidates) {
+                                if (toLower(c) == mLow) { present = true; break; }
+                            }
+                            if (!present) candidates.push_back(m);
+                        }
+                    }
+
+                    // 429 or 404: put model on cooldown and switch to next model immediately
                     if (lastNetOk && (lastStatus == 429 || lastStatus == 404)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(120 + (GetTickCount64() % 130)));
+                        markModelCooldown(tryModel, lastStatus);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100 + (GetTickCount64() % 120)));
                         break;
                     }
 
-                    // Transient 5xx or network error: brief jittered backoff before retry / failover
-                    int waitMs = 300 + static_cast<int>(GetTickCount64() % 250);
+                    // 503 / 5xx high demand: if this was our last retry on tryModel, cool it down so future prompts skip it
+                    if (lastNetOk && isFailoverStatus(lastStatus) && (attempt + 1 >= maxTries)) {
+                        markModelCooldown(tryModel, lastStatus);
+                    }
+
+                    int waitMs = 350 + static_cast<int>(GetTickCount64() % 250);
                     if (retryAfterSec > 0 && retryAfterSec <= 2) {
                         waitMs = retryAfterSec * 1000;
                     }
@@ -966,30 +1068,8 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            // Decode any AI-generated images to disk under ai_images/
-            std::vector<std::wstring> generatedPaths;
-            if (!rep.inline_images.empty()) {
-                std::error_code ec;
-                auto dir = getAiImagesDir();
-                std::filesystem::create_directories(dir, ec);
-                ULONGLONG gTick = GetTickCount64();
-                for (size_t i = 0; i < rep.inline_images.size(); ++i) {
-                    std::vector<uint8_t> bytes;
-                    if (!ShellUtils::base64Decode(rep.inline_images[i].second, bytes) || bytes.empty())
-                        continue;
-                    std::wstring outPath = (dir / (L"gen_" + std::to_wstring(chatId) + L"_" +
-                        std::to_wstring(gTick) + L"_" + std::to_wstring(i) + extFromMime(rep.inline_images[i].first))).wstring();
-                    std::ofstream imgF(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
-                    if (imgF.is_open()) {
-                        imgF.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                        imgF.close();
-                        generatedPaths.push_back(std::move(outPath));
-                    }
-                }
-            }
-
-            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), rep.text, generatedPaths.size());
-            std::wstring ansW = AppConfig::fromUtf8(rep.text);
+            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), repText);
+            std::wstring ansW = AppConfig::fromUtf8(repText);
 
             bool stillActive = false;
             std::vector<ChatTurn> updated;
@@ -997,7 +1077,7 @@ class QuickAnswerPlugin : public IPlugin {
                 std::lock_guard<std::mutex> lock(session_mtx_);
                 if (active_chat_id_ == chatId) {
                     stillActive = true;
-                    turns_.push_back({ false, ansW, generatedPaths });
+                    turns_.push_back({ false, ansW, {} });
                     updated = turns_;
                 }
             }
@@ -1009,7 +1089,7 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             } else {
                 std::vector<ChatTurn> bgCompleted = snapshot;
-                bgCompleted.push_back({ false, ansW, generatedPaths });
+                bgCompleted.push_back({ false, ansW, {} });
                 upsertSavedSession(chatId, usedModel, bgCompleted);
             }
         }).detach();
@@ -1029,6 +1109,12 @@ public:
     void onConfigReload(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
+        {
+            std::lock_guard<std::mutex> lock(model_mtx_);
+            model_cooldown_until_.clear();
+            discovered_models_.clear();
+            models_discovered_ = false;
+        }
         if (ctx_ && ctx_->config && !ctx_->config->gemini_api_key.empty()) {
             HttpUtils::prewarmHost(kGeminiHost);
         }
@@ -1060,27 +1146,19 @@ public:
         parseIncomingPayload(text, imgs, quote, question);
 
         if (!question.empty() || !imgs.empty()) {
-            std::wstring genPrompt;
-            bool isImgGen = parseImageGenCommand(question, genPrompt);
-
             SearchResult r;
             r.id = L"qa:ask";
-            if (isImgGen) {
-                r.title = genPrompt.empty()
-                    ? L"Generate Image: type a description..."
-                    : (L"Generate Image: \"" + genPrompt + L"\"");
-                r.subtitle = L"Uses Image Gen model" + (imgs.empty() ? std::wstring(L"") : (L" \u00B7 " + std::to_wstring(imgs.size()) + L" ref image(s)"));
-            } else if (!imgs.empty() && question.empty()) {
+            if (!imgs.empty() && question.empty()) {
                 r.title = (imgs.size() == 1)
                     ? L"Ask AI about attached image"
                     : (L"Ask AI about " + std::to_wstring(imgs.size()) + L" attached images");
-                r.subtitle = L"Press Enter to analyze, or type a question (or /img ...)";
+                r.subtitle = L"Press Enter to analyze, or type a question";
             } else {
                 r.title = quote.empty() ? (L"Ask: \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
                 r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + L" image(s) attached");
             }
             r.category = L"Quick Answer";
-            r.badge = isImgGen ? L"IMG" : L"?";
+            r.badge = L"?";
             r.score = 3000;
             r.keep_open = true;
             r.accent = RGB(167, 139, 250);
@@ -1100,7 +1178,7 @@ public:
         if (snap.empty()) {
             SearchResult r;
             r.id = L"qa:ask";
-            r.title = L"Type a question, Ctrl+V / Ctrl+O to attach images, or /img to generate";
+            r.title = L"Type a question, or Ctrl+V / Ctrl+O to attach images";
             r.subtitle = L"";
             r.category = L"Quick Answer";
             r.badge = L"?";
