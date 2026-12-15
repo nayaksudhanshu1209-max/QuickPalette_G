@@ -74,6 +74,64 @@ class QuickAnswerPlugin : public IPlugin {
         return s;
     }
 
+    static std::string toUpperAscii(std::string s) {
+        for (char& c : s) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        return s;
+    }
+
+    // ==================== MODEL & THINKING LEVEL COMPATIBILITY ====================
+    static bool isGemmaModel(const std::wstring& model) {
+        return toLower(model).rfind(L"gemma-", 0) == 0;
+    }
+
+    static std::vector<std::wstring> validThinkingLevelsForModel(const std::wstring& model) {
+        std::wstring low = toLower(model);
+        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
+        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
+            return { L"low", L"medium", L"high", L"xhigh" };
+        }
+        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
+            return { L"low", L"medium", L"high" };
+        }
+        return { L"minimal", L"low", L"medium", L"high" };
+    }
+
+    static std::wstring clampThinkingLevel(const std::wstring& model, const std::wstring& requested) {
+        auto valid = validThinkingLevelsForModel(model);
+        if (valid.empty()) return L"off";
+        std::wstring req = toLower(AppConfig::trim(requested));
+        if (req.empty()) req = valid.front();
+        for (const auto& v : valid) {
+            if (v == req) return v;
+        }
+        if (req == L"minimal") return valid.front();
+        if (req == L"xhigh") return valid.back();
+        return valid.front();
+    }
+
+    static std::wstring shortModelTag(const std::wstring& model) {
+        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
+            return model.substr(7);
+        }
+        return model;
+    }
+
+    static std::wstring shortThinkingTag(const std::wstring& level) {
+        if (level == L"minimal") return L"min";
+        if (level == L"medium") return L"med";
+        return level;
+    }
+
+    static std::wstring formatModelPillTag(const std::wstring& model, const std::wstring& requestedLevel) {
+        std::wstring eff = clampThinkingLevel(model, requestedLevel);
+        std::wstring tag = shortModelTag(model);
+        if (eff == L"off") return tag;
+        return tag + L" \u00B7 " + shortThinkingTag(eff);
+    }
+
+    // ==================== PAYLOAD & JSON HELPERS ====================
     static void parseIncomingPayload(const std::wstring& raw,
                                      std::vector<std::wstring>& outImages,
                                      std::wstring& outQuote,
@@ -269,9 +327,9 @@ class QuickAnswerPlugin : public IPlugin {
     void markModelCooldown(const std::wstring& model, DWORD status) {
         ULONGLONG durationMs = 0;
         if (status == 503 || status == 500 || status == 502 || status == 504) {
-            durationMs = 180000ULL; // 3 min cooldown for high-demand / overloaded models
+            durationMs = 180000ULL;  // 3 min cooldown for high-demand / overloaded models
         } else if (status == 429) {
-            durationMs = 60000ULL;  // 1 min cooldown for per-minute rate limit
+            durationMs = 60000ULL;   // 1 min cooldown for per-minute rate limit
         } else if (status == 404) {
             durationMs = 3600000ULL; // 1 hour cooldown for unavailable/deprecated model ID
         }
@@ -289,34 +347,36 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static int rankDiscoveredModel(const std::string& lowName) {
-        if (lowName.rfind("gemini-", 0) != 0) return -1;
+        bool isGemini = (lowName.rfind("gemini-", 0) == 0);
+        bool isGemma  = (lowName.rfind("gemma-4-", 0) == 0);
+        if (!isGemini && !isGemma) return -1;
 
-        // Exclude non-chat / specialized endpoints
         static const char* kExcluded[] = {
             "image", "tts", "audio", "embedding", "aqa", "robotics",
             "computer-use", "deep-research", "live", "imagen", "veo",
-            "thinking-exp", "learnlm", "gemma", "vision", "customtools"
+            "thinking-exp", "learnlm", "vision", "customtools"
         };
         for (const char* ex : kExcluded) {
             if (lowName.find(ex) != std::string::npos) return -1;
         }
 
         int score = 0;
-        if (lowName.find("flash-lite") != std::string::npos) score += 300;
-        else if (lowName.find("flash") != std::string::npos) score += 200;
-        else if (lowName.find("pro") != std::string::npos) score += 50;
+        if (lowName.find("4-hydrogen") != std::string::npos) score += 420;
+        else if (lowName.find("3.8-flash") != std::string::npos) score += 380;
+        else if (lowName.find("3.5-flash-lite") != std::string::npos) score += 360;
+        else if (lowName.find("3.1-flash-lite") != std::string::npos) score += 340;
+        else if (lowName.find("flash-lite") != std::string::npos) score += 300;
+        else if (lowName.find("flash") != std::string::npos) score += 260;
+        else if (isGemma && lowName.find("31b") != std::string::npos) score += 180;
+        else if (isGemma) score += 140;
+        else if (lowName.find("4-neon") != std::string::npos || lowName.find("4-carbon") != std::string::npos ||
+                 lowName.find("pro") != std::string::npos) score += 60;
         else return -1;
 
-        // Strongly prefer stable GA releases over preview/experimental (far fewer 503 spikes)
         bool isPreviewOrExp = (lowName.find("preview") != std::string::npos ||
                                lowName.find("-exp") != std::string::npos ||
                                lowName.find("experimental") != std::string::npos);
-        if (!isPreviewOrExp) score += 120;
-
-        if (lowName.find("latest") != std::string::npos) score += 25;
-        if (lowName.find("2.5") != std::string::npos) score += 20;
-        else if (lowName.find("3.") != std::string::npos) score += 18;
-        else if (lowName.find("2.0") != std::string::npos) score += 10;
+        if (!isPreviewOrExp) score += 80;
 
         return score;
     }
@@ -407,15 +467,17 @@ class QuickAnswerPlugin : public IPlugin {
         };
 
         addUnique(primary);
+        // Active free-tier serving pools in priority order
+        addUnique(L"gemini-4-hydrogen");
+        addUnique(L"gemini-3.8-flash");
+        addUnique(L"gemini-3.5-flash-lite");
+        addUnique(L"gemini-3.1-flash-lite");
+        addUnique(L"gemma-4-31b-it");
+
         {
             std::lock_guard<std::mutex> lock(model_mtx_);
             for (const auto& m : discovered_models_) addUnique(m);
         }
-        // Safe GA fallbacks in case /v1beta/models has not been fetched yet
-        addUnique(L"gemini-2.5-flash-lite");
-        addUnique(L"gemini-2.5-flash");
-        addUnique(L"gemini-2.0-flash-lite");
-        addUnique(L"gemini-2.0-flash");
 
         // Route healthy (non-cooling-down) models first, keep cooling-down ones at the end as last resort
         std::vector<std::wstring> healthy;
@@ -475,13 +537,6 @@ class QuickAnswerPlugin : public IPlugin {
             appendTaggedBlock(out, L"INFO", infoNote);
         }
         return out;
-    }
-
-    static std::wstring shortModelTag(const std::wstring& model) {
-        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
-            return model.substr(7);
-        }
-        return model;
     }
 
     static std::wstring makeSingleLineTitle(const ChatTurn& turn) {
@@ -729,9 +784,10 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::wstring activeModel = (ctx_->config && !ctx_->config->gemini_model.empty())
             ? ctx_->config->gemini_model
-            : (found.model.empty() ? L"gemini-2.5-flash-lite" : found.model);
+            : (found.model.empty() ? L"gemini-4-hydrogen" : found.model);
+        std::wstring activeThink = ctx_->config ? ctx_->config->gemini_thinking_level : L"low";
 
-        ctx_->show_answer_card(shortModelTag(activeModel), formatTranscript(found.turns));
+        ctx_->show_answer_card(formatModelPillTag(activeModel, activeThink), formatTranscript(found.turns));
     }
 
     void deleteSavedSession(uint64_t chatId) {
@@ -757,11 +813,8 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    static std::string buildRequestJson(const std::vector<ChatTurn>& list) {
-        const std::string sysPrompt =
-            "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
-        std::string body = "{\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},\"contents\":[";
-
+    static std::string buildContentsJson(const std::vector<ChatTurn>& list) {
+        std::string contents = "[";
         // Include uploaded image bytes only for the latest 3 turns to stay lean on RAM & upload bandwidth
         size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
         bool wroteTurn = false;
@@ -794,13 +847,43 @@ class QuickAnswerPlugin : public IPlugin {
             }
 
             if (partsJson.empty()) continue;
-            if (wroteTurn) body += ",";
+            if (wroteTurn) contents += ",";
             wroteTurn = true;
             std::string role = t.is_user ? "user" : "model";
-            body += "{\"role\":\"" + role + "\",\"parts\":[" + partsJson + "]}";
+            contents += "{\"role\":\"" + role + "\",\"parts\":[" + partsJson + "]}";
         }
 
-        body += "]}";
+        contents += "]";
+        return contents;
+    }
+
+    static std::string buildRequestJsonForModel(const std::string& contentsJson,
+                                                const std::wstring& model,
+                                                const std::wstring& requestedThinkingLevel) {
+        const std::wstring lowModel = toLower(model);
+        const std::wstring effThink = clampThinkingLevel(model, requestedThinkingLevel);
+        const bool isGemma = isGemmaModel(model);
+
+        std::string body = "{";
+
+        // Gemma endpoints do not always allow developer/systemInstruction; keep it strictly for Gemini models
+        if (!isGemma) {
+            std::string sysPrompt =
+                "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
+            if (effThink == L"minimal" || effThink == L"low") {
+                sysPrompt += " Be direct, concise, and answer immediately without unnecessary preamble.";
+            }
+            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
+        }
+
+        // Attach clamped thinkingConfig when supported (skip native minimal default on flash-lite for zero overhead)
+        bool isFlashLiteNativeMinimal = (lowModel.find(L"flash-lite") != std::wstring::npos && effThink == L"minimal");
+        if (effThink != L"off" && !isFlashLiteNativeMinimal) {
+            std::string lvlUpper = toUpperAscii(AppConfig::toUtf8(effThink));
+            body += "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"" + lvlUpper + "\"}},";
+        }
+
+        body += "\"contents\":" + contentsJson + "}";
         return body;
     }
 
@@ -821,8 +904,11 @@ class QuickAnswerPlugin : public IPlugin {
         parseIncomingPayload(rawPayload, rawImages, quote, question);
 
         std::wstring primaryModel = ctx_->config->gemini_model.empty()
-            ? L"gemini-2.5-flash-lite"
+            ? L"gemini-4-hydrogen"
             : ctx_->config->gemini_model;
+        std::wstring thinkingLevel = ctx_->config->gemini_thinking_level.empty()
+            ? L"low"
+            : ctx_->config->gemini_thinking_level;
 
         // Rebuild stored text without the leading \x1C image block (images live cleanly in turn.images)
         std::wstring storedText;
@@ -871,12 +957,12 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<std::wstring> initialOrder = buildCandidateModels(primaryModel);
         std::wstring firstDisplayModel = initialOrder.empty() ? primaryModel : initialOrder.front();
         ctx_->show_answer_card(
-            shortModelTag(firstDisplayModel) + L" \u00B7 Thinking...",
+            formatModelPillTag(firstDisplayModel, thinkingLevel) + L" \u00B7 Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, storedText, savedImages, apiKey, primaryModel, chatId, myReqId, snapshot]() {
-            const std::string body = buildRequestJson(snapshot);
+        std::thread([this, storedText, savedImages, apiKey, primaryModel, thinkingLevel, chatId, myReqId, snapshot]() {
+            const std::string contentsJson = buildContentsJson(snapshot);
 
             auto isUiActive = [&]() -> bool {
                 std::lock_guard<std::mutex> lock(session_mtx_);
@@ -921,14 +1007,17 @@ class QuickAnswerPlugin : public IPlugin {
                 }
                 triedLower.push_back(lowModel);
 
+                const std::string body = buildRequestJsonForModel(contentsJson, tryModel, thinkingLevel);
+                const std::wstring pillLabel = formatModelPillTag(tryModel, thinkingLevel);
+
                 // Allow 1 quick retry on the first healthy model for brief blips; on busy/429/404 move immediately
                 const int maxTries = (idx == 0 && !isModelCoolingDown(tryModel)) ? 2 : 1;
 
                 for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
                     if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
                         ctx_->show_answer_card(
-                            shortModelTag(tryModel) + L" \u00B7 Switching...",
-                            formatTranscript(snapshot, L"High demand detected, routing to " + shortModelTag(tryModel) + L"...")
+                            pillLabel + L" \u00B7 Switching...",
+                            formatTranscript(snapshot, L"High demand detected, routing to " + pillLabel + L"...")
                         );
                     }
 
@@ -978,7 +1067,7 @@ class QuickAnswerPlugin : public IPlugin {
                                     lastUiTick = now;
                                     liveTurns.back().text = AppConfig::fromUtf8(repText);
                                     ctx_->show_answer_card(
-                                        shortModelTag(tryModel) + L" \u00B7 Streaming...",
+                                        pillLabel + L" \u00B7 Streaming...",
                                         formatTranscript(liveTurns)
                                     );
                                 }
@@ -1008,13 +1097,18 @@ class QuickAnswerPlugin : public IPlugin {
                             break;
                         }
                         if (sseEmbeddedError) {
-                            lastStatus = 503; // Treat stream-level overload error as failover-eligible
+                            lastStatus = 503;
                         }
                     }
 
-                    // Fatal client/auth errors (400, 401, 403): stop immediately
-                    if (lastNetOk && lastStatus != 200 && !isFailoverStatus(lastStatus)) {
+                    // Fatal auth errors (401, 403): stop immediately
+                    if (lastNetOk && (lastStatus == 401 || lastStatus == 403)) {
                         idx = candidates.size();
+                        break;
+                    }
+
+                    // Model-specific 400 (e.g., unsupported parameter on a backup model): try next model
+                    if (lastNetOk && lastStatus == 400) {
                         break;
                     }
 
@@ -1040,7 +1134,7 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // 503 / 5xx high demand: if this was our last retry on tryModel, cool it down so future prompts skip it
+                    // 503 / 5xx high demand: cool down after retries on tryModel are exhausted
                     if (lastNetOk && isFailoverStatus(lastStatus) && (attempt + 1 >= maxTries)) {
                         markModelCooldown(tryModel, lastStatus);
                     }
@@ -1082,10 +1176,11 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             }
 
+            std::wstring finalTag = formatModelPillTag(usedModel, thinkingLevel);
             if (stillActive) {
                 upsertSavedSession(chatId, usedModel, updated);
                 if (ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(shortModelTag(usedModel), formatTranscript(updated));
+                    ctx_->show_answer_card(finalTag, formatTranscript(updated));
                 }
             } else {
                 std::vector<ChatTurn> bgCompleted = snapshot;
@@ -1179,7 +1274,7 @@ public:
             SearchResult r;
             r.id = L"qa:ask";
             r.title = L"Type a question, or Ctrl+V / Ctrl+O to attach images";
-            r.subtitle = L"";
+            r.subtitle = L"Click model pill or press Ctrl+M / Ctrl+T to switch speed & thinking";
             r.category = L"Quick Answer";
             r.badge = L"?";
             r.score = 2000;

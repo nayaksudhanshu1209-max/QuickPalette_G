@@ -61,7 +61,8 @@ struct AppConfig {
 
     // [AI]
     std::wstring gemini_api_key;
-    std::wstring gemini_model = L"gemini-3.5-flash-lite";
+    std::wstring gemini_model = L"gemini-4-hydrogen";
+    std::wstring gemini_thinking_level = L"low";
     std::wstring gemini_image_model = L"gemini-2.5-flash-image";
     int ai_input_pos = 1;
     int chat_style = 0;
@@ -383,7 +384,8 @@ struct AppConfig {
         anim_scroll = true;
         max_results = 8;
 
-        gemini_model = L"gemini-3.5-flash-lite";
+        gemini_model = L"gemini-4-hydrogen";
+        gemini_thinking_level = L"low";
         gemini_image_model = L"gemini-2.5-flash-image";
         ai_input_pos = 1;
         chat_style = 0;
@@ -518,6 +520,7 @@ struct AppConfig {
             } else if (section == L"AI") {
                 if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
                 else if (key == L"model" && !val.empty()) gemini_model = val;
+                else if (key == L"thinking_level" && !val.empty()) gemini_thinking_level = val;
                 else if (key == L"image_model" && !val.empty()) gemini_image_model = val;
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
@@ -636,6 +639,7 @@ struct AppConfig {
 
         f << "[AI]\n";
         f << "model=" << toUtf8(gemini_model) << "\n";
+        f << "thinking_level=" << toUtf8(gemini_thinking_level) << "\n";
         f << "image_model=" << toUtf8(gemini_image_model) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";

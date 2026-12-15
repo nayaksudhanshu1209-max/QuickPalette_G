@@ -101,6 +101,8 @@ public:
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
     RECT attach_btn_rc_{};
+    RECT model_pill_rc_{};
+    bool ai_picker_menu_ = false;
 
     // Chat text selection & quote-reply state
     RECT last_chat_clip_rc{};
@@ -278,10 +280,12 @@ public:
         ctx.show_answer_card = [this](const std::wstring& title, const std::wstring& body) {
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
+                bool wasOpen = answer_open;
+                bool nearBottom = (answer_max_scroll <= 1.0f) || (target_scroll >= answer_max_scroll - 32.0f);
                 answer_title = title;
                 answer_body = body;
                 answer_open = true;
-                answer_auto_scroll = true;
+                answer_auto_scroll = (!wasOpen || nearBottom);
             }
             PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
         };
@@ -322,6 +326,7 @@ public:
         exitNoFocusClipboardMode(false);
         cancelPendingQuery();
         menu_open = false;
+        ai_picker_menu_ = false;
         rename_mode = false;
         rename_target_path.clear();
         dragging_scrollbar = false;
@@ -419,6 +424,7 @@ public:
 
         is_visible = false;
         menu_open = false;
+        ai_picker_menu_ = false;
         rename_mode = false;
         dragging_scrollbar = false;
         selecting_chat_ = false;
@@ -543,6 +549,7 @@ public:
         }
 
         menu_open = false;
+        ai_picker_menu_ = false;
         results.clear();
         current_ghost.clear();
 
@@ -1110,7 +1117,7 @@ private:
         BLENDFUNCTION bf{};
         bf.BlendOp = AC_SRC_OVER;
         bf.BlendFlags = 0;
-        bool hasOpaqueMenu = (menu_open && !menu_items.empty() && !isAnswerOpen());
+        bool hasOpaqueMenu = (menu_open && !menu_items.empty());
         bf.SourceConstantAlpha = hasOpaqueMenu
             ? 255
             : static_cast<BYTE>(std::clamp((int)std::round(current_alpha), 0, 255));
@@ -1214,6 +1221,7 @@ private:
     void openThemedContextMenu(int idx) {
         if (idx < 0 || idx >= (int)results.size()) return;
         selected_idx = idx;
+        ai_picker_menu_ = false;
         menu_items.clear();
         menu_idx = 0;
 
@@ -1343,7 +1351,272 @@ private:
         if (!menu_open || menu_idx < 0 || menu_idx >= (int)menu_items.size()) return;
         auto fn = menu_items[menu_idx].fn;
         menu_open = false;
+        ai_picker_menu_ = false;
         if (fn) fn();
+    }
+
+    static std::vector<std::wstring> validThinkingLevelsForModel(const std::wstring& model) {
+        std::wstring low = toLower(model);
+        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
+        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
+            return { L"low", L"medium", L"high", L"xhigh" };
+        }
+        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
+            return { L"low", L"medium", L"high" };
+        }
+        return { L"minimal", L"low", L"medium", L"high" };
+    }
+
+    static std::wstring clampThinkingForModel(const std::wstring& model, const std::wstring& level) {
+        auto valid = validThinkingLevelsForModel(model);
+        if (valid.empty()) return L"off";
+        std::wstring req = toLower(level);
+        if (req.empty()) req = valid.front();
+        for (const auto& v : valid) {
+            if (v == req) return v;
+        }
+        if (req == L"minimal") return valid.front();
+        if (req == L"xhigh") return valid.back();
+        return valid.front();
+    }
+
+    static std::wstring shortThinkingTag(const std::wstring& level) {
+        if (level == L"minimal") return L"min";
+        if (level == L"medium") return L"med";
+        return level;
+    }
+
+    static std::wstring formatModelPillLabel(const std::wstring& model, const std::wstring& level) {
+        std::wstring m = model.empty() ? L"gemini-4-hydrogen" : model;
+        std::wstring shortM = (m.rfind(L"gemini-", 0) == 0 && m.size() > 7) ? m.substr(7) : m;
+        std::wstring eff = clampThinkingForModel(m, level);
+        if (eff == L"off") return shortM;
+        return shortM + L" \u00B7 " + shortThinkingTag(eff);
+    }
+
+    void applyAiModelSelection(const std::wstring& model, const std::wstring& level) {
+        if (!config) return;
+        config->gemini_model = model;
+        config->gemini_thinking_level = clampThinkingForModel(model, level);
+        config->save();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            if (answer_open &&
+                answer_title.find(L"Streaming") == std::wstring::npos &&
+                answer_title.find(L"Thinking") == std::wstring::npos &&
+                answer_title.find(L"Switching") == std::wstring::npos) {
+                answer_title = formatModelPillLabel(config->gemini_model, config->gemini_thinking_level);
+            }
+        }
+        menu_open = false;
+        ai_picker_menu_ = false;
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void cycleAiThinkingLevel() {
+        if (!config) return;
+        auto valid = validThinkingLevelsForModel(config->gemini_model);
+        if (valid.empty()) return;
+        std::wstring cur = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+        size_t nextIdx = 0;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if (valid[i] == cur) { nextIdx = (i + 1) % valid.size(); break; }
+        }
+        applyAiModelSelection(config->gemini_model, valid[nextIdx]);
+    }
+
+    void openAiThinkingPickerMenu() {
+        if (!config) return;
+        auto valid = validThinkingLevelsForModel(config->gemini_model);
+        menu_items.clear();
+        menu_idx = 0;
+        ai_picker_menu_ = true;
+
+        std::wstring cur = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+        for (size_t i = 0; i < valid.size(); ++i) {
+            std::wstring lvl = valid[i];
+            std::wstring lbl = (lvl == cur ? L"\u2713 " : L"   ");
+            if (lvl == L"minimal") lbl += L"Minimal (Instant)";
+            else if (lvl == L"low") lbl += L"Low (Fast)";
+            else if (lvl == L"medium") lbl += L"Medium (Balanced)";
+            else if (lvl == L"high") lbl += L"High (Thinking)";
+            else if (lvl == L"xhigh") lbl += L"XHigh (Deep)";
+            else lbl += lvl;
+
+            if (lvl == cur) menu_idx = (int)i;
+            menu_items.push_back({ lbl, [this, lvl]() {
+                applyAiModelSelection(config->gemini_model, lvl);
+            } });
+        }
+        menu_items.push_back({ L"\u2190 Back to Models", [this]() { openAiModelPickerMenu(); } });
+        menu_open = !menu_items.empty();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void openAiModelPickerMenu() {
+        if (!config) return;
+        menu_items.clear();
+        menu_idx = 0;
+        ai_picker_menu_ = true;
+
+        std::wstring curM = toLower(config->gemini_model);
+        std::wstring curL = clampThinkingForModel(config->gemini_model, config->gemini_thinking_level);
+
+        struct Preset { const wchar_t* label; const wchar_t* model; const wchar_t* lvl; };
+        static const Preset kPresets[] = {
+            { L"Instant \u00B7 3.5-lite (min)", L"gemini-3.5-flash-lite", L"minimal" },
+            { L"Fast \u00B7 4-hydrogen (low)",    L"gemini-4-hydrogen",     L"low"     },
+            { L"Balanced \u00B7 4-hydrogen",      L"gemini-4-hydrogen",     L"medium"  },
+            { L"Thinking \u00B7 4-hydrogen",      L"gemini-4-hydrogen",     L"high"    },
+            { L"Deep \u00B7 4-hydrogen (xhigh)",  L"gemini-4-hydrogen",     L"xhigh"   },
+            { L"Backup \u00B7 3.8-flash (low)",   L"gemini-3.8-flash",      L"low"     },
+            { L"Open \u00B7 gemma-4-31b",         L"gemma-4-31b-it",        L"off"     }
+        };
+
+        const size_t presetCount = sizeof(kPresets) / sizeof(kPresets[0]);
+        for (size_t i = 0; i < presetCount; ++i) {
+            bool active = (curM == kPresets[i].model && curL == kPresets[i].lvl);
+            if (active) menu_idx = (int)i;
+            std::wstring lbl = (active ? L"\u2713 " : L"   ") + std::wstring(kPresets[i].label);
+            std::wstring m = kPresets[i].model;
+            std::wstring l = kPresets[i].lvl;
+            menu_items.push_back({ lbl, [this, m, l]() { applyAiModelSelection(m, l); } });
+        }
+
+        if (!validThinkingLevelsForModel(config->gemini_model).empty()) {
+            menu_items.push_back({
+                L"   Thinking: " + shortThinkingTag(curL) + L" \u25B8",
+                [this]() { openAiThinkingPickerMenu(); }
+            });
+        }
+
+        menu_open = !menu_items.empty();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void renderMenuOverlay(int w, int h, float rad, int mX, int mY, int mH,
+                           bool isLight, COLORREF fgCol, BYTE acR, BYTE acG, BYTE acB) {
+        size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+        // 1. Dim the palette surface & underlying text
+        {
+            Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+            Gdiplus::Graphics g(&canvas);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::GraphicsPath bgPath;
+            addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
+            g.SetClip(&bgPath);
+            Gdiplus::SolidBrush dimBr(Gdiplus::Color(95, 0, 0, 0));
+            g.FillRectangle(&dimBr, 0, 0, w, h);
+        }
+
+        // 2. Apply user palette opacity behind the menu so the menu card stays 100% solid opaque
+        GdiFlush();
+        uint32_t winAlpha = static_cast<uint32_t>(std::clamp((int)std::round(current_alpha), 0, 255));
+        if (winAlpha < 255) {
+            uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+            for (size_t i = 0; i < totalPx; ++i) {
+                uint32_t p = px[i];
+                if (p == 0) continue;
+                uint32_t a = ((p >> 24) & 0xFF) * winAlpha;
+                uint32_t r = ((p >> 16) & 0xFF) * winAlpha;
+                uint32_t g = ((p >> 8)  & 0xFF) * winAlpha;
+                uint32_t b = ( p        & 0xFF) * winAlpha;
+                px[i] = (((a + 127) / 255) << 24) |
+                        (((r + 127) / 255) << 16) |
+                        (((g + 127) / 255) << 8)  |
+                         ((b + 127) / 255);
+            }
+        }
+
+        // 3. Draw 100% solid opaque menu card, shadow, active highlight & border on top
+        {
+            Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+            Gdiplus::Graphics g(&canvas);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            Gdiplus::GraphicsPath bgPath;
+            addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
+            g.SetClip(&bgPath);
+
+            float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
+
+            Gdiplus::GraphicsPath shPath;
+            addRoundedRect(shPath, (float)mX - 1.0f, (float)mY + 2.0f, (float)MENU_W + 2.0f, (float)mH + 2.0f, mRad + 1.0f);
+            Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
+            g.FillPath(&shBr, &shPath);
+
+            Gdiplus::GraphicsPath mPath;
+            addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
+            COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
+                                    : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 16);
+            Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
+            g.FillPath(&mBg, &mPath);
+
+            if (menu_idx >= 0 && menu_idx < (int)menu_items.size()) {
+                float iy = (float)(mY + 6 + menu_idx * MENU_ITEM_H);
+                Gdiplus::GraphicsPath hPath;
+                addRoundedRect(hPath, (float)(mX + 6), iy, (float)(MENU_W - 12), (float)(MENU_ITEM_H - 2), 7.0f);
+                COLORREF hiRowCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
+                Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiRowCol, 255));
+                g.FillPath(&hBg, &hPath);
+            }
+
+            Gdiplus::Pen mBorder(Gdiplus::Color(150, acR, acG, acB), 1.0f);
+            g.DrawPath(&mBorder, &mPath);
+        }
+
+        // 4. Render ClearType menu text and restore opaque menu alpha
+        GdiFlush();
+        int rx0 = std::clamp(mX, 0, w);
+        int ry0 = std::clamp(mY, 0, h);
+        int rx1 = std::clamp(mX + MENU_W, 0, w);
+        int ry1 = std::clamp(mY + mH, 0, h);
+        int rw = std::max(0, rx1 - rx0);
+        int rh = std::max(0, ry1 - ry0);
+        std::vector<uint8_t> menuAlpha(static_cast<size_t>(rw) * static_cast<size_t>(rh), 255);
+        {
+            const uint32_t* px = static_cast<const uint32_t*>(win_buf_bits);
+            for (int row = 0; row < rh; ++row) {
+                for (int col = 0; col < rw; ++col) {
+                    menuAlpha[static_cast<size_t>(row) * rw + col] =
+                        static_cast<uint8_t>(px[(ry0 + row) * w + (rx0 + col)] >> 24);
+                }
+            }
+        }
+
+        {
+            int savedDC = SaveDC(win_buf_dc);
+            SetBkMode(win_buf_dc, TRANSPARENT);
+            for (int i = 0; i < (int)menu_items.size(); ++i) {
+                float iy = (float)(mY + 6 + i * MENU_ITEM_H);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, fgCol, menu_items[i].label,
+                    (float)(mX + 14), iy, (float)(MENU_W - 24), (float)(MENU_ITEM_H - 2), 0, true, true);
+            }
+            RestoreDC(win_buf_dc, savedDC);
+        }
+
+        GdiFlush();
+        {
+            uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+            for (int row = 0; row < rh; ++row) {
+                for (int col = 0; col < rw; ++col) {
+                    uint8_t a = menuAlpha[static_cast<size_t>(row) * rw + col];
+                    uint32_t& dst = px[(ry0 + row) * w + (rx0 + col)];
+                    if (a == 255) dst |= 0xFF000000u;
+                    else if (a == 0) dst = 0;
+                    else if ((dst >> 24) == 0) {
+                        uint32_t sr = (((dst >> 16) & 0xFF) * a + 127) / 255;
+                        uint32_t sg = (((dst >> 8)  & 0xFF) * a + 127) / 255;
+                        uint32_t sb = (( dst        & 0xFF) * a + 127) / 255;
+                        dst = (static_cast<uint32_t>(a) << 24) | (sr << 16) | (sg << 8) | sb;
+                    }
+                }
+            }
+        }
     }
 
     void startInlineRename(const std::wstring& path) {
@@ -1504,7 +1777,12 @@ private:
                 if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
-            target_height = (float)(hdrH + auxH + viewH + 22);
+            int desiredH = hdrH + auxH + viewH + 22;
+            if (menu_open && !menu_items.empty()) {
+                int menuH = (int)menu_items.size() * MENU_ITEM_H + 12;
+                desiredH = std::max(desiredH, hdrH + menuH + 16);
+            }
+            target_height = (float)desiredH;
             if (!config->animations || !config->anim_height) {
                 current_height = target_height;
             } else if (std::abs(current_height - target_height) > 0.6f) {
@@ -1619,7 +1897,7 @@ private:
 
         float rightReserve = (config->show_settings_icon ? 52.0f : 20.0f);
         if (isChatMode()) rightReserve += 34.0f; // Attach image icon button
-        if (answer_open && config->chat_show_model) rightReserve += 130.0f;
+        if ((isChatMode() || answer_open) && config->chat_show_model) rightReserve += 185.0f;
         float availW = std::max(100.0f, (float)config->win_width - cursorX - rightReserve);
 
         auto lines = wrapInputLines(input_text, availW);
@@ -1932,14 +2210,24 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             rightAnchor = (float)attach_btn_rc_.left - 6.0f;
         }
 
+        model_pill_rc_ = { 0, 0, 0, 0 };
         float tagX = 0.0f, tagY = 0.0f, tagW = 0.0f, tagH = 22.0f;
-        bool drawModelTag = (!hideHdr && isAns && config->chat_show_model && !tCopy.empty());
+        std::wstring pillText;
+        bool drawModelTag = (!hideHdr && config->chat_show_model && (isChatMode() || (isAns && !tCopy.empty())));
         if (drawModelTag) {
-            float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, tCopy);
-            tagW = std::min(165.0f, std::round(mw) + 16.0f);
+            if (isAns && !tCopy.empty()) {
+                pillText = isChatMode() ? (tCopy + L" \u25BE") : tCopy;
+            } else {
+                pillText = formatModelPillLabel(config->gemini_model, config->gemini_thinking_level) + L" \u25BE";
+            }
+            float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, pillText);
+            tagW = std::min(210.0f, std::round(mw) + 18.0f);
             tagX = rightAnchor - tagW;
             tagY = hdrCenterY - tagH * 0.5f;
             rightAnchor = tagX - 8.0f;
+            if (isChatMode()) {
+                model_pill_rc_ = { (LONG)tagX, (LONG)tagY, (LONG)(tagX + tagW), (LONG)(tagY + tagH) };
+            }
         }
 
         float availW = std::max(100.0f, rightAnchor - cursorX);
@@ -2041,10 +2329,15 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         int mX = 0, mY = 0, mH = 0;
         if (menu_open && !menu_items.empty()) {
             mH = (int)menu_items.size() * MENU_ITEM_H + 12;
-            mX = w - MENU_W - pad - 4;
-            mY = isInputAtBottom() ? std::max(8, hdrTopY - mH - 8) : (hdrH + 8);
-            for (const auto& rr : row_rects) {
-                if (rr.result_idx == selected_idx) { mY = rr.rc.top; break; }
+            if (ai_picker_menu_ && model_pill_rc_.right > model_pill_rc_.left) {
+                mX = std::clamp((int)model_pill_rc_.right - MENU_W, pad, std::max(pad, w - MENU_W - pad));
+                mY = isInputAtBottom() ? (hdrTopY - mH - 6) : (hdrH + 6);
+            } else {
+                mX = w - MENU_W - pad - 4;
+                mY = isInputAtBottom() ? std::max(8, hdrTopY - mH - 8) : (hdrH + 8);
+                for (const auto& rr : row_rects) {
+                    if (rr.result_idx == selected_idx) { mY = rr.rc.top; break; }
+                }
             }
             mY = std::clamp(mY, 8, std::max(8, h - mH - 8));
             menu_box = { mX, mY, mX + MENU_W, mY + mH };
@@ -2399,7 +2692,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             if (!hideHdr) {
                 if (drawModelTag) {
-                    drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, tCopy,
+                    drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, pillText,
                         tagX + 4.0f, tagY, tagW - 8.0f, tagH, 1, true, true);
                 }
 
@@ -2459,7 +2752,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                                 ? L"Reply to quoted excerpt..."
                                 : (!attached_ai_images_.empty()
                                     ? L"Ask about image(s) or press Enter..."
-                                    : (isAns ? L"Ask a follow-up... (/img to generate)" : L"Ask anything, Ctrl+V image, or /img ..."));
+                                    : (isAns ? L"Ask a follow-up..." : L"Ask anything, or Ctrl+V image..."));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -2558,123 +2851,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         if (!isAns) {
             float_bar_visible_ = false;
             if (menu_open && !menu_items.empty()) {
-                // 1. Dim the palette surface & underlying text
-                {
-                    Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
-                    Gdiplus::Graphics g(&canvas);
-                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    Gdiplus::GraphicsPath bgPath;
-                    addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
-                    g.SetClip(&bgPath);
-                    Gdiplus::SolidBrush dimBr(Gdiplus::Color(95, 0, 0, 0));
-                    g.FillRectangle(&dimBr, 0, 0, w, h);
-                }
-
-                // 2. Apply user palette opacity behind the menu so the menu card stays 100% solid opaque
-                GdiFlush();
-                uint32_t winAlpha = static_cast<uint32_t>(std::clamp((int)std::round(current_alpha), 0, 255));
-                if (winAlpha < 255) {
-                    uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
-                    for (size_t i = 0; i < totalPx; ++i) {
-                        uint32_t p = px[i];
-                        if (p == 0) continue;
-                        uint32_t a = ((p >> 24) & 0xFF) * winAlpha;
-                        uint32_t r = ((p >> 16) & 0xFF) * winAlpha;
-                        uint32_t g = ((p >> 8)  & 0xFF) * winAlpha;
-                        uint32_t b = ( p        & 0xFF) * winAlpha;
-                        px[i] = (((a + 127) / 255) << 24) |
-                                (((r + 127) / 255) << 16) |
-                                (((g + 127) / 255) << 8)  |
-                                 ((b + 127) / 255);
-                    }
-                }
-
-                // 3. Draw 100% solid opaque context menu card, shadow, active highlight & border on top
-                {
-                    Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
-                    Gdiplus::Graphics g(&canvas);
-                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-
-                    Gdiplus::GraphicsPath bgPath;
-                    addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
-                    g.SetClip(&bgPath);
-
-                    float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
-
-                    Gdiplus::GraphicsPath shPath;
-                    addRoundedRect(shPath, (float)mX - 1.0f, (float)mY + 2.0f, (float)MENU_W + 2.0f, (float)mH + 2.0f, mRad + 1.0f);
-                    Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
-                    g.FillPath(&shBr, &shPath);
-
-                    Gdiplus::GraphicsPath mPath;
-                    addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
-                    COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
-                                            : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 16);
-                    Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
-                    g.FillPath(&mBg, &mPath);
-
-                    if (menu_idx >= 0 && menu_idx < (int)menu_items.size()) {
-                        float iy = (float)(mY + 6 + menu_idx * MENU_ITEM_H);
-                        Gdiplus::GraphicsPath hPath;
-                        addRoundedRect(hPath, (float)(mX + 6), iy, (float)(MENU_W - 12), (float)(MENU_ITEM_H - 2), 7.0f);
-                        COLORREF hiRowCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
-                        Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiRowCol, 255));
-                        g.FillPath(&hBg, &hPath);
-                    }
-
-                    Gdiplus::Pen mBorder(Gdiplus::Color(150, acR, acG, acB), 1.0f);
-                    g.DrawPath(&mBorder, &mPath);
-                }
-
-                // 4. Render ClearType menu text and restore opaque menu alpha
-                GdiFlush();
-                int rx0 = std::clamp(mX, 0, w);
-                int ry0 = std::clamp(mY, 0, h);
-                int rx1 = std::clamp(mX + MENU_W, 0, w);
-                int ry1 = std::clamp(mY + mH, 0, h);
-                int rw = std::max(0, rx1 - rx0);
-                int rh = std::max(0, ry1 - ry0);
-                std::vector<uint8_t> menuAlpha(static_cast<size_t>(rw) * static_cast<size_t>(rh), 255);
-                {
-                    const uint32_t* px = static_cast<const uint32_t*>(win_buf_bits);
-                    for (int row = 0; row < rh; ++row) {
-                        for (int col = 0; col < rw; ++col) {
-                            menuAlpha[static_cast<size_t>(row) * rw + col] =
-                                static_cast<uint8_t>(px[(ry0 + row) * w + (rx0 + col)] >> 24);
-                        }
-                    }
-                }
-
-                {
-                    int savedDC = SaveDC(win_buf_dc);
-                    SetBkMode(win_buf_dc, TRANSPARENT);
-                    for (int i = 0; i < (int)menu_items.size(); ++i) {
-                        float iy = (float)(mY + 6 + i * MENU_ITEM_H);
-                        drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, fgCol, menu_items[i].label,
-                            (float)(mX + 16), iy, (float)(MENU_W - 28), (float)(MENU_ITEM_H - 2), 0, true, true);
-                    }
-                    RestoreDC(win_buf_dc, savedDC);
-                }
-
-                GdiFlush();
-                {
-                    uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
-                    for (int row = 0; row < rh; ++row) {
-                        for (int col = 0; col < rw; ++col) {
-                            uint8_t a = menuAlpha[static_cast<size_t>(row) * rw + col];
-                            uint32_t& dst = px[(ry0 + row) * w + (rx0 + col)];
-                            if (a == 255) dst |= 0xFF000000u;
-                            else if (a == 0) dst = 0;
-                            else if ((dst >> 24) == 0) {
-                                uint32_t sr = (((dst >> 16) & 0xFF) * a + 127) / 255;
-                                uint32_t sg = (((dst >> 8)  & 0xFF) * a + 127) / 255;
-                                uint32_t sb = (( dst        & 0xFF) * a + 127) / 255;
-                                dst = (static_cast<uint32_t>(a) << 24) | (sr << 16) | (sg << 8) | sb;
-                            }
-                        }
-                    }
-                }
+                renderMenuOverlay(w, h, rad, mX, mY, mH, isLight, fgCol, acR, acG, acB);
             }
 
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
@@ -2716,7 +2893,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         // ==================== PASS D: FLOATING "COPY | REPLY" PILL & OUTER BORDER ====================
         float_bar_visible_ = false;
         float pillX = 0.0f, pillY = 0.0f, pillW = 132.0f, pillH = 28.0f;
-        if (hasChatSelection() && !selecting_chat_) {
+        if (hasChatSelection() && !selecting_chat_ && !menu_open) {
             RECT selRel{};
             if (md_layout.getSelectionViewportRect(chat_sel_anchor_, chat_sel_pos_, answer_scroll, selRel)) {
                 float centerX = (float)chatClipRc.left + (float)(selRel.left + selRel.right) * 0.5f;
@@ -2772,6 +2949,10 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     }
                 }
             }
+        }
+
+        if (menu_open && !menu_items.empty()) {
+            renderMenuOverlay(w, h, rad, mX, mY, mH, isLight, fgCol, acR, acG, acB);
         }
 
         {
@@ -2867,7 +3048,9 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
         case WM_ANSWER_READY:
             if (self->is_visible) {
-                self->clearChatSelection();
+                if (!self->selecting_chat_ && !self->hasChatSelection()) {
+                    self->clearChatSelection();
+                }
                 self->recalcTargetHeight();
                 self->presentLayered();
             } else if (self->preserved_chat_) {
@@ -3016,6 +3199,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             if (self->menu_open) {
                 if (wp == VK_ESCAPE || wp == VK_LEFT) {
                     self->menu_open = false;
+                    self->ai_picker_menu_ = false;
                     self->recalcTargetHeight();
                     self->presentLayered();
                     return 0;
@@ -3044,6 +3228,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             if (ctrl && wp == 'O' && self->isChatMode()) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (ctrl && wp == 'M' && self->isChatMode()) {
+                self->openAiModelPickerMenu();
+                return 0;
+            }
+            if (ctrl && wp == 'T' && self->isChatMode()) {
+                self->cycleAiThinkingLevel();
                 return 0;
             }
 
@@ -3351,6 +3543,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     self->executeMenuAction();
                 } else {
                     self->menu_open = false;
+                    self->ai_picker_menu_ = false;
                     self->recalcTargetHeight();
                     self->presentLayered();
                 }
@@ -3393,6 +3586,11 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
             if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->attach_btn_rc_, pt)) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && self->config->chat_show_model &&
+                PtInRect(&self->model_pill_rc_, pt)) {
+                self->openAiModelPickerMenu();
                 return 0;
             }
 
