@@ -550,26 +550,12 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static int rankGroqModel(const std::string& lowName) {
-        if (lowName.empty()) return -1;
-        static const char* kExcluded[] = {
-            "whisper", "orpheus", "prompt-guard", "safeguard", "guard",
-            "tts", "playai", "audio", "embed", "rerank", "compound"
-        };
-        for (const char* ex : kExcluded) {
-            if (lowName.find(ex) != std::string::npos) return -1;
-        }
-
-        int score = 100;
-        if (lowName.find("gpt-oss-120b") != std::string::npos) score += 320;
-        else if (lowName.find("qwen3.8-27b") != std::string::npos) score += 300;
-        else if (lowName.find("gpt-oss-20b") != std::string::npos) score += 280;
-        else if (lowName.find("llama-4-maverick") != std::string::npos) score += 240;
-        else if (lowName.find("llama-4-scout") != std::string::npos) score += 230;
-        else if (lowName.find("llama-3.3-70b") != std::string::npos) score += 210;
-        else if (lowName.find("llama-3.1-8b") != std::string::npos) score += 190;
-        else if (lowName.find("muse-spark") != std::string::npos) score = 20; // Gated: requires Console terms acceptance
-        else if (lowName.find("qwen") != std::string::npos || lowName.find("llama") != std::string::npos) score += 150;
-        return score;
+        // Strictly restrict to the 4 usable Chat Completions models in your Groq API account
+        if (lowName == "openai/gpt-oss-120b") return 420;
+        if (lowName == "qwen/qwen3.8-27b")    return 380;
+        if (lowName == "openai/gpt-oss-20b")  return 340;
+        if (lowName == "allam-2-7b")          return 260;
+        return -1;
     }
 
     static std::vector<std::wstring> fetchGeminiModelsSync(const std::wstring& apiKey) {
@@ -726,21 +712,14 @@ class QuickAnswerPlugin : public IPlugin {
                 addUnique(0, L"gemini-3.1-flash-lite");
                 addUnique(0, L"gemma-4-31b-it");
             } else {
-                bool userPickedMuse = (toLower(groqPrimary).find(L"muse-spark") != std::wstring::npos);
-                addUnique(1, groqPrimary);
-                for (const auto& m : AiModels::Registry::instance().getModels(1)) {
-                    // Never auto-failover onto gated Muse Spark unless the user explicitly selected it
-                    if (!userPickedMuse && toLower(m).find(L"muse-spark") != std::wstring::npos) continue;
-                    addUnique(1, m);
-                }
+                addUnique(1, AiModels::sanitizeGroqModel(groqPrimary));
                 if (hasImages) {
+                    // qwen/qwen3.8-27b is the vision-capable model in your Groq account
                     addUnique(1, L"qwen/qwen3.8-27b");
-                    addUnique(1, L"meta-llama/llama-4-scout-17b-16e-instruct");
                 } else {
-                    addUnique(1, L"openai/gpt-oss-120b");
-                    addUnique(1, L"qwen/qwen3.8-27b");
-                    addUnique(1, L"openai/gpt-oss-20b");
-                    addUnique(1, L"llama-3.3-70b-versatile");
+                    for (const auto& m : AiModels::allowedGroqChatModels()) {
+                        addUnique(1, m);
+                    }
                 }
             }
         };
@@ -760,9 +739,13 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<ModelTarget> cooling;
         for (size_t i = 0; i < ordered.size(); ++i) {
             const auto& t = ordered[i];
-            // Drop terms-gated / decommissioned models from fallback completely (unless user's sole primary)
             if (i > 0 && isModelBlockedForSession(t.provider, t.model)) continue;
-            if (isModelCoolingDown(t.provider, t.model)) cooling.push_back(t);
+            bool quotaExhausted = false;
+            if (t.provider == 1) {
+                auto q = AiModels::RateLimitTracker::instance().getSnapshot(t.model);
+                quotaExhausted = (q.is_rpd_limited || q.is_rpm_limited || q.retry_wait_sec > 0);
+            }
+            if (isModelCoolingDown(t.provider, t.model) || quotaExhausted) cooling.push_back(t);
             else healthy.push_back(t);
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
@@ -1221,10 +1204,10 @@ class QuickAnswerPlugin : public IPlugin {
             "Respond clearly using clean Markdown (bold, lists, headings, code blocks where helpful). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside table cells. Be direct and concise.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
-        // Smart character/token budget trimmer (~18K chars ≈ 4.5K tokens) to stay safely under Groq's 8K TPM cap
+        // Per-model character/token budget trimmer (6.5K chars for allam-2-7b's 4K context; 18K chars for 8K TPM models)
         size_t startIdx = list.size();
         size_t budgetChars = 0;
-        constexpr size_t kGroqHistoryCharBudget = 18000;
+        const size_t kGroqHistoryCharBudget = AiModels::getGroqLimits(model).max_history_chars;
         while (startIdx > 0) {
             size_t idx = startIdx - 1;
             size_t turnLen = list[idx].text.size() + 64;
@@ -1288,7 +1271,7 @@ class QuickAnswerPlugin : public IPlugin {
         const int primaryProvider = ctx_->config->ai_provider;
         const bool autoFailover = ctx_->config->ai_auto_failover;
         const std::wstring geminiPrimary = ctx_->config->gemini_model.empty() ? L"gemini-4-hydrogen" : ctx_->config->gemini_model;
-        const std::wstring groqPrimary   = ctx_->config->groq_model.empty() ? L"openai/gpt-oss-120b" : ctx_->config->groq_model;
+        const std::wstring groqPrimary   = AiModels::sanitizeGroqModel(ctx_->config->groq_model);
         const std::wstring thinkingLevel = ctx_->config->gemini_thinking_level.empty() ? L"low" : ctx_->config->gemini_thinking_level;
         const bool groqBrowserSearch = ctx_->config->groq_browser_search;
         const bool groqCodeExec      = ctx_->config->groq_code_exec;
@@ -1413,8 +1396,33 @@ class QuickAnswerPlugin : public IPlugin {
                 }
                 triedKeys.push_back(tKey);
 
-                // Actively track prompt sent to this model
+                // Pre-flight quota check for Groq: skip immediately if RPM/RPD limit is already reached and another model exists
+                if (target.provider == 1) {
+                    auto qs = AiModels::RateLimitTracker::instance().getSnapshot(target.model);
+                    bool hasMoreCandidates = (idx + 1 < candidates.size());
+                    if (qs.is_rpd_limited) {
+                        std::wstring waitTxt = AiModels::formatWaitDuration(qs.rpd_reset_sec);
+                        lastFailReason = AiModels::shortModelName(1, target.model) +
+                            L" (RPD " + std::to_wstring(qs.rpd_used) + L"/" + std::to_wstring(qs.rpd_limit) + L", resets " + waitTxt + L")";
+                        if (hasMoreCandidates) continue;
+                        showError(L"Daily Limit Reached", lastFailReason + L". Switch model or wait for UTC midnight reset.");
+                        return;
+                    }
+                    if (qs.is_rpm_limited) {
+                        std::wstring waitTxt = AiModels::formatWaitDuration(qs.rpm_reset_sec);
+                        lastFailReason = AiModels::shortModelName(1, target.model) +
+                            L" (RPM " + std::to_wstring(qs.rpm_used) + L"/" + std::to_wstring(qs.rpm_limit) + L", resets " + waitTxt + L")";
+                        if (hasMoreCandidates) continue;
+                        showError(L"Minute Limit Reached", lastFailReason + L". Try again in " + waitTxt + L".");
+                        return;
+                    }
+                }
+
+                // Actively track prompt sent & rolling RPM / daily RPD for this model
                 AiModels::UsageTracker::instance().recordPrompt(target.model, ctx_ ? ctx_->config : nullptr);
+                if (target.provider == 1) {
+                    AiModels::RateLimitTracker::instance().recordAttempt(target.model, ctx_ ? ctx_->config : nullptr);
+                }
 
                 const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
                 const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider, target.model)) ? 2 : 1;
@@ -1508,6 +1516,7 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     };
 
+                    HttpUtils::RateLimitHeaders rlHeaders{};
                     lastNetOk = HttpUtils::httpsStreamRequest(
                         L"POST", host, path, headers, body, 60,
                         [&](const char* data, size_t len) -> bool {
@@ -1519,8 +1528,18 @@ class QuickAnswerPlugin : public IPlugin {
                             }
                             return true;
                         },
-                        lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr
+                        lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr,
+                        (target.provider == 1) ? &rlHeaders : nullptr
                     );
+
+                    if (target.provider == 1 && lastNetOk && (rlHeaders.any() || lastStatus == 429)) {
+                        AiModels::RateLimitTracker::instance().updateFromServerHeaders(
+                            target.model,
+                            rlHeaders.limit_requests, rlHeaders.remaining_requests, rlHeaders.reset_requests_sec,
+                            rlHeaders.limit_tokens, rlHeaders.remaining_tokens, rlHeaders.reset_tokens_sec,
+                            retryAfterSec, lastStatus, ctx_ ? ctx_->config : nullptr
+                        );
+                    }
 
                     if (lastNetOk && lastStatus == 200) {
                         if (!sseBuf.empty()) processSseLine(sseBuf);
@@ -1689,6 +1708,7 @@ public:
         loadSessions();
         if (ctx_ && ctx_->config) {
             AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
+            AiModels::RateLimitTracker::instance().loadFromConfig(*ctx_->config);
             if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
             if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
             triggerBackgroundModelDiscovery(false);
@@ -1704,6 +1724,7 @@ public:
         }
         if (ctx_ && ctx_->config) {
             AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
+            AiModels::RateLimitTracker::instance().loadFromConfig(*ctx_->config);
             if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
             if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
             triggerBackgroundModelDiscovery(false);

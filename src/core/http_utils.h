@@ -32,6 +32,22 @@ namespace HttpUtils {
         return L"Network error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
     }
 
+    // Live server-returned rate-limit headers (Groq sends these on every 200 and 429 response)
+    struct RateLimitHeaders {
+        int limit_requests = -1;     // x-ratelimit-limit-requests (RPD)
+        int remaining_requests = -1; // x-ratelimit-remaining-requests (RPD remaining)
+        int reset_requests_sec = -1; // x-ratelimit-reset-requests
+        int limit_tokens = -1;       // x-ratelimit-limit-tokens (TPM)
+        int remaining_tokens = -1;   // x-ratelimit-remaining-tokens (TPM remaining)
+        int reset_tokens_sec = -1;   // x-ratelimit-reset-tokens
+        int retry_after_sec = 0;     // retry-after (on 429)
+
+        bool any() const {
+            return limit_requests >= 0 || remaining_requests >= 0 ||
+                   limit_tokens >= 0 || remaining_tokens >= 0 || retry_after_sec > 0;
+        }
+    };
+
     namespace detail {
         // Explicit WinHTTP option constants for compatibility across all Windows SDK / MinGW versions
         static constexpr DWORD kOptionRedirectPolicy      = 88;         // WINHTTP_OPTION_REDIRECT_POLICY
@@ -180,7 +196,42 @@ namespace HttpUtils {
             return L"";
         }
 
-        inline int queryRetryAfterSeconds(HINTERNET hRequest) {
+        inline int parseIntHeader(const std::wstring& s) {
+            std::wstring t = AppConfig::trim(s);
+            if (t.empty()) return -1;
+            bool anyDig = false;
+            int val = 0;
+            for (wchar_t c : t) {
+                if (c >= L'0' && c <= L'9') {
+                    anyDig = true;
+                    val = val * 10 + (c - L'0');
+                } else {
+                    break;
+                }
+            }
+            return anyDig ? val : -1;
+        }
+
+        inline void queryRateLimitHeaders(HINTERNET hRequest, RateLimitHeaders& out) {
+            out = RateLimitHeaders{};
+            out.limit_requests     = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-limit-requests"));
+            out.remaining_requests = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-remaining-requests"));
+            out.reset_requests_sec = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
+            out.limit_tokens       = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-limit-tokens"));
+            out.remaining_tokens   = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-remaining-tokens"));
+            out.reset_tokens_sec   = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
+
+            DWORD retrySec = 0;
+            DWORD sz = sizeof(retrySec);
+            if (WinHttpQueryHeaders(hRequest,
+                    WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX) && retrySec > 0) {
+                out.retry_after_sec = static_cast<int>(retrySec);
+            }
+        }
+
+        inline int queryRetryAfterSeconds(HINTERNET hRequest, const RateLimitHeaders* rl = nullptr) {
+            if (rl && rl->retry_after_sec > 0) return rl->retry_after_sec;
             DWORD retrySec = 0;
             DWORD sz = sizeof(retrySec);
             if (WinHttpQueryHeaders(hRequest,
@@ -188,9 +239,8 @@ namespace HttpUtils {
                     WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX) && retrySec > 0) {
                 return static_cast<int>(retrySec);
             }
-            // Fallback to Groq's x-ratelimit-reset-tokens / x-ratelimit-reset-requests headers
-            int tokReset = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
-            int reqReset = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
+            int tokReset = rl ? rl->reset_tokens_sec : parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
+            int reqReset = rl ? rl->reset_requests_sec : parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
             if (tokReset > 0 && reqReset > 0) return (tokReset < reqReset) ? tokReset : reqReset;
             return (tokReset > 0) ? tokReset : reqReset;
         }
@@ -207,7 +257,8 @@ namespace HttpUtils {
                                          DWORD& outStatus,
                                          int& outRetryAfterSec,
                                          std::wstring& outErr,
-                                         const std::atomic<bool>* cancelFlag = nullptr) {
+                                         const std::atomic<bool>* cancelFlag = nullptr,
+                                         RateLimitHeaders* outRateHeaders = nullptr) {
             std::wstring winHeaders;
             for (const auto& h : headersUtf8) {
                 winHeaders += AppConfig::fromUtf8(h) + L"\r\n";
@@ -284,8 +335,13 @@ namespace HttpUtils {
                     WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
 
+                    RateLimitHeaders rl{};
+                    if (outRateHeaders || outStatus == 429 || outStatus == 503) {
+                        queryRateLimitHeaders(hRequest, rl);
+                        if (outRateHeaders) *outRateHeaders = rl;
+                    }
                     if (outStatus == 429 || outStatus == 503) {
-                        outRetryAfterSec = queryRetryAfterSeconds(hRequest);
+                        outRetryAfterSec = queryRetryAfterSeconds(hRequest, &rl);
                     }
 
                     if (streamCallback && outStatus == 200) {
@@ -394,10 +450,11 @@ namespace HttpUtils {
                                    DWORD& outStatus,
                                    int& outRetryAfterSec,
                                    std::wstring& outErr,
-                                   const std::atomic<bool>* cancelFlag = nullptr) {
+                                   const std::atomic<bool>* cancelFlag = nullptr,
+                                   RateLimitHeaders* outRateHeaders = nullptr) {
         return detail::executeHttpsInternal(
             method, host, path, headersUtf8, bodyUtf8, receiveTimeoutSec,
-            false, onChunk, outErrorBody, outStatus, outRetryAfterSec, outErr, cancelFlag
+            false, onChunk, outErrorBody, outStatus, outRetryAfterSec, outErr, cancelFlag, outRateHeaders
         );
     }
 

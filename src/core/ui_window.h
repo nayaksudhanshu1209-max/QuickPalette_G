@@ -31,7 +31,7 @@ public:
     static constexpr int MENU_ITEM_H = 34;
     static constexpr int MENU_W = 236;
     static constexpr int AI_MENU_ITEM_H = 26;
-    static constexpr int AI_MENU_W = 212;
+    static constexpr int AI_MENU_W = 268;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
     static constexpr int TIMER_QUERY = 3;
@@ -1611,13 +1611,8 @@ private:
         for (const auto& m : live) addUnique(m);
 
         if (provider == 1) {
-            if (config && !config->groq_model.empty()) addUnique(config->groq_model);
-            if (out.empty()) {
-                addUnique(L"openai/gpt-oss-120b");
-                addUnique(L"qwen/qwen3.8-27b");
-                addUnique(L"openai/gpt-oss-20b");
-                addUnique(L"meta-models/muse-spark-open");
-            }
+            out.clear();
+            for (const auto& m : AiModels::allowedGroqChatModels()) addUnique(m);
         } else {
             if (config && !config->gemini_model.empty()) addUnique(config->gemini_model);
             if (out.empty()) {
@@ -1721,10 +1716,16 @@ private:
             std::wstring m = models[i];
             bool active = isActiveProv && (toLower(m) == curM);
             if (active) menu_idx = (int)i;
-            auto st = AiModels::UsageTracker::instance().getForModel(m);
             std::wstring lbl = (active ? L"\u2713 " : L"  ") + AiModels::shortModelName(provider, m);
-            if (st.prompts > 0 || st.responses > 0) {
-                lbl += L" (" + std::to_wstring(st.prompts) + L"/" + std::to_wstring(st.responses) + L")";
+            if (provider == 1) {
+                auto qs = AiModels::RateLimitTracker::instance().getSnapshot(m);
+                lbl += L" (" + std::to_wstring(qs.rpm_used) + L"/" + std::to_wstring(qs.rpm_limit) + L"m " +
+                       std::to_wstring(qs.rpd_used) + L"/" + std::to_wstring(qs.rpd_limit) + L"d)";
+            } else {
+                auto st = AiModels::UsageTracker::instance().getForModel(m);
+                if (st.prompts > 0 || st.responses > 0) {
+                    lbl += L" (" + std::to_wstring(st.prompts) + L"/" + std::to_wstring(st.responses) + L")";
+                }
             }
             menu_items.push_back({ lbl, [this, provider, m]() {
                 applyAiSelection(provider, m, config->gemini_thinking_level);
@@ -1742,23 +1743,33 @@ private:
         menu_idx = 0;
         ai_picker_menu_ = true;
 
-        auto all = AiModels::UsageTracker::instance().getAllSorted();
-        if (all.empty()) {
-            menu_items.push_back({ L"  No prompts tracked yet", [this]() { openAiModelPickerMenu(); } });
-        } else {
-            size_t limit = std::min<size_t>(all.size(), 6);
-            for (size_t i = 0; i < limit; ++i) {
-                std::wstring nm = AiModels::shortAnyModelName(all[i].first);
-                std::wstring lbl = L"  " + nm + L": " +
-                    std::to_wstring(all[i].second.prompts) + L"p / " +
-                    std::to_wstring(all[i].second.responses) + L"r";
-                menu_items.push_back({ lbl, [this]() { openAiUsageStatsMenu(); } });
-            }
-            menu_items.push_back({ L"  Reset Usage Stats", [this]() {
-                AiModels::UsageTracker::instance().clearAll(config);
-                openAiModelPickerMenu();
+        // Live Groq RPM / RPD / TPM tracker for your exact 4 Chat Completions models
+        for (const auto& m : AiModels::allowedGroqChatModels()) {
+            std::wstring line = L"  " + AiModels::RateLimitTracker::instance().formatModelStatusLine(m);
+            menu_items.push_back({ line, [this, m]() {
+                applyAiSelection(1, m, config->gemini_thinking_level);
             } });
         }
+
+        // Also show Gemini totals if used
+        auto all = AiModels::UsageTracker::instance().getAllSorted();
+        int gemShown = 0;
+        for (const auto& kv : all) {
+            if (AiModels::isAllowedGroqChatModel(kv.first)) continue;
+            if (gemShown >= 2) break;
+            std::wstring lbl = L"  " + AiModels::shortAnyModelName(kv.first) + L": " +
+                std::to_wstring(kv.second.prompts) + L"p / " +
+                std::to_wstring(kv.second.responses) + L"r";
+            menu_items.push_back({ lbl, [this]() { openAiUsageStatsMenu(); } });
+            gemShown++;
+        }
+
+        menu_items.push_back({ L"  Reset Quota & Stats", [this]() {
+            AiModels::UsageTracker::instance().clearAll(config);
+            AiModels::RateLimitTracker::instance().clearAll(config);
+            refreshActiveAiTitle();
+            openAiModelPickerMenu();
+        } });
         menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
         menu_open = !menu_items.empty();
         recalcTargetHeight();
@@ -1822,12 +1833,19 @@ private:
             });
         }
 
-        // 5. Active model live prompt/response counter + full breakdown
-        auto st = AiModels::UsageTracker::instance().getForModel(curModel);
-        menu_items.push_back({
-            L"Stats: " + std::to_wstring(st.prompts) + L"p / " + std::to_wstring(st.responses) + L"r \u25B8",
-            [this]() { openAiUsageStatsMenu(); }
-        });
+        // 5. Active live RPM / RPD / TPM tracker + full breakdown
+        if (prov == 1) {
+            menu_items.push_back({
+                L"Quota: " + AiModels::RateLimitTracker::instance().formatPillQuota(curModel) + L" \u25B8",
+                [this]() { openAiUsageStatsMenu(); }
+            });
+        } else {
+            auto st = AiModels::UsageTracker::instance().getForModel(curModel);
+            menu_items.push_back({
+                L"Quota / Stats: " + std::to_wstring(st.prompts) + L"p / " + std::to_wstring(st.responses) + L"r \u25B8",
+                [this]() { openAiUsageStatsMenu(); }
+            });
+        }
 
         menu_open = !menu_items.empty();
         recalcTargetHeight();
@@ -2239,7 +2257,7 @@ private:
 
         float rightReserve = (config->show_settings_icon ? 52.0f : 20.0f);
         if (isChatMode()) rightReserve += 34.0f; // Attach image icon button
-        if ((isChatMode() || answer_open) && config->chat_show_model) rightReserve += 190.0f;
+        if ((isChatMode() || answer_open) && config->chat_show_model) rightReserve += 250.0f;
         float availW = std::max(100.0f, (float)config->win_width - cursorX - rightReserve);
 
         auto lines = wrapInputLines(input_text, availW);
@@ -2569,7 +2587,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 ) + L" \u25BE";
             }
             float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, pillText);
-            tagW = std::min(215.0f, std::round(mw) + 18.0f);
+            tagW = std::min(285.0f, std::round(mw) + 18.0f);
             tagX = rightAnchor - tagW;
             tagY = hdrCenterY - tagH * 0.5f;
             rightAnchor = tagX - 8.0f;

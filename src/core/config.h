@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <mutex>
 
 struct BangDef {
@@ -38,6 +39,8 @@ struct ModelUsageEntry {
     int prompts = 0;
     int responses = 0;
     long long last_used = 0;
+    int day_utc = 0;   // YYYYMMDD UTC date for daily RPD tracking
+    int day_reqs = 0;  // Requests sent on day_utc
 };
 
 struct ThemePreset {
@@ -648,23 +651,39 @@ struct AppConfig {
                     if (e.count > 0) frecency[key] = e;
                 }
             } else if (section == L"ModelUsage") {
-                size_t c1 = val.find(L',');
-                if (c1 != std::wstring::npos && !key.empty()) {
-                    size_t c2 = val.find(L',', c1 + 1);
-                    ModelUsageEntry u;
-                    u.prompts = std::max(0, _wtoi(val.substr(0, c1).c_str()));
-                    if (c2 != std::wstring::npos) {
-                        u.responses = std::max(0, _wtoi(val.substr(c1 + 1, c2 - c1 - 1).c_str()));
-                        u.last_used = _wtoi64(val.substr(c2 + 1).c_str());
-                    } else {
-                        u.responses = std::max(0, _wtoi(val.substr(c1 + 1).c_str()));
+                if (!key.empty() && !val.empty()) {
+                    std::vector<std::wstring> parts;
+                    size_t st = 0;
+                    while (st <= val.size()) {
+                        size_t cm = val.find(L',', st);
+                        parts.push_back(cm == std::wstring::npos ? val.substr(st) : val.substr(st, cm - st));
+                        if (cm == std::wstring::npos) break;
+                        st = cm + 1;
                     }
-                    if (u.prompts > 0 || u.responses > 0) model_usage[key] = u;
+                    if (parts.size() >= 2) {
+                        ModelUsageEntry u;
+                        u.prompts   = std::max(0, _wtoi(parts[0].c_str()));
+                        u.responses = std::max(0, _wtoi(parts[1].c_str()));
+                        if (parts.size() >= 3) u.last_used = _wtoi64(parts[2].c_str());
+                        if (parts.size() >= 4) u.day_utc   = std::max(0, _wtoi(parts[3].c_str()));
+                        if (parts.size() >= 5) u.day_reqs  = std::max(0, _wtoi(parts[4].c_str()));
+                        if (u.prompts > 0 || u.responses > 0 || u.day_reqs > 0) model_usage[key] = u;
+                    }
                 }
             }
         }
 
         if (!sawDockSection) setDefaultDock();
+
+        // Enforce strict allowed Groq Chat Completions models (openai/gpt-oss-120b, qwen/qwen3.8-27b, openai/gpt-oss-20b, allam-2-7b)
+        {
+            std::wstring gm = groq_model;
+            for (auto& c : gm) c = static_cast<wchar_t>(towlower(c));
+            if (gm != L"openai/gpt-oss-120b" && gm != L"qwen/qwen3.8-27b" &&
+                gm != L"openai/gpt-oss-20b" && gm != L"allam-2-7b") {
+                groq_model = L"openai/gpt-oss-120b";
+            }
+        }
     }
 
     void save() const {
@@ -796,7 +815,8 @@ struct AppConfig {
             f << toUtf8(k) << "=" << e.count << "," << e.last_used << "\n";
         f << "\n[ModelUsage]\n";
         for (const auto& [k, u] : model_usage)
-            f << toUtf8(k) << "=" << u.prompts << "," << u.responses << "," << u.last_used << "\n";
+            f << toUtf8(k) << "=" << u.prompts << "," << u.responses << "," << u.last_used
+              << "," << u.day_utc << "," << u.day_reqs << "\n";
     }
 
     bool parseHotkey(UINT& mods, UINT& vk) const {
@@ -825,52 +845,85 @@ namespace AiModels {
         return s;
     }
 
+    struct ModelQuotaLimits {
+        int rpm = 10;
+        int rpd = 100;
+        int tpm = 8000;
+        int tpd = 200000;
+        size_t max_history_chars = 18000;
+    };
+
+    // Exact usable Chat Completions models available in your Groq API account (strictly excluding classifiers/STT/TTS/gated models)
+    inline const std::vector<std::wstring>& allowedGroqChatModels() {
+        static const std::vector<std::wstring> kModels = {
+            L"openai/gpt-oss-120b",
+            L"qwen/qwen3.8-27b",
+            L"openai/gpt-oss-20b",
+            L"allam-2-7b"
+        };
+        return kModels;
+    }
+
+    inline bool isAllowedGroqChatModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(AppConfig::trim(model));
+        for (const auto& m : allowedGroqChatModels()) {
+            if (low == m) return true;
+        }
+        return false;
+    }
+
+    inline std::wstring sanitizeGroqModel(const std::wstring& model) {
+        std::wstring low = lowerCopy(AppConfig::trim(model));
+        for (const auto& m : allowedGroqChatModels()) {
+            if (low == m) return m;
+        }
+        return L"openai/gpt-oss-120b";
+    }
+
+    inline ModelQuotaLimits getGroqLimits(const std::wstring& model) {
+        std::wstring low = lowerCopy(AppConfig::trim(model));
+        if (low == L"allam-2-7b") {
+            // 10 RPM, 100 RPD, 6K TPM, 500K TPD, 4,096 context window
+            return { 10, 100, 6000, 500000, 6500 };
+        }
+        // openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b: 10 RPM, 100 RPD, 8K TPM, 200K TPD
+        return { 10, 100, 8000, 200000, 18000 };
+    }
+
     inline bool isGemmaModel(const std::wstring& model) {
         return lowerCopy(model).rfind(L"gemma-", 0) == 0;
     }
 
     inline bool isGroqToolModel(const std::wstring& model) {
         std::wstring low = lowerCopy(model);
-        return (low.find(L"gpt-oss") != std::wstring::npos);
+        return (low == L"openai/gpt-oss-120b" || low == L"openai/gpt-oss-20b");
     }
 
     inline bool isGroqVisionModel(const std::wstring& model) {
         std::wstring low = lowerCopy(model);
-        return (low.find(L"qwen3.8") != std::wstring::npos ||
-                low.find(L"muse-spark") != std::wstring::npos ||
-                low.find(L"llama-4") != std::wstring::npos ||
-                low.find(L"vision") != std::wstring::npos);
+        return (low == L"qwen/qwen3.8-27b");
     }
 
     inline size_t maxImagesForGroqModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        if (low.find(L"qwen3.8") != std::wstring::npos) return 3;
-        if (isGroqVisionModel(model)) return 5;
+        if (isGroqVisionModel(model)) return 3;
         return 0;
     }
 
     inline bool isGroqReasoningModel(const std::wstring& model) {
         std::wstring low = lowerCopy(model);
-        return (low.find(L"gpt-oss") != std::wstring::npos ||
-                low.find(L"qwen3") != std::wstring::npos ||
-                low.find(L"muse-spark") != std::wstring::npos ||
-                low.find(L"deepseek-r1") != std::wstring::npos ||
-                low.find(L"qwq") != std::wstring::npos);
+        return (low == L"openai/gpt-oss-120b" || low == L"openai/gpt-oss-20b" || low == L"qwen/qwen3.8-27b");
     }
 
     inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
         std::wstring low = lowerCopy(model);
         if (provider == 1) { // Groq
-            if (low.find(L"muse-spark") != std::wstring::npos) {
-                return { L"low", L"medium", L"high", L"xhigh" };
-            }
-            if (low.find(L"qwen3") != std::wstring::npos) {
+            if (low == L"qwen/qwen3.8-27b") {
                 return { L"minimal", L"low", L"medium", L"high" }; // minimal maps to "none" on Groq Qwen3
             }
-            if (low.find(L"gpt-oss") != std::wstring::npos) {
+            if (low == L"openai/gpt-oss-120b" || low == L"openai/gpt-oss-20b") {
                 return { L"low", L"medium", L"high" };
             }
-            return {};
+            return {}; // allam-2-7b does not use reasoning_effort
         }
 
         // Gemini
@@ -918,20 +971,341 @@ namespace AiModels {
         return model;
     }
 
+    inline std::wstring shortAnyModelName(const std::wstring& model) {
+        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) return model.substr(7);
+        size_t slash = model.find(L'/');
+        if (slash != std::wstring::npos && slash + 1 < model.size()) return model.substr(slash + 1);
+        return model;
+    }
+
     inline std::wstring shortThinkingTag(const std::wstring& level) {
         if (level == L"minimal" || level == L"none") return L"min";
         if (level == L"medium") return L"med";
         return level;
     }
 
+    inline int currentUtcDayInt() {
+        std::time_t now = std::time(nullptr);
+        std::tm utcTm{};
+        gmtime_s(&utcTm, &now);
+        return (utcTm.tm_year + 1900) * 10000 + (utcTm.tm_mon + 1) * 100 + utcTm.tm_mday;
+    }
+
+    inline int secondsUntilUtcMidnight() {
+        std::time_t now = std::time(nullptr);
+        std::tm utcTm{};
+        gmtime_s(&utcTm, &now);
+        int elapsed = utcTm.tm_hour * 3600 + utcTm.tm_min * 60 + utcTm.tm_sec;
+        return std::max(1, 86400 - elapsed);
+    }
+
+    inline std::wstring formatWaitDuration(int sec) {
+        if (sec <= 0) return L"0s";
+        if (sec < 60) return std::to_wstring(sec) + L"s";
+        int mins = sec / 60;
+        int remS = sec % 60;
+        if (mins < 60) {
+            return (remS > 0) ? (std::to_wstring(mins) + L"m" + std::to_wstring(remS) + L"s")
+                              : (std::to_wstring(mins) + L"m");
+        }
+        int hrs = mins / 60;
+        int remM = mins % 60;
+        return (remM > 0) ? (std::to_wstring(hrs) + L"h" + std::to_wstring(remM) + L"m")
+                          : (std::to_wstring(hrs) + L"h");
+    }
+
+    inline std::wstring formatCompactTokens(int tok) {
+        if (tok < 0) return L"?";
+        if (tok >= 1000) {
+            int tenths = (tok + 50) / 100;
+            int whole = tenths / 10;
+            int frac = tenths % 10;
+            if (frac == 0) return std::to_wstring(whole) + L"K";
+            return std::to_wstring(whole) + L"." + std::to_wstring(frac) + L"K";
+        }
+        return std::to_wstring(tok);
+    }
+
+    // ==================== LIVE ACTIVE RPM / RPD / TPM QUOTA TRACKER ====================
+    struct QuotaSnapshot {
+        int rpm_used = 0;
+        int rpm_limit = 10;
+        int rpm_reset_sec = 0;
+
+        int rpd_used = 0;
+        int rpd_limit = 100;
+        int rpd_reset_sec = 0;
+
+        int tpm_remaining = -1; // -1 = unknown until first Groq response header arrives
+        int tpm_limit = 8000;
+        int tpm_reset_sec = 0;
+        int tpd_limit = 200000;
+
+        int retry_wait_sec = 0;
+        bool is_rpm_limited = false;
+        bool is_rpd_limited = false;
+        bool is_tpm_limited = false;
+    };
+
+    class RateLimitTracker {
+        struct ModelState {
+            std::deque<long long> minute_stamps; // Epoch seconds of requests in sliding 60s window
+            int day_utc = 0;
+            int day_used = 0;
+            int server_rpd_limit = -1;
+            long long server_rpd_reset_at = 0;
+            int server_tpm_limit = -1;
+            int server_tpm_remaining = -1;
+            long long server_tpm_reset_at = 0;
+            long long blocked_until = 0;
+        };
+
+        std::mutex mtx_;
+        std::map<std::wstring, ModelState> states_;
+
+        static std::wstring normKey(const std::wstring& model) {
+            return lowerCopy(AppConfig::trim(model));
+        }
+
+        static void pruneWindow(ModelState& st, long long nowSec, int todayUtc) {
+            while (!st.minute_stamps.empty() && (nowSec - st.minute_stamps.front()) >= 60) {
+                st.minute_stamps.pop_front();
+            }
+            if (st.day_utc != todayUtc) {
+                st.day_utc = todayUtc;
+                st.day_used = 0;
+                st.server_rpd_reset_at = 0;
+            }
+            if (st.server_tpm_reset_at > 0 && nowSec >= st.server_tpm_reset_at) {
+                st.server_tpm_remaining = st.server_tpm_limit;
+                st.server_tpm_reset_at = 0;
+            }
+            if (st.blocked_until > 0 && nowSec >= st.blocked_until) {
+                st.blocked_until = 0;
+            }
+        }
+
+    public:
+        static RateLimitTracker& instance() {
+            static RateLimitTracker t;
+            return t;
+        }
+
+        void loadFromConfig(const AppConfig& cfg) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            int today = currentUtcDayInt();
+            for (const auto& [k, u] : cfg.model_usage) {
+                auto& st = states_[normKey(k)];
+                if (u.day_utc == today) {
+                    st.day_utc = today;
+                    st.day_used = std::max(st.day_used, u.day_reqs);
+                } else {
+                    st.day_utc = today;
+                    st.day_used = 0;
+                }
+            }
+        }
+
+        void syncToConfig(AppConfig& cfg) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            int today = currentUtcDayInt();
+            long long nowSec = static_cast<long long>(std::time(nullptr));
+            for (auto& [k, st] : states_) {
+                pruneWindow(st, nowSec, today);
+                if (st.day_used > 0) {
+                    auto& u = cfg.model_usage[k];
+                    u.day_utc = today;
+                    u.day_reqs = st.day_used;
+                }
+            }
+        }
+
+        void recordAttempt(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
+            std::wstring key = normKey(model);
+            if (key.empty()) return;
+            long long nowSec = static_cast<long long>(std::time(nullptr));
+            int today = currentUtcDayInt();
+
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto& st = states_[key];
+            pruneWindow(st, nowSec, today);
+            st.minute_stamps.push_back(nowSec);
+            st.day_used++;
+            if (cfgToPersist) {
+                auto& u = cfgToPersist->model_usage[key];
+                u.day_utc = today;
+                u.day_reqs = st.day_used;
+                cfgToPersist->save();
+            }
+        }
+
+        // Syncs authoritative Groq x-ratelimit-* headers returned on 200 or 429 responses
+        void updateFromServerHeaders(const std::wstring& model,
+                                     int limitReq, int remReq, int resetReqSec,
+                                     int limitTok, int remTok, int resetTokSec,
+                                     int retryAfterSec, DWORD statusCode,
+                                     AppConfig* cfgToPersist = nullptr) {
+            std::wstring key = normKey(model);
+            if (key.empty()) return;
+            long long nowSec = static_cast<long long>(std::time(nullptr));
+            int today = currentUtcDayInt();
+
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto& st = states_[key];
+            pruneWindow(st, nowSec, today);
+
+            bool dirtyDay = false;
+            if (limitReq > 0) st.server_rpd_limit = limitReq;
+            if (remReq >= 0) {
+                int effLim = (st.server_rpd_limit > 0) ? st.server_rpd_limit : getGroqLimits(model).rpd;
+                int srvUsed = std::clamp(effLim - remReq, 0, effLim);
+                if (srvUsed != st.day_used) {
+                    st.day_used = srvUsed;
+                    dirtyDay = true;
+                }
+            }
+            if (resetReqSec > 0) st.server_rpd_reset_at = nowSec + resetReqSec;
+
+            if (limitTok > 0) st.server_tpm_limit = limitTok;
+            if (remTok >= 0) st.server_tpm_remaining = remTok;
+            if (resetTokSec > 0) st.server_tpm_reset_at = nowSec + resetTokSec;
+
+            if (statusCode == 429) {
+                int waitSec = retryAfterSec;
+                if (waitSec <= 0 && resetTokSec > 0) waitSec = resetTokSec;
+                if (waitSec <= 0) waitSec = 15;
+                st.blocked_until = std::max(st.blocked_until, nowSec + waitSec);
+            }
+
+            if (dirtyDay && cfgToPersist) {
+                auto& u = cfgToPersist->model_usage[key];
+                u.day_utc = today;
+                u.day_reqs = st.day_used;
+                cfgToPersist->save();
+            }
+        }
+
+        QuotaSnapshot getSnapshot(const std::wstring& model) {
+            QuotaSnapshot snap;
+            ModelQuotaLimits base = getGroqLimits(model);
+            snap.rpm_limit = base.rpm;
+            snap.rpd_limit = base.rpd;
+            snap.tpm_limit = base.tpm;
+            snap.tpd_limit = base.tpd;
+
+            std::wstring key = normKey(model);
+            long long nowSec = static_cast<long long>(std::time(nullptr));
+            int today = currentUtcDayInt();
+
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto it = states_.find(key);
+            if (it != states_.end()) {
+                auto& st = it->second;
+                pruneWindow(st, nowSec, today);
+
+                snap.rpm_used = static_cast<int>(st.minute_stamps.size());
+                if (!st.minute_stamps.empty()) {
+                    snap.rpm_reset_sec = std::max(1, static_cast<int>(60 - (nowSec - st.minute_stamps.front())));
+                }
+                if (st.server_rpd_limit > 0) snap.rpd_limit = st.server_rpd_limit;
+                snap.rpd_used = std::clamp(st.day_used, 0, snap.rpd_limit);
+                snap.rpd_reset_sec = (st.server_rpd_reset_at > nowSec)
+                    ? static_cast<int>(st.server_rpd_reset_at - nowSec)
+                    : secondsUntilUtcMidnight();
+
+                if (st.server_tpm_limit > 0) snap.tpm_limit = st.server_tpm_limit;
+                snap.tpm_remaining = st.server_tpm_remaining;
+                if (st.server_tpm_reset_at > nowSec) {
+                    snap.tpm_reset_sec = static_cast<int>(st.server_tpm_reset_at - nowSec);
+                }
+                if (st.blocked_until > nowSec) {
+                    snap.retry_wait_sec = static_cast<int>(st.blocked_until - nowSec);
+                }
+            } else {
+                snap.rpd_reset_sec = secondsUntilUtcMidnight();
+            }
+
+            snap.is_rpm_limited = (snap.rpm_used >= snap.rpm_limit);
+            snap.is_rpd_limited = (snap.rpd_used >= snap.rpd_limit);
+            snap.is_tpm_limited = (snap.tpm_remaining >= 0 && snap.tpm_remaining < 250 && snap.tpm_reset_sec > 0);
+            return snap;
+        }
+
+        std::wstring formatPillQuota(const std::wstring& model) {
+            QuotaSnapshot q = getSnapshot(model);
+            if (q.is_rpd_limited) {
+                return L"RPD " + std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) +
+                       L" (" + formatWaitDuration(q.rpd_reset_sec) + L")";
+            }
+            if (q.is_rpm_limited) {
+                return L"RPM " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) +
+                       L" (" + formatWaitDuration(q.rpm_reset_sec) + L")";
+            }
+            if (q.retry_wait_sec > 0) {
+                return L"WAIT " + formatWaitDuration(q.retry_wait_sec);
+            }
+            return std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m " +
+                   std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
+        }
+
+        std::wstring formatModelStatusLine(const std::wstring& model) {
+            QuotaSnapshot q = getSnapshot(model);
+            std::wstring out = shortModelName(1, model) + L": " +
+                std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m \u00B7 " +
+                std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
+            if (q.is_rpd_limited) {
+                out += L" [RPD " + formatWaitDuration(q.rpd_reset_sec) + L"]";
+            } else if (q.is_rpm_limited) {
+                out += L" [RPM " + formatWaitDuration(q.rpm_reset_sec) + L"]";
+            } else if (q.retry_wait_sec > 0) {
+                out += L" [Wait " + formatWaitDuration(q.retry_wait_sec) + L"]";
+            } else if (q.tpm_remaining >= 0) {
+                out += L" \u00B7 " + formatCompactTokens(q.tpm_remaining) + L"/" + formatCompactTokens(q.tpm_limit);
+            }
+            return out;
+        }
+
+        std::wstring formatAllGroqSummary() {
+            std::wstring out = L"Groq Quota: ";
+            const auto& list = allowedGroqChatModels();
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i > 0) out += L"  |  ";
+                QuotaSnapshot q = getSnapshot(list[i]);
+                std::wstring nm = shortModelName(1, list[i]);
+                if (nm == L"gpt-oss-120b") nm = L"120b";
+                else if (nm == L"gpt-oss-20b") nm = L"20b";
+                else if (nm == L"qwen3.8-27b") nm = L"qwen27b";
+                else if (nm == L"allam-2-7b") nm = L"allam7b";
+                out += nm + L" " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m " +
+                       std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
+            }
+            return out;
+        }
+
+        void clearAll(AppConfig* cfgToPersist = nullptr) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            states_.clear();
+            if (cfgToPersist) {
+                for (auto& [k, u] : cfgToPersist->model_usage) {
+                    u.day_reqs = 0;
+                    u.day_utc = currentUtcDayInt();
+                }
+                cfgToPersist->save();
+            }
+        }
+    };
+
     inline std::wstring formatModelPillLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
         std::wstring m = model.empty()
             ? (provider == 1 ? L"openai/gpt-oss-120b" : L"gemini-4-hydrogen")
-            : model;
+            : (provider == 1 ? sanitizeGroqModel(model) : model);
         std::wstring name = shortModelName(provider, m);
         std::wstring eff = clampThinkingLevel(provider, m, requestedLevel);
-        if (eff == L"off") return name;
-        return name + L" \u00B7 " + shortThinkingTag(eff);
+        std::wstring base = (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
+        if (provider == 1) {
+            base += L" \u00B7 " + RateLimitTracker::instance().formatPillQuota(m);
+        }
+        return base;
     }
 
     // Thread-safe shared cache of auto-fetched live models across Settings GUI, QuickAnswer, and PaletteWindow
@@ -954,9 +1328,14 @@ namespace AiModels {
         }
 
         void setGroqModels(const std::vector<std::wstring>& list) {
+            std::vector<std::wstring> filtered;
+            for (const auto& m : list) {
+                if (isAllowedGroqChatModel(m)) filtered.push_back(sanitizeGroqModel(m));
+            }
+            if (filtered.empty()) filtered = allowedGroqChatModels();
             std::lock_guard<std::mutex> lock(mtx_);
-            groq_ = list;
-            groq_loaded_ = !list.empty();
+            groq_ = std::move(filtered);
+            groq_loaded_ = true;
         }
 
         void clearProvider(int provider) {
@@ -980,11 +1359,14 @@ namespace AiModels {
 
         std::vector<std::wstring> getModels(int provider) {
             std::lock_guard<std::mutex> lock(mtx_);
-            return (provider == 1) ? groq_ : gemini_;
+            if (provider == 1) {
+                return groq_.empty() ? allowedGroqChatModels() : groq_;
+            }
+            return gemini_;
         }
     };
 
-// Thread-safe active tracker for per-model prompts sent & responses generated
+    // Thread-safe active tracker for per-model prompts sent & responses generated
     class UsageTracker {
         std::mutex mtx_;
         std::map<std::wstring, ModelUsageEntry> stats_;
@@ -1005,36 +1387,43 @@ namespace AiModels {
 
         void syncToConfig(AppConfig& cfg) {
             std::lock_guard<std::mutex> lock(mtx_);
-            cfg.model_usage = stats_;
+            for (const auto& [k, u] : stats_) {
+                auto& dst = cfg.model_usage[k];
+                dst.prompts = u.prompts;
+                dst.responses = u.responses;
+                dst.last_used = u.last_used;
+            }
         }
 
         void recordPrompt(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
             std::wstring key = normalizeKey(model);
             if (key.empty()) return;
-            {
-                std::lock_guard<std::mutex> lock(mtx_);
-                auto& e = stats_[key];
-                e.prompts++;
-                e.last_used = static_cast<long long>(std::time(nullptr));
-                if (cfgToPersist) {
-                    cfgToPersist->model_usage = stats_;
-                    cfgToPersist->save();
-                }
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto& e = stats_[key];
+            e.prompts++;
+            e.last_used = static_cast<long long>(std::time(nullptr));
+            if (cfgToPersist) {
+                auto& dst = cfgToPersist->model_usage[key];
+                dst.prompts = e.prompts;
+                dst.responses = e.responses;
+                dst.last_used = e.last_used;
+                cfgToPersist->save();
             }
         }
 
         void recordResponse(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
             std::wstring key = normalizeKey(model);
             if (key.empty()) return;
-            {
-                std::lock_guard<std::mutex> lock(mtx_);
-                auto& e = stats_[key];
-                e.responses++;
-                e.last_used = static_cast<long long>(std::time(nullptr));
-                if (cfgToPersist) {
-                    cfgToPersist->model_usage = stats_;
-                    cfgToPersist->save();
-                }
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto& e = stats_[key];
+            e.responses++;
+            e.last_used = static_cast<long long>(std::time(nullptr));
+            if (cfgToPersist) {
+                auto& dst = cfgToPersist->model_usage[key];
+                dst.prompts = e.prompts;
+                dst.responses = e.responses;
+                dst.last_used = e.last_used;
+                cfgToPersist->save();
             }
         }
 
@@ -1074,12 +1463,4 @@ namespace AiModels {
         }
     };
 
-    inline std::wstring shortAnyModelName(const std::wstring& model) {
-        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) return model.substr(7);
-        size_t slash = model.find(L'/');
-        if (slash != std::wstring::npos && slash + 1 < model.size()) return model.substr(slash + 1);
-        return model;
-    }
-
 } // namespace AiModels
-

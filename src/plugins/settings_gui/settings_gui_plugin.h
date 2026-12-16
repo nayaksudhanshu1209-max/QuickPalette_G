@@ -410,26 +410,15 @@ private:
             if (q2 == std::string::npos) continue;
 
             std::string idUtf8 = obj.substr(q1 + 1, q2 - q1 - 1);
-            std::string low = toLowerAscii(idUtf8);
-            static const char* kExcluded[] = {
-                "whisper", "orpheus", "prompt-guard", "safeguard", "guard",
-                "tts", "playai", "audio", "embed", "rerank", "compound"
-            };
-            bool excluded = false;
-            for (const char* ex : kExcluded) {
-                if (low.find(ex) != std::string::npos) { excluded = true; break; }
-            }
-            if (excluded) continue;
-
             std::wstring id = AppConfig::fromUtf8(idUtf8);
+            if (!AiModels::isAllowedGroqChatModel(id)) continue;
+            id = AiModels::sanitizeGroqModel(id);
             if (!id.empty() && seen.insert(id).second) {
                 int sc = 100;
-                if (low.find("gpt-oss-120b") != std::string::npos) sc = 360;
-                else if (low.find("qwen3.8-27b") != std::string::npos) sc = 340;
-                else if (low.find("gpt-oss-20b") != std::string::npos) sc = 320;
-                else if (low.find("muse-spark") != std::string::npos) sc = 280;
-                else if (low.find("llama-3.3-70b") != std::string::npos) sc = 240;
-                else if (low.find("llama-3.1-8b") != std::string::npos) sc = 220;
+                if (id == L"openai/gpt-oss-120b") sc = 400;
+                else if (id == L"qwen/qwen3.8-27b") sc = 360;
+                else if (id == L"openai/gpt-oss-20b") sc = 320;
+                else if (id == L"allam-2-7b") sc = 260;
                 ranked.push_back({ sc, id });
             }
         }
@@ -544,17 +533,7 @@ private:
     }
 
     static std::wstring formatUsageSummary() {
-        auto all = AiModels::UsageTracker::instance().getAllSorted();
-        if (all.empty()) return L"Usage: No prompts tracked yet";
-        std::wstring out = L"Usage: ";
-        size_t limit = std::min<size_t>(all.size(), 4);
-        for (size_t i = 0; i < limit; ++i) {
-            if (i > 0) out += L"  |  ";
-            out += AiModels::shortAnyModelName(all[i].first) + L" (" +
-                   std::to_wstring(all[i].second.prompts) + L"p/" +
-                   std::to_wstring(all[i].second.responses) + L"r)";
-        }
-        return out;
+        return AiModels::RateLimitTracker::instance().formatAllGroqSummary();
     }
 
     void refreshUsageLabel(HWND h) {
@@ -1188,12 +1167,10 @@ private:
             else if (!draft_.gemini_model.empty()) { SendMessageW(gCombo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str()); SendMessageW(gCombo, CB_SETCURSEL, 0, 0); }
         }
 
-        addCtrl(2, L"STATIC", L"Groq Model (Auto-Fetched):", 0, ix + 218, 234, 212, 16, 0);
-        HWND qCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, ix + 218, 252, 212, 200, IDC_GROQ_MODEL, L"Primary Groq model.", true);
+        addCtrl(2, L"STATIC", L"Groq Model (Your 4 Active Models):", 0, ix + 218, 234, 212, 16, 0);
+        HWND qCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 218, 252, 212, 200, IDC_GROQ_MODEL, L"Your 4 active Groq Chat Completions models (10 RPM / 100 RPD each).", true);
         {
-            auto cachedQ = AiModels::Registry::instance().getModels(1);
-            if (!cachedQ.empty()) populateComboWithModels(qCombo, cachedQ, draft_.groq_model);
-            else if (!draft_.groq_model.empty()) { SendMessageW(qCombo, CB_ADDSTRING, 0, (LPARAM)draft_.groq_model.c_str()); SendMessageW(qCombo, CB_SETCURSEL, 0, 0); }
+            populateComboWithModels(qCombo, AiModels::allowedGroqChatModels(), AiModels::sanitizeGroqModel(draft_.groq_model));
         }
 
         addCtrl(2, L"STATIC", L"Thinking Level:", 0, ix + 440, 234, iw - 440, 16, 0);
@@ -1404,7 +1381,7 @@ private:
         std::wstring newModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
         if (!newModel.empty()) draft_.gemini_model = newModel;
         std::wstring newGroqModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_GROQ_MODEL)));
-        if (!newGroqModel.empty()) draft_.groq_model = newGroqModel;
+        draft_.groq_model = AiModels::sanitizeGroqModel(newGroqModel.empty() ? draft_.groq_model : newGroqModel);
 
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
         if (thinkSel >= 0) draft_.gemini_thinking_level = thinkingLevelFromIndex(thinkSel);
@@ -1475,6 +1452,7 @@ private:
         draft_.url_habits = cfg->url_habits;
         draft_.frecency   = cfg->frecency;
         AiModels::UsageTracker::instance().syncToConfig(draft_);
+        AiModels::RateLimitTracker::instance().syncToConfig(draft_);
 
         *cfg = draft_;
         cfg->save();
@@ -1907,9 +1885,10 @@ private:
 
             case IDC_RESET_USAGE:
                 AiModels::UsageTracker::instance().clearAll(self->ctx_->config);
+                AiModels::RateLimitTracker::instance().clearAll(self->ctx_->config);
                 self->draft_.model_usage.clear();
                 self->refreshUsageLabel(h);
-                self->setStatus(h, L"Model usage counters reset.");
+                self->setStatus(h, L"Live RPM/RPD quota tracker & usage counters reset.");
                 break;
 
             case IDC_OPEN_HISTORY: {
