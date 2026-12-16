@@ -405,19 +405,64 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content, bool showReasoning) {
-        if (!showReasoning) {
-            return stripThinkTags(content);
+    // Strips OpenAI/Groq browser_search inline citation markers like 【1†L61-L63】 (UTF-8: E3 80 90 ... E2 80 A0 ... E3 80 91)
+    static std::string stripGroqCitations(const std::string& raw) {
+        static const std::string kOpen   = "\xE3\x80\x90"; // 【
+        static const std::string kClose  = "\xE3\x80\x91"; // 】
+        static const std::string kDagger = "\xE2\x80\xA0"; // †
+
+        std::string out;
+        out.reserve(raw.size());
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t open = raw.find(kOpen, pos);
+            if (open == std::string::npos) {
+                out.append(raw, pos, std::string::npos);
+                break;
+            }
+            out.append(raw, pos, open - pos);
+            size_t close = raw.find(kClose, open + kOpen.size());
+            if (close == std::string::npos) {
+                // Incomplete citation tag still streaming at end of buffer — hold back cleanly
+                size_t rem = raw.size() - open;
+                if (rem <= 40) break;
+                out.append(raw, open, std::string::npos);
+                break;
+            }
+            std::string inner = raw.substr(open + kOpen.size(), close - (open + kOpen.size()));
+            bool looksLikeCitation = (inner.find(kDagger) != std::string::npos) ||
+                                     (!inner.empty() && inner.size() <= 16 &&
+                                      inner.find_first_not_of("0123456789L-,: ") == std::string::npos);
+            if (looksLikeCitation) {
+                // Trim a single leftover space before punctuation if citation sat between word and punctuation
+                pos = close + kClose.size();
+                if (!out.empty() && out.back() == ' ' && pos < raw.size() &&
+                    (raw[pos] == '.' || raw[pos] == ',' || raw[pos] == ';' || raw[pos] == ':' || raw[pos] == ')' || raw[pos] == ']')) {
+                    out.pop_back();
+                }
+            } else {
+                out.append(raw, open, (close + kClose.size()) - open);
+                pos = close + kClose.size();
+            }
         }
-        if (reasoning.empty()) return content;
+        return out;
+    }
+
+    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content, bool showReasoning) {
+        std::string cleanContent = stripGroqCitations(showReasoning ? content : stripThinkTags(content));
+        if (!showReasoning) {
+            return cleanContent;
+        }
+        std::string cleanReason = stripGroqCitations(reasoning);
+        if (cleanReason.empty()) return cleanContent;
         std::string out = "> *Thinking:* ";
-        for (char c : reasoning) {
+        for (char c : cleanReason) {
             if (c == '\r') continue;
             if (c == '\n') out += "\n> ";
             else out.push_back(c);
         }
-        if (!content.empty()) {
-            out += "\n\n" + content;
+        if (!cleanContent.empty()) {
+            out += "\n\n" + cleanContent;
         }
         return out;
     }
@@ -1135,6 +1180,9 @@ class QuickAnswerPlugin : public IPlugin {
                     body += "{\"type\":\"code_interpreter\"}";
                 }
                 body += "]";
+                if (browserSearch) {
+                    body += ",\"citation_options\":\"disabled\"";
+                }
             }
         }
 
@@ -1143,8 +1191,19 @@ class QuickAnswerPlugin : public IPlugin {
             "Respond clearly using clean Markdown (bold, lists, headings, code blocks where helpful). Be direct and concise.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
-        // Cap Groq history to latest 6 turns so free-tier 8K TPM does not overflow on long threads
-        size_t startIdx = (list.size() > 6) ? (list.size() - 6) : 0;
+        // Smart character/token budget trimmer (~18K chars ≈ 4.5K tokens) to stay safely under Groq's 8K TPM cap
+        size_t startIdx = list.size();
+        size_t budgetChars = 0;
+        constexpr size_t kGroqHistoryCharBudget = 18000;
+        while (startIdx > 0) {
+            size_t idx = startIdx - 1;
+            size_t turnLen = list[idx].text.size() + 64;
+            if (startIdx < list.size() && (budgetChars + turnLen > kGroqHistoryCharBudget || (list.size() - idx) > 12)) {
+                break;
+            }
+            budgetChars += turnLen;
+            startIdx = idx;
+        }
         size_t imgStartIdx = (list.size() > 2) ? (list.size() - 2) : 0;
 
         for (size_t i = startIdx; i < list.size(); ++i) {

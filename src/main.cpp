@@ -15,6 +15,7 @@ static constexpr UINT WM_TOGGLE_PALETTE     = WM_APP + 3;
 static constexpr UINT WM_NOFOCUS_KEY        = WM_APP + 4;
 static constexpr UINT WM_NOFOCUS_DISMISS    = WM_APP + 5;
 static constexpr UINT WM_SYNC_NOFOCUS_HOOKS = WM_APP + 6;
+static constexpr UINT WM_NOFOCUS_WHEEL      = WM_APP + 7;
 static constexpr int IDI_APP_ICON = 101;
 static constexpr WORD VK_MASK_DUMMY = 0xE8;
 
@@ -42,6 +43,7 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 bool altDown  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                 DWORD vk = kb->vkCode;
                 bool isNavKey = (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+                                 vk == VK_PRIOR || vk == VK_NEXT ||
                                  vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_DELETE || vk == VK_TAB);
                 if (isNavKey && !ctrlDown && !altDown) {
                     if (isDown && g_hostHwnd) {
@@ -93,13 +95,17 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 // Active ONLY while no-focus Clipboard panel is visible; unhooked immediately on close
 static LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && g_palette.isNoFocusClipboardActive()) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+        RECT wr{};
+        bool hasRect = (g_palette.hwnd && GetWindowRect(g_palette.hwnd, &wr));
+        if (wp == WM_MOUSEWHEEL && hasRect && PtInRect(&wr, ms->pt) && g_hostHwnd) {
+            short delta = static_cast<short>(HIWORD(ms->mouseData));
+            PostMessageW(g_hostHwnd, WM_NOFOCUS_WHEEL, static_cast<WPARAM>(delta), 0);
+            return 1; // Scroll QuickPalette clipboard list without scrolling the background app
+        }
         if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN) {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-            RECT wr{};
-            if (g_palette.hwnd && GetWindowRect(g_palette.hwnd, &wr)) {
-                if (!PtInRect(&wr, ms->pt) && g_hostHwnd) {
-                    PostMessageW(g_hostHwnd, WM_NOFOCUS_DISMISS, 0, 0);
-                }
+            if (hasRect && !PtInRect(&wr, ms->pt) && g_hostHwnd) {
+                PostMessageW(g_hostHwnd, WM_NOFOCUS_DISMISS, 0, 0);
             }
         }
     }
@@ -161,6 +167,10 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NOFOCUS_KEY) {
         g_palette.handleNoFocusKey(wp);
         syncHooks();
+        return 0;
+    }
+    if (msg == WM_NOFOCUS_WHEEL) {
+        g_palette.handleNoFocusWheel(static_cast<int>(static_cast<short>(wp)));
         return 0;
     }
     if (msg == WM_NOFOCUS_DISMISS) {

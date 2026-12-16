@@ -20,6 +20,19 @@ class CommandsPlugin : public IPlugin {
 
     std::vector<BuiltinCmd> builtins_;
 
+    using FnSetSuspendState = BOOLEAN(WINAPI*)(BOOLEAN bHibernate, BOOLEAN bForce, BOOLEAN bWakeupEventsDisabled);
+
+    static bool invokePowerSuspend(bool hibernate) {
+        HMODULE mod = LoadLibraryW(L"powrprof.dll");
+        if (mod) {
+            auto pSuspend = reinterpret_cast<FnSetSuspendState>(GetProcAddress(mod, "SetSuspendState"));
+            if (pSuspend) {
+                return pSuspend(hibernate ? TRUE : FALSE, FALSE, FALSE) != FALSE;
+            }
+        }
+        return false;
+    }
+
 public:
     std::wstring name() const override { return L"Commands"; }
 
@@ -27,23 +40,33 @@ public:
         ctx_ = &ctx;
         cfg_ = ctx.config;
         builtins_ = {
-            {L"cmd:refresh",  L"Refresh Index (Apps & Files)", L"Rescan installed apps and custom folders", L"refresh reload reindex rescan update index", L"",
+            {L"cmd:refresh",   L"Refresh Index (Apps & Files)", L"Rescan installed apps and custom folders", L"refresh reload reindex rescan update index", L"",
                 [this]() { if (ctx_ && ctx_->reload_config) ctx_->reload_config(); }},
-            {L"cmd:snip",     L"Take Screenshot",    L"Open Windows Snip & Sketch capture overlay",  L"snip capture screenshot screenclip grab", L"ms-screenclip:",
+            {L"cmd:snip",      L"Take Screenshot",    L"Open Windows Snip & Sketch capture overlay",  L"snip capture screenshot screenclip grab", L"ms-screenclip:",
                 []() { ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr, SW_SHOWNORMAL); }},
-            {L"cmd:taskmgr",  L"Task Manager",       L"View running apps, CPU & RAM usage",          L"taskmgr processes cpu ram memory kill freeze", L"taskmgr.exe",
+            {L"cmd:taskmgr",   L"Task Manager",       L"View running apps, CPU & RAM usage",          L"taskmgr processes cpu ram memory kill freeze", L"taskmgr.exe",
                 []() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); }},
-            {L"cmd:lock",     L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure", L"internal:lock",
+            {L"cmd:lock",      L"Lock PC",            L"Lock Windows session immediately",            L"lock screen signout secure", L"internal:lock",
                 []() { LockWorkStation(); }},
-            {L"cmd:sleep",    L"Sleep PC",           L"Put computer to sleep",                       L"sleep suspend standby hibernate", L"rundll32.exe powrprof.dll,SetSuspendState 0,1,0",
-                []() { ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); }},
-            {L"cmd:restart",  L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset", L"shutdown.exe /r /t 0",
+            {L"cmd:sleep",     L"Sleep PC",           L"Put computer to sleep (S3 / Modern Standby)", L"sleep suspend standby", L"internal:sleep",
+                []() {
+                    if (!invokePowerSuspend(false)) {
+                        ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
+                    }
+                }},
+            {L"cmd:hibernate", L"Hibernate PC",       L"Save session to disk and power off Windows",  L"hibernate hiber s4 deep sleep", L"internal:hibernate",
+                []() {
+                    if (!invokePowerSuspend(true)) {
+                        ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/h", nullptr, SW_HIDE);
+                    }
+                }},
+            {L"cmd:restart",   L"Restart PC",         L"Reboot Windows",                              L"restart reboot reset", L"shutdown.exe /r /t 0",
                 []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE); }},
-            {L"cmd:shutdown", L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off", L"shutdown.exe /s /t 0",
+            {L"cmd:shutdown",  L"Shutdown PC",        L"Power off computer",                          L"shutdown poweroff turn off", L"shutdown.exe /s /t 0",
                 []() { ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE); }},
-            {L"cmd:bin",      L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage", L"",
+            {L"cmd:bin",       L"Empty Recycle Bin",  L"Permanently empty Recycle Bin",               L"trash bin delete clean garbage", L"",
                 []() { SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI); }},
-            {L"cmd:quit",     L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop", L"internal:quit",
+            {L"cmd:quit",      L"Quit QuickPalette",  L"Exit QuickPalette completely",                L"quit exit close stop", L"internal:quit",
                 []() { PostQuitMessage(0); }}
         };
     }

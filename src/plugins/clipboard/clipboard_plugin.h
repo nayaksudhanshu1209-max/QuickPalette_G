@@ -397,6 +397,7 @@ public:
         } else {
             r.title = L"Paste \"" + makePreviewLine(newest.text, 54) + L"\"";
             r.subtitle = L"Copied " + std::to_wstring(age) + L"s ago \u00B7 Enter to paste";
+            r.full_text = newest.text;
         }
 
         uint64_t cid = newest.id;
@@ -489,6 +490,7 @@ public:
                 r.title = makePreviewLine(c.text);
                 r.subtitle = formatMeta(c);
                 r.badge = L"CB";
+                r.full_text = c.text;
             }
 
             uint64_t cid = c.id;

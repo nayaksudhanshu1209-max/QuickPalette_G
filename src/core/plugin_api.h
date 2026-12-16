@@ -30,6 +30,7 @@ struct SearchResult {
     std::wstring shell_path;         // File path or shell:AppsFolder\... for Context Menu, Drag-Drop & Auto Line-Art Icons
     std::wstring dock_action;        // Launch target for "Add to Quick-Dock" (falls back to shell_path if empty)
     std::wstring preview_image_path; // Optional image file path for row thumbnail preview (e.g. Clipboard images)
+    std::wstring full_text;          // Optional complete raw text for in-palette View Full Text (e.g. Clipboard)
     std::wstring ghost_text;         // Optional full completion string for Tab ghost-text
     int score = 0;                   // Higher = shown first
     bool keep_open = false;          // If true, pressing Enter keeps the palette open

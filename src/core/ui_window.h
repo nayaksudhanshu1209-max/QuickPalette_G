@@ -95,8 +95,22 @@ public:
     float answer_max_scroll = 0.0f;
     float answer_content_h = 0.0f;
     bool answer_auto_scroll = true;
+    bool user_scrolled_chat_ = false;
     RECT answer_scroll_track{};
     bool dragging_scrollbar = false;
+
+    // Scrollable list state (enables scrolling all 30-100 Clipboard clips & long lists)
+    int list_scroll_top_ = 0;
+    RECT list_scroll_track_{};
+    bool dragging_list_scrollbar_ = false;
+
+    // In-palette Clipboard Full-Text Viewer state
+    bool clip_viewer_open_ = false;
+    std::wstring clip_viewer_text_;
+    std::function<void()> clip_viewer_paste_fn_;
+    RECT clip_back_rc_{};
+    RECT clip_copy_rc_{};
+    RECT clip_paste_rc_{};
 
     // Multi-image AI attachment strip (up to 5 images per prompt)
     std::vector<std::wstring> attached_ai_images_;
@@ -283,11 +297,22 @@ public:
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
                 bool wasOpen = answer_open;
-                bool nearBottom = (answer_max_scroll <= 1.0f) || (target_scroll >= answer_max_scroll - 32.0f);
+                bool isStreaming = (title.find(L"Streaming") != std::wstring::npos);
+                bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos);
+                bool wasBusy = (answer_title.find(L"Streaming") != std::wstring::npos ||
+                                answer_title.find(L"Thinking") != std::wstring::npos ||
+                                answer_title.find(L"Switching") != std::wstring::npos);
+                bool isOpenedChat = (!isStreaming && !wasBusy);
+                clip_viewer_open_ = false;
                 answer_title = title;
                 answer_body = body;
                 answer_open = true;
-                answer_auto_scroll = (!wasOpen || nearBottom);
+                if (!wasOpen || isNewPrompt || isOpenedChat) {
+                    user_scrolled_chat_ = false;
+                    answer_auto_scroll = true;
+                } else {
+                    answer_auto_scroll = !user_scrolled_chat_;
+                }
             }
             PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
         };
@@ -332,6 +357,11 @@ public:
         rename_mode = false;
         rename_target_path.clear();
         dragging_scrollbar = false;
+        dragging_list_scrollbar_ = false;
+        clip_viewer_open_ = false;
+        clip_viewer_text_.clear();
+        clip_viewer_paste_fn_ = nullptr;
+        list_scroll_top_ = 0;
         dock_hover_idx = -1;
         prev_had_text_cursor_ = false;
 
@@ -369,6 +399,7 @@ public:
                 target_scroll = 0.0f;
                 answer_max_scroll = 0.0f;
                 answer_auto_scroll = true;
+                user_scrolled_chat_ = false;
             }
 
             // Smart recent-paste suggestion (< 60 seconds) ONLY if a recent clip exists & target has a text cursor
@@ -429,6 +460,11 @@ public:
         ai_picker_menu_ = false;
         rename_mode = false;
         dragging_scrollbar = false;
+        dragging_list_scrollbar_ = false;
+        clip_viewer_open_ = false;
+        clip_viewer_text_.clear();
+        clip_viewer_paste_fn_ = nullptr;
+        list_scroll_top_ = 0;
         selecting_chat_ = false;
         sel_pill_init = false;
         prev_had_text_cursor_ = false;
@@ -462,6 +498,27 @@ public:
         notifyHostSyncHooks();
     }
 
+    // Handles intercepted mouse-wheel events while hovering over the no-focus Clipboard panel
+    void handleNoFocusWheel(int delta) {
+        if (!isNoFocusClipboardActive()) return;
+        if (clip_viewer_open_ && isAnswerOpen()) {
+            if (answer_max_scroll > 0.0f) {
+                float step = computeMouseWheelStep(delta);
+                if (step != 0.0f) {
+                    target_scroll = std::clamp(target_scroll + step, 0.0f, answer_max_scroll);
+                    if (!config->animations || !config->anim_scroll) {
+                        answer_scroll = target_scroll;
+                        presentLayered();
+                    } else {
+                        ensureAnimTimer();
+                    }
+                }
+            }
+            return;
+        }
+        scrollListByWheel(delta);
+    }
+
     // Handles intercepted navigation keys while the no-focus Clipboard panel is open
     void handleNoFocusKey(WPARAM vk) {
         if (!isNoFocusClipboardActive()) return;
@@ -479,6 +536,30 @@ public:
                 presentLayered();
             } else if (vk == VK_RETURN || vk == VK_RIGHT) {
                 executeMenuAction();
+            }
+            return;
+        }
+
+        if (clip_viewer_open_) {
+            if (vk == VK_ESCAPE || vk == VK_LEFT) {
+                closeClipViewer();
+            } else if (vk == VK_RETURN) {
+                auto fn = clip_viewer_paste_fn_;
+                hide(false);
+                if (fn) fn();
+            } else if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
+                bool isDown = (vk == VK_DOWN || vk == VK_NEXT);
+                float baseFontPx = std::max(12.0f, static_cast<float>(config->font_size) - 2.0f);
+                float lineH = baseFontPx * QpMarkdown::spacingFactor(config->chat_line_spacing);
+                float viewH = static_cast<float>(last_chat_clip_rc.bottom - last_chat_clip_rc.top);
+                float mag = (vk == VK_NEXT || vk == VK_PRIOR) ? std::max(lineH * 4.0f, viewH - lineH) : (lineH * 2.5f);
+                target_scroll = std::clamp(target_scroll + (isDown ? mag : -mag), 0.0f, answer_max_scroll);
+                if (!config->animations || !config->anim_scroll) {
+                    answer_scroll = target_scroll;
+                    presentLayered();
+                } else {
+                    ensureAnimTimer();
+                }
             }
             return;
         }
@@ -502,13 +583,19 @@ public:
             }
             return;
         }
-        if (vk == VK_UP || vk == VK_DOWN || vk == VK_TAB) {
+        if (vk == VK_UP || vk == VK_DOWN || vk == VK_TAB || vk == VK_PRIOR || vk == VK_NEXT) {
             if (!results.empty()) {
-                int dir = (vk == VK_UP) ? -1 : 1;
+                int stepAmt = (vk == VK_PRIOR || vk == VK_NEXT) ? std::max(1, maxVisibleListRows() - 1) : 1;
+                int dir = (vk == VK_UP || vk == VK_PRIOR) ? -stepAmt : stepAmt;
                 if (isInputAtBottom() && vk != VK_TAB) dir = -dir;
                 int n = (int)results.size();
-                selected_idx = (selected_idx + dir + n) % n;
-                if (!config->animations || !config->anim_selection) {
+                if (stepAmt == 1) {
+                    selected_idx = (selected_idx + dir + n) % n;
+                } else {
+                    selected_idx = std::clamp(selected_idx + dir, 0, n - 1);
+                }
+                bool scrolled = ensureSelectedVisible();
+                if (scrolled || !config->animations || !config->anim_selection) {
                     int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
                     computeLayoutMetrics((int)std::round(current_height), hdrTop, dY, rYs, chs);
                     if (selected_idx < (int)rYs.size()) sel_pill_y = rYs[selected_idx];
@@ -524,6 +611,9 @@ public:
     void updateQuery() {
         cancelPendingQuery();
         bool keepChatActive = (active_chip.has_value() && active_chip->trigger == L"?");
+        clip_viewer_open_ = false;
+        clip_viewer_text_.clear();
+        clip_viewer_paste_fn_ = nullptr;
         if (!keepChatActive) {
             preserved_chat_ = false;
             clearChatSelection();
@@ -534,6 +624,7 @@ public:
             answer_scroll = 0.0f;
             target_scroll = 0.0f;
             answer_max_scroll = 0.0f;
+            user_scrolled_chat_ = false;
             md_layout.invalidate();
             chat_cache.invalidate();
         }
@@ -641,7 +732,8 @@ public:
                 return a.score > b.score;
             });
 
-            if ((int)results.size() > config->max_results)
+            bool isCbList = (active_chip.has_value() && active_chip->trigger == L"cb") || no_focus_cb_mode_;
+            if (!isCbList && (int)results.size() > config->max_results)
                 results.resize(config->max_results);
 
             if (!input_text.empty() && !results.empty()) {
@@ -656,6 +748,7 @@ public:
 
         if (results.empty()) sel_pill_init = false;
         selected_idx = 0;
+        list_scroll_top_ = 0;
         recalcTargetHeight();
         presentLayered();
     }
@@ -1149,6 +1242,18 @@ private:
             LockWorkStation();
             return;
         }
+        if (low == L"internal:sleep" || low == L"internal:hibernate") {
+            bool hib = (low == L"internal:hibernate");
+            hide(false);
+            using FnSuspend = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+            if (HMODULE mod = LoadLibraryW(L"powrprof.dll")) {
+                if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(mod, "SetSuspendState"))) {
+                    if (fn(hib ? TRUE : FALSE, FALSE, FALSE)) return;
+                }
+            }
+            if (hib) ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/h", nullptr, SW_HIDE);
+            return;
+        }
         if (low == L"internal:quit") {
             hide(false);
             PostQuitMessage(0);
@@ -1219,6 +1324,125 @@ private:
         return lbl;
     }
 
+
+    int maxVisibleListRows() const {
+        if (!config) return 8;
+        return std::clamp(config->max_results, 5, 15);
+    }
+
+    int visibleListCount() const {
+        return std::min<int>((int)results.size(), maxVisibleListRows());
+    }
+
+    bool isListScrollable() const {
+        return !isAnswerOpen() && (int)results.size() > maxVisibleListRows();
+    }
+
+    void clampListScroll() {
+        int maxTop = std::max(0, (int)results.size() - maxVisibleListRows());
+        list_scroll_top_ = std::clamp(list_scroll_top_, 0, maxTop);
+    }
+
+    bool ensureSelectedVisible() {
+        if (results.empty()) { list_scroll_top_ = 0; return false; }
+        int vis = maxVisibleListRows();
+        int prev = list_scroll_top_;
+        if (selected_idx < list_scroll_top_) {
+            list_scroll_top_ = selected_idx;
+        } else if (selected_idx >= list_scroll_top_ + vis) {
+            list_scroll_top_ = selected_idx - vis + 1;
+        }
+        clampListScroll();
+        return list_scroll_top_ != prev;
+    }
+
+    void scrollListByWheel(int delta) {
+        if (!isListScrollable()) return;
+        int vis = maxVisibleListRows();
+        int maxTop = std::max(0, (int)results.size() - vis);
+        int linesPerNotch = 2;
+        int steps = (delta > 0) ? -linesPerNotch : linesPerNotch;
+        if (isInputAtBottom()) steps = -steps;
+        int newTop = std::clamp(list_scroll_top_ + steps, 0, maxTop);
+        if (newTop != list_scroll_top_) {
+            list_scroll_top_ = newTop;
+            // Keep active selection inside visible viewport
+            if (selected_idx < list_scroll_top_) selected_idx = list_scroll_top_;
+            else if (selected_idx >= list_scroll_top_ + vis) selected_idx = list_scroll_top_ + vis - 1;
+            int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
+            computeLayoutMetrics((int)std::round(current_height), hdrTop, dY, rYs, chs);
+            if (selected_idx < (int)rYs.size()) sel_pill_y = rYs[selected_idx];
+            presentLayered();
+        }
+    }
+
+    void scrollListFromTrackY(int ptY) {
+        int trackH = list_scroll_track_.bottom - list_scroll_track_.top;
+        int vis = maxVisibleListRows();
+        int maxTop = std::max(0, (int)results.size() - vis);
+        if (trackH <= 1 || maxTop <= 0) return;
+        float ratio = std::clamp((float)(ptY - list_scroll_track_.top) / (float)trackH, 0.0f, 1.0f);
+        int newTop = std::clamp((int)std::round(ratio * (float)maxTop), 0, maxTop);
+        if (newTop != list_scroll_top_) {
+            list_scroll_top_ = newTop;
+            if (selected_idx < list_scroll_top_) selected_idx = list_scroll_top_;
+            else if (selected_idx >= list_scroll_top_ + vis) selected_idx = list_scroll_top_ + vis - 1;
+            int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
+            computeLayoutMetrics((int)std::round(current_height), hdrTop, dY, rYs, chs);
+            if (selected_idx < (int)rYs.size()) sel_pill_y = rYs[selected_idx];
+            presentLayered();
+        }
+    }
+
+    void openClipViewer(const std::wstring& fullText, std::function<void()> pasteFn) {
+        menu_open = false;
+        ai_picker_menu_ = false;
+        clip_viewer_open_ = true;
+        clip_viewer_text_ = fullText;
+        clip_viewer_paste_fn_ = std::move(pasteFn);
+        clearChatSelection();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_title = L"Clipboard Text";
+            std::wstring rawTagged;
+            rawTagged.push_back(QpMarkdown::kTurnMark);
+            rawTagged += L"RAW";
+            rawTagged.push_back(QpMarkdown::kFieldMark);
+            rawTagged += fullText;
+            answer_body = std::move(rawTagged);
+            answer_open = true;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            answer_auto_scroll = false;
+            user_scrolled_chat_ = false;
+        }
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void closeClipViewer() {
+        if (!clip_viewer_open_) return;
+        clip_viewer_open_ = false;
+        clip_viewer_text_.clear();
+        clip_viewer_paste_fn_ = nullptr;
+        clearChatSelection();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            user_scrolled_chat_ = false;
+        }
+        recalcTargetHeight();
+        presentLayered();
+    }
+
     // ==================== THEMED CONTEXT MENU ====================
     void openThemedContextMenu(int idx) {
         if (idx < 0 || idx >= (int)results.size()) return;
@@ -1249,6 +1473,13 @@ private:
                 } });
             }
         } else if (isClip) {
+            if (!item.full_text.empty()) {
+                std::wstring fullTxt = item.full_text;
+                auto pasteFn = item.on_execute;
+                menu_items.push_back({ L"View Full Text", [this, fullTxt, pasteFn]() {
+                    openClipViewer(fullTxt, pasteFn);
+                } });
+            }
             menu_items.push_back({ L"Paste Now", [this, item]() {
                 hide(false);
                 if (item.on_execute) item.on_execute();
@@ -1759,7 +1990,11 @@ private:
         int hdrH = effectiveHeaderH();
         int auxH = attachBarHeight() + quoteBarHeight();
         int n = (int)results.size();
-        outRowYs.assign(n, 0.0f);
+        int vis = visibleListCount();
+        int maxTop = std::max(0, n - vis);
+        int topIdx = std::clamp(list_scroll_top_, 0, maxTop);
+        int endIdx = std::min(n, topIdx + vis);
+        outRowYs.assign(n, -10000.0f);
 
         if (no_focus_cb_mode_) {
             outHdrTopY = 0;
@@ -1767,12 +2002,12 @@ private:
             float y = 10.0f;
             if (bottomBox) {
                 float bottomCursor = (float)winH - 10.0f;
-                for (int i = 0; i < n; ++i) {
+                for (int i = topIdx; i < endIdx; ++i) {
                     bottomCursor -= (float)step;
                     outRowYs[i] = bottomCursor;
                 }
             } else {
-                for (int i = 0; i < n; ++i) {
+                for (int i = topIdx; i < endIdx; ++i) {
                     outRowYs[i] = y;
                     y += (float)step;
                 }
@@ -1791,10 +2026,10 @@ private:
                 outDockY = 10.0f;
             }
 
-            for (int i = 0; i < n; ++i) {
+            for (int i = topIdx; i < endIdx; ++i) {
                 bottomCursor -= (float)step;
                 outRowYs[i] = bottomCursor;
-                if (grouped && (i == n - 1 || results[i].category != results[i + 1].category)) {
+                if (grouped && (i == endIdx - 1 || results[i].category != results[i + 1].category)) {
                     bottomCursor -= (float)RECENT_HDR_H;
                     outCatHeaders.push_back({ bottomCursor + 4.0f, results[i].category });
                 }
@@ -1813,7 +2048,7 @@ private:
             }
 
             std::wstring lastCat;
-            for (int i = 0; i < n; ++i) {
+            for (int i = topIdx; i < endIdx; ++i) {
                 if (grouped && results[i].category != lastCat) {
                     outCatHeaders.push_back({ y + 3.0f, results[i].category });
                     y += (float)RECENT_HDR_H;
@@ -1880,7 +2115,8 @@ private:
                 if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
-            int desiredH = hdrH + auxH + viewH + 22;
+            int clipBarH = clip_viewer_open_ ? 38 : 0;
+            int desiredH = hdrH + auxH + clipBarH + viewH + 22;
             if (menu_open && !menu_items.empty()) {
                 int menuH = (int)menu_items.size() * curMenuItemH() + 10;
                 desiredH = std::max(desiredH, hdrH + menuH + 14);
@@ -1899,14 +2135,17 @@ private:
         if (dockVis) h += DOCK_H + 8;
 
         if (!results.empty()) {
+            clampListScroll();
+            int vis = visibleListCount();
+            int endIdx = std::min<int>((int)results.size(), list_scroll_top_ + vis);
             h += no_focus_cb_mode_ ? 20 : (dockVis ? 6 : 14);
             bool grouped = !no_focus_cb_mode_ && (config->categorize_results || isRecentChatsMode());
             int step = effectiveRowStep();
             std::wstring lastCat;
-            for (const auto& r : results) {
-                if (grouped && r.category != lastCat) {
+            for (int i = list_scroll_top_; i < endIdx; ++i) {
+                if (grouped && results[i].category != lastCat) {
                     h += RECENT_HDR_H;
-                    lastCat = r.category;
+                    lastCat = results[i].category;
                 }
                 h += step;
             }
@@ -2240,12 +2479,16 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         std::vector<CatHeader> catHeaders;
         computeLayoutMetrics(h, hdrTopY, dockY, rowYs, catHeaders);
 
+        clip_back_rc_ = { 0, 0, 0, 0 };
+        clip_copy_rc_ = { 0, 0, 0, 0 };
+        clip_paste_rc_ = { 0, 0, 0, 0 };
+        int clipBarH = (isAns && clip_viewer_open_) ? 38 : 0;
         RECT chatClipRc{ 0, 0, 0, 0 };
         if (isAns) {
             int clipX = pad + 8;
-            int clipY = isInputAtBottom() ? 12 : (hdrH + auxH + 10);
+            int clipY = (isInputAtBottom() ? 12 : (hdrH + auxH + 10)) + clipBarH;
             int clipW = std::max(140, w - (pad * 2 + 24));
-            int clipH = std::max(24, h - hdrH - auxH - 22);
+            int clipH = std::max(24, h - hdrH - auxH - clipBarH - 22);
             chatClipRc = { clipX, clipY, clipX + clipW, clipY + clipH };
             last_chat_clip_rc = chatClipRc;
 
@@ -2380,6 +2623,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         std::vector<RowDrawMeta> rowMeta;
         row_rects.clear();
         answer_scroll_track = { 0, 0, 0, 0 };
+        list_scroll_track_ = { 0, 0, 0, 0 };
         attach_close_rcs_.clear();
         attach_add_rc_ = { 0, 0, 0, 0 };
         quote_bar_close_rc_ = { 0, 0, 0, 0 };
@@ -2387,14 +2631,18 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         bool recentMode = isRecentChatsMode();
         float iconSz = (float)std::clamp(config->icon_size, 12, 22);
         bool showIcons = (config->icon_mode != 3);
+        bool listScrollable = (!isAns && (int)results.size() > maxVisibleListRows());
+        int visListStart = listScrollable ? std::clamp(list_scroll_top_, 0, std::max(0, (int)results.size() - maxVisibleListRows())) : 0;
+        int visListEnd = std::min<int>((int)results.size(), visListStart + visibleListCount());
 
         if (!isAns && !results.empty() && !rowYs.empty()) {
             int rowH = config->row_height;
             float rowLeft = (float)pad;
-            float rowW = std::max(120.0f, (float)w - (float)(pad * 2));
+            float scrollReserve = listScrollable ? 10.0f : 0.0f;
+            float rowW = std::max(120.0f, (float)w - (float)(pad * 2) - scrollReserve);
             rowMeta.resize(results.size());
 
-            for (int i = 0; i < (int)results.size(); ++i) {
+            for (int i = visListStart; i < visListEnd; ++i) {
                 const auto& item = results[i];
                 auto& rm = rowMeta[i];
                 rm.box = Gdiplus::RectF(rowLeft, rowYs[i], rowW, (float)rowH);
@@ -2402,7 +2650,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 rm.sel = (i == selected_idx);
 
                 float lx = rm.box.X + 12.0f;
-                if (config->show_quick_numbers && !no_focus_cb_mode_ && i < 9) {
+                if (config->show_quick_numbers && !no_focus_cb_mode_ && (i - visListStart) < 9) {
                     rm.hasNum = true;
                     rm.numX = lx;
                     lx += 20.0f;
@@ -2686,6 +2934,35 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
             }
 
+            // In-palette Clipboard Full-Text Viewer top action bar
+            if (isAns && clip_viewer_open_) {
+                float barY = (float)(isInputAtBottom() ? 8 : (hdrH + auxH + 6));
+                float btnH = 26.0f;
+                clip_back_rc_  = { pad + 4, (LONG)barY, pad + 78, (LONG)(barY + btnH) };
+                clip_paste_rc_ = { w - pad - 68, (LONG)barY, w - pad - 4, (LONG)(barY + btnH) };
+                clip_copy_rc_  = { clip_paste_rc_.left - 66, (LONG)barY, clip_paste_rc_.left - 6, (LONG)(barY + btnH) };
+
+                auto drawPillBtn = [&](const RECT& r, bool primary) {
+                    Gdiplus::GraphicsPath bp;
+                    addRoundedRect(bp, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), 7.0f);
+                    if (primary) {
+                        Gdiplus::SolidBrush bBg(Gdiplus::Color(215, acR, acG, acB));
+                        g.FillPath(&bBg, &bp);
+                    } else {
+                        Gdiplus::SolidBrush bBg(Gdiplus::Color(20, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen bPen(Gdiplus::Color(42, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&bBg, &bp);
+                        g.DrawPath(&bPen, &bp);
+                    }
+                };
+                drawPillBtn(clip_back_rc_, false);
+                drawPillBtn(clip_copy_rc_, false);
+                drawPillBtn(clip_paste_rc_, true);
+
+                Gdiplus::Pen sepPen(Gdiplus::Color(isLight ? 26 : 24, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                g.DrawLine(&sepPen, (float)(pad + 4), barY + btnH + 6.0f, (float)(w - pad - 4), barY + btnH + 6.0f);
+            }
+
             // Chat scrollbar OR results selection pill + row icons / image thumbnails
             if (isAns) {
                 if (config->chat_scrollbar_style != 2 && answer_max_scroll > 1.0f && answer_content_h > 1.0f) {
@@ -2719,7 +2996,8 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 BYTE pr = GetRValue(pillTint), pg = GetGValue(pillTint), pb = GetBValue(pillTint);
 
                 float rowLeft = (float)pad;
-                float rowW = std::max(120.0f, (float)w - (float)(pad * 2));
+                float scrollReserve = listScrollable ? 10.0f : 0.0f;
+                float rowW = std::max(120.0f, (float)w - (float)(pad * 2) - scrollReserve);
                 Gdiplus::RectF pillBox(rowLeft, sel_pill_y, rowW, (float)rowH);
 
                 if (config->selection_style == 0) {
@@ -2747,7 +3025,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
 
                 Gdiplus::Pen thumbBorder(Gdiplus::Color(65, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
-                for (int i = 0; i < (int)results.size(); ++i) {
+                for (int i = visListStart; i < visListEnd; ++i) {
                     const auto& item = results[i];
                     const auto& rm = rowMeta[i];
                     float icX = rm.box.X + 12.0f + (rm.hasNum ? 20.0f : 0.0f);
@@ -2773,6 +3051,30 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                             rm.box.X + rm.box.Width - 26.0f, rm.box.Y + ((float)rowH - 13.0f) * 0.5f,
                             13.0f, Gdiplus::Color(225, pr, pg, pb), 1.5f);
                     }
+                }
+
+                // Draw thin scrollbar when list has more items than visible window (e.g., Clipboard history)
+                if (listScrollable && visListEnd > visListStart) {
+                    float minY = rowYs[visListStart];
+                    float maxY = rowYs[visListEnd - 1];
+                    if (minY > maxY) std::swap(minY, maxY);
+                    float trackX = (float)w - (float)pad - 3.0f;
+                    float trackY = minY + 2.0f;
+                    float trackH = std::max(32.0f, (maxY + (float)rowH) - minY - 4.0f);
+                    list_scroll_track_ = { (LONG)(trackX - 8.0f), (LONG)trackY, (LONG)(trackX + 10.0f), (LONG)(trackY + trackH) };
+
+                    float totalCnt = static_cast<float>(results.size());
+                    float visCnt = static_cast<float>(visListEnd - visListStart);
+                    float maxTopF = std::max(1.0f, totalCnt - visCnt);
+                    float thumbH = std::max(24.0f, trackH * (visCnt / totalCnt));
+                    float ratio = std::clamp(static_cast<float>(visListStart) / maxTopF, 0.0f, 1.0f);
+                    if (isInputAtBottom()) ratio = 1.0f - ratio;
+                    float thumbY = trackY + ratio * (trackH - thumbH);
+
+                    Gdiplus::SolidBrush thumbBr(Gdiplus::Color(dragging_list_scrollbar_ ? 225 : 135, pr, pg, pb));
+                    Gdiplus::GraphicsPath tp;
+                    addRoundedRect(tp, trackX, thumbY, 4.0f, thumbH, 2.0f);
+                    g.FillPath(&thumbBr, &tp);
                 }
             }
 
@@ -2905,6 +3207,25 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
             }
 
+            // In-palette Clipboard Full-Text Viewer header labels
+            if (isAns && clip_viewer_open_) {
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, fgCol, L"← Back",
+                    (float)clip_back_rc_.left, (float)clip_back_rc_.top,
+                    (float)(clip_back_rc_.right - clip_back_rc_.left), (float)(clip_back_rc_.bottom - clip_back_rc_.top), 1, true, false);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol,
+                    L"Full Clipboard Text (" + std::to_wstring(clip_viewer_text_.size()) + L" chars)",
+                    (float)clip_back_rc_.right + 10.0f, (float)clip_back_rc_.top,
+                    std::max(60.0f, (float)(clip_copy_rc_.left - clip_back_rc_.right - 20)),
+                    (float)(clip_back_rc_.bottom - clip_back_rc_.top), 0, true, true);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, fgCol, L"Copy",
+                    (float)clip_copy_rc_.left, (float)clip_copy_rc_.top,
+                    (float)(clip_copy_rc_.right - clip_copy_rc_.left), (float)(clip_copy_rc_.bottom - clip_copy_rc_.top), 1, true, false);
+                COLORREF pasteTxt = ShellUtils::isLightColor(config->accent_color) ? RGB(16, 18, 24) : whiteCol;
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, pasteTxt, L"Paste",
+                    (float)clip_paste_rc_.left, (float)clip_paste_rc_.top,
+                    (float)(clip_paste_rc_.right - clip_paste_rc_.left), (float)(clip_paste_rc_.bottom - clip_paste_rc_.top), 1, true, false);
+            }
+
             // Category headers & Result rows
             if (!isAns && !rowMeta.empty()) {
                 for (const auto& ch : catHeaders) {
@@ -2914,12 +3235,12 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                         (float)(pad + 10), ch.y, (float)(w - pad * 2 - 20), 18.0f, 0, false, true);
                 }
 
-                for (int i = 0; i < (int)results.size(); ++i) {
+                for (int i = visListStart; i < visListEnd; ++i) {
                     const auto& item = results[i];
                     const auto& rm = rowMeta[i];
 
                     if (rm.hasNum) {
-                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, mutCol, std::to_wstring(i + 1),
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, mutCol, std::to_wstring((i - visListStart) + 1),
                             rm.numX, rm.box.Y, 16.0f, rm.box.Height, 2, true, false);
                     }
 
@@ -3124,6 +3445,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         float ratio = std::clamp((float)(ptY - answer_scroll_track.top) / (float)trackH, 0.0f, 1.0f);
         target_scroll = ratio * answer_max_scroll;
         answer_scroll = target_scroll;
+        user_scrolled_chat_ = (target_scroll < answer_max_scroll - 20.0f);
         presentLayered();
     }
 
@@ -3175,18 +3497,23 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             return 0;
 
         case WM_MOUSEWHEEL: {
-            if (self->isAnswerOpen() && self->answer_max_scroll > 0.0f) {
-                int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                float step = self->computeMouseWheelStep(delta);
-                if (step != 0.0f) {
-                    self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
-                    if (!self->config->animations || !self->config->anim_scroll) {
-                        self->answer_scroll = self->target_scroll;
-                        self->presentLayered();
-                    } else {
-                        self->ensureAnimTimer();
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (self->isAnswerOpen()) {
+                if (self->answer_max_scroll > 0.0f) {
+                    float step = self->computeMouseWheelStep(delta);
+                    if (step != 0.0f) {
+                        self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
+                        self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
+                        if (!self->config->animations || !self->config->anim_scroll) {
+                            self->answer_scroll = self->target_scroll;
+                            self->presentLayered();
+                        } else {
+                            self->ensureAnimTimer();
+                        }
                     }
                 }
+            } else {
+                self->scrollListByWheel(delta);
             }
             return 0;
         }
@@ -3267,7 +3594,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     std::vector<float> rYs;
                     std::vector<CatHeader> chs;
                     self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, dY, rYs, chs);
-                    float desiredY = (idx < (int)rYs.size()) ? rYs[idx] : self->sel_pill_y;
+                    float desiredY = (idx < (int)rYs.size() && rYs[idx] > -1000.0f) ? rYs[idx] : self->sel_pill_y;
 
                     if (std::abs(self->sel_pill_y - desiredY) > 0.4f) {
                         if (self->config->animations && self->config->anim_selection) {
@@ -3359,7 +3686,9 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
 
             if (wp == VK_ESCAPE) {
-                if (self->hasChatSelection()) {
+                if (self->clip_viewer_open_) {
+                    self->closeClipViewer();
+                } else if (self->hasChatSelection()) {
                     self->clearChatSelection();
                     self->presentLayered();
                 } else if (!self->quoted_ref_text_.empty()) {
@@ -3534,6 +3863,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                         ? std::max(lineH * 4.0f, viewH - lineH)
                         : (lineH * 2.0f);
                     self->target_scroll = std::clamp(self->target_scroll + (isDown ? mag : -mag), 0.0f, self->answer_max_scroll);
+                    self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
                     if (!self->config->animations || !self->config->anim_scroll) {
                         self->answer_scroll = self->target_scroll;
                         self->presentLayered();
@@ -3543,11 +3873,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 } else {
                     self->flushPendingQuery();
                     if (!self->results.empty()) {
-                        int dir = isDown ? 1 : -1;
+                        int stepAmt = (wp == VK_NEXT || wp == VK_PRIOR) ? std::max(1, self->maxVisibleListRows() - 1) : 1;
+                        int dir = isDown ? stepAmt : -stepAmt;
                         if (self->isInputAtBottom()) dir = -dir;
                         int n = (int)self->results.size();
-                        self->selected_idx = (self->selected_idx + dir + n) % n;
-                        if (!self->config->animations || !self->config->anim_selection) {
+                        if (stepAmt == 1) self->selected_idx = (self->selected_idx + dir + n) % n;
+                        else self->selected_idx = std::clamp(self->selected_idx + dir, 0, n - 1);
+                        bool scrolled = self->ensureSelectedVisible();
+                        if (scrolled || !self->config->animations || !self->config->anim_selection) {
                             int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
                             self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, dY, rYs, chs);
                             if (self->selected_idx < (int)rYs.size()) self->sel_pill_y = rYs[self->selected_idx];
@@ -3568,7 +3901,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 } else if (!self->results.empty() && !ansOpen) {
                     int n = (int)self->results.size();
                     self->selected_idx = shift ? (self->selected_idx - 1 + n) % n : (self->selected_idx + 1) % n;
-                    if (self->config->animations && self->config->anim_selection) self->ensureAnimTimer();
+                    bool scrolled = self->ensureSelectedVisible();
+                    if (scrolled) {
+                        int hdrTop = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
+                        self->computeLayoutMetrics((int)std::round(self->current_height), hdrTop, dY, rYs, chs);
+                        if (self->selected_idx < (int)rYs.size()) self->sel_pill_y = rYs[self->selected_idx];
+                    } else if (self->config->animations && self->config->anim_selection) {
+                        self->ensureAnimTimer();
+                    }
                     self->presentLayered();
                 }
                 return 0;
@@ -3743,6 +4083,30 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 return 0;
             }
 
+            if (self->clip_viewer_open_) {
+                if (PtInRect(&self->clip_back_rc_, pt)) {
+                    self->closeClipViewer();
+                    return 0;
+                }
+                if (PtInRect(&self->clip_copy_rc_, pt)) {
+                    ShellUtils::copyTextToClipboard(h, self->clip_viewer_text_);
+                    return 0;
+                }
+                if (PtInRect(&self->clip_paste_rc_, pt)) {
+                    auto fn = self->clip_viewer_paste_fn_;
+                    self->hide(false);
+                    if (fn) fn();
+                    return 0;
+                }
+            }
+
+            if (self->isListScrollable() && PtInRect(&self->list_scroll_track_, pt)) {
+                self->dragging_list_scrollbar_ = true;
+                if (!self->no_focus_cb_mode_) SetCapture(h);
+                self->scrollListFromTrackY(pt.y);
+                return 0;
+            }
+
             if (self->answer_max_scroll > 1.0f && PtInRect(&self->answer_scroll_track, pt)) {
                 self->dragging_scrollbar = true;
                 SetCapture(h);
@@ -3796,6 +4160,10 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
         case WM_MOUSEMOVE: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (self->dragging_list_scrollbar_) {
+                self->scrollListFromTrackY(pt.y);
+                return 0;
+            }
             if (self->dragging_scrollbar) {
                 self->scrollFromTrackY(pt.y);
                 return 0;
@@ -3836,6 +4204,12 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
         case WM_LBUTTONUP: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (self->dragging_list_scrollbar_) {
+                self->dragging_list_scrollbar_ = false;
+                if (!self->no_focus_cb_mode_) ReleaseCapture();
+                self->presentLayered();
+                return 0;
+            }
             if (self->dragging_scrollbar) {
                 self->dragging_scrollbar = false;
                 ReleaseCapture();

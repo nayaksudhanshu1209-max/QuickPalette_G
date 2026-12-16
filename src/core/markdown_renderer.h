@@ -1473,7 +1473,7 @@ struct DocumentLayout {
                     std::wstring content = (nextM == std::wstring::npos)
                         ? body.substr(fSep + 1)
                         : body.substr(fSep + 1, nextM - fSep - 1);
-                    int k = (tag == L"USER") ? 0 : (tag == L"INFO" ? 2 : 1);
+                    int k = (tag == L"USER") ? 0 : (tag == L"INFO" ? 2 : (tag == L"RAW" ? 3 : 1));
                     std::vector<std::wstring> tImgs;
                     stripTurnImages(content, tImgs);
                     turns.push_back({ k, std::move(content), std::move(tImgs) });
@@ -1608,6 +1608,42 @@ struct DocumentLayout {
                     indexLinesForSelection(hdc, blk.lines, 2.0f, blk.y + 4.0f, 0, false);
                     curY += blk.h + 6.0f;
                     blocks.push_back(std::move(blk));
+                    continue;
+                }
+
+                // Raw Plain Text Turn (e.g., Clipboard View Full Text — exact characters, no Markdown stripping)
+                if (turn.kind == 3) {
+                    std::wstring norm;
+                    norm.reserve(turn.text.size());
+                    for (wchar_t c : turn.text) {
+                        if (c == L'\r') continue;
+                        if (c == L'\t') norm += L"    ";
+                        else norm.push_back(c);
+                    }
+                    std::vector<std::wstring> rawLns;
+                    size_t lp = 0;
+                    while (lp <= norm.size()) {
+                        size_t nl = norm.find(L'\n', lp);
+                        if (nl == std::wstring::npos) { rawLns.push_back(norm.substr(lp)); break; }
+                        rawLns.push_back(norm.substr(lp, nl - lp));
+                        lp = nl + 1;
+                    }
+                    for (const auto& rln : rawLns) {
+                        if (rln.empty()) {
+                            curY += fonts.baseSize * spMult * 0.65f;
+                            continue;
+                        }
+                        LayoutBlock blk;
+                        blk.kind = BlockKind::Paragraph;
+                        blk.y = curY;
+                        std::vector<InlineSpan> sp = { { rln, false, false, false, false, false, 0, L"" } };
+                        blk.lines = wrapRichSpans(hdc, fonts, sp, width, 0, false, false, nullptr, 0.0f, spMult);
+                        float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
+                        blk.h = textH;
+                        indexLinesForSelection(hdc, blk.lines, 0.0f, blk.y, 0, false);
+                        curY += blk.h + 2.0f;
+                        blocks.push_back(std::move(blk));
+                    }
                     continue;
                 }
 
@@ -1751,23 +1787,34 @@ struct DocumentLayout {
                                 blk.kind = BlockKind::Table;
                                 blk.y = curY;
 
-                                std::vector<float> weights(numCols, 64.0f);
-                                for (const auto& r : rawRows) {
+                                std::vector<float> weights(numCols, 72.0f);
+                                for (size_t rIdx = 0; rIdx < rawRows.size(); ++rIdx) {
+                                    const auto& r = rawRows[rIdx];
                                     for (size_t c = 0; c < r.size() && c < numCols; ++c) {
-                                        float lenScore = std::clamp(static_cast<float>(r[c].size()) * 6.5f + 24.0f, 64.0f, 280.0f);
+                                        float cap = (rIdx == 0) ? 180.0f : 220.0f;
+                                        float lenScore = std::clamp(static_cast<float>(r[c].size()) * 5.8f + 34.0f, 72.0f, cap);
                                         weights[c] = std::max(weights[c], lenScore);
                                     }
                                 }
+                                float minCol = std::min(78.0f, std::max(54.0f, width / static_cast<float>(numCols) * 0.65f));
                                 float sumW = 0.0f;
                                 for (float wt : weights) sumW += wt;
                                 blk.col_widths.resize(numCols);
-                                float usedW = 0.0f;
+                                float rawSum = 0.0f;
                                 for (size_t c = 0; c < numCols; ++c) {
-                                    if (c + 1 == numCols) {
-                                        blk.col_widths[c] = std::max(44.0f, width - usedW);
-                                    } else {
-                                        blk.col_widths[c] = std::max(48.0f, (weights[c] / sumW) * width);
-                                        usedW += blk.col_widths[c];
+                                    blk.col_widths[c] = std::max(minCol, (weights[c] / sumW) * width);
+                                    rawSum += blk.col_widths[c];
+                                }
+                                if (rawSum > 1.0f) {
+                                    float scale = width / rawSum;
+                                    float usedW = 0.0f;
+                                    for (size_t c = 0; c < numCols; ++c) {
+                                        if (c + 1 == numCols) {
+                                            blk.col_widths[c] = std::max(44.0f, width - usedW);
+                                        } else {
+                                            blk.col_widths[c] = blk.col_widths[c] * scale;
+                                            usedW += blk.col_widths[c];
+                                        }
                                     }
                                 }
 
