@@ -1320,6 +1320,37 @@ namespace QpMarkdown {
         return out;
     }
 
+
+    inline bool isBareLatexArgCmd(const std::wstring& cmd) {
+        static const std::unordered_map<std::wstring, int> m = {
+            {L"text",1},{L"textrm",1},{L"mathrm",1},{L"textbf",1},{L"mathbf",1},
+            {L"textit",1},{L"mathit",1},{L"texttt",1},{L"mathbb",1},{L"mathcal",1},
+            {L"ce",1},{L"SI",2},{L"qty",2},{L"si",1},{L"unit",1},{L"num",1},
+            {L"frac",2},{L"dfrac",2},{L"tfrac",2},{L"cfrac",2},{L"binom",2},{L"dbinom",2},{L"tbinom",2},
+            {L"sqrt",1},{L"vec",1},{L"hat",1},{L"bar",1},{L"overline",1},{L"tilde",1},
+            {L"dot",1},{L"ddot",1},{L"boxed",1},{L"cancel",1},{L"underline",1},
+            {L"overset",2},{L"underset",2},{L"stackrel",2},
+            {L"xrightarrow",1},{L"xleftarrow",1},{L"xrightleftharpoons",1}
+        };
+        return m.find(cmd) != m.end();
+    }
+
+    inline int bareLatexArgCount(const std::wstring& cmd) {
+        if (cmd == L"frac" || cmd == L"dfrac" || cmd == L"tfrac" || cmd == L"cfrac" ||
+            cmd == L"binom" || cmd == L"dbinom" || cmd == L"tbinom" ||
+            cmd == L"SI" || cmd == L"qty" ||
+            cmd == L"overset" || cmd == L"underset" || cmd == L"stackrel") return 2;
+        return 1;
+    }
+
+    inline bool isWindowsPathBackslash(const std::wstring& s, size_t bsPos, size_t cmdEnd) {
+        // Reject C:\... or ...\foo\bar paths
+        if (bsPos >= 1 && s[bsPos - 1] == L':') return true;
+        if (cmdEnd < s.size() && s[cmdEnd] == L'\\') return true;
+        if (bsPos >= 2 && s[bsPos - 1] == L'\\') return true;
+        return false;
+    }
+
     inline void parseInlineImpl(const std::wstring& s, bool bold, bool italic, bool strike,
                                 int script, std::vector<InlineSpan>& out) {
         size_t i = 0;
@@ -1378,6 +1409,59 @@ namespace QpMarkdown {
                     pushSpanMerged(out, std::wstring(1, nxt), bold, italic, false, strike, false, script);
                     i += 2;
                     continue;
+                }
+                // Bare (undelimited) LaTeX commands outside $...$ (e.g., \text{rxn}, \frac{a}{b}, \ce{H2O}, \Delta)
+                if (iswalpha(nxt)) {
+                    size_t cmdStart = i + 1;
+                    size_t cmdEnd = cmdStart;
+                    while (cmdEnd < n && iswalpha(s[cmdEnd])) cmdEnd++;
+                    std::wstring cmd = s.substr(cmdStart, cmdEnd - cmdStart);
+
+                    if (!isWindowsPathBackslash(s, i, cmdEnd)) {
+                        if (isBareLatexArgCmd(cmd)) {
+                            size_t pk = cmdEnd;
+                            while (pk < n && s[pk] == L' ') pk++;
+                            // Require '{' or '[' immediately after arg-taking command (prevents false hits on file paths)
+                            if (pk < n && (s[pk] == L'{' || s[pk] == L'[')) {
+                                size_t endPos = pk;
+                                if (s[endPos] == L'[') readLatexOptBracket(s, endPos);
+                                int needArgs = bareLatexArgCount(cmd);
+                                bool okArgs = true;
+                                for (int a = 0; a < needArgs; ++a) {
+                                    while (endPos < n && s[endPos] == L' ') endPos++;
+                                    if (endPos < n && s[endPos] == L'{') {
+                                        readLatexGroup(s, endPos);
+                                    } else {
+                                        okArgs = false;
+                                        break;
+                                    }
+                                }
+                                if (okArgs) {
+                                    parseLatexSpans(s.substr(i, endPos - i), bold, italic, script, out, true);
+                                    i = endPos;
+                                    continue;
+                                }
+                            }
+                        } else if (isLatexSizeOrLayoutCmd(cmd)) {
+                            // Strip leaked bare \bigl, \bigr, \Bigl, \Bigr, \left, \right
+                            size_t after = cmdEnd;
+                            if ((cmd == L"left" || cmd == L"right") && after < n && s[after] == L'.') after++;
+                            i = after;
+                            continue;
+                        } else {
+                            const auto& tbl = latexSymbolTable();
+                            auto it = tbl.find(cmd);
+                            if (it != tbl.end()) {
+                                bool safeAfter = (cmdEnd >= n || (!iswalnum(s[cmdEnd]) && s[cmdEnd] != L'\\' && s[cmdEnd] != L'/'));
+                                bool safeBefore = (i == 0 || (s[i - 1] != L':' && s[i - 1] != L'/'));
+                                if (safeAfter && safeBefore) {
+                                    pushSpanMerged(out, it->second, bold, false, false, strike, false, script);
+                                    i = cmdEnd;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1452,6 +1536,51 @@ namespace QpMarkdown {
                 if (end != std::wstring::npos && end > i + 1 && s[end - 1] != L' ') {
                     parseInlineImpl(s.substr(i + 1, end - i - 1), bold, true, strike, script, out);
                     i = end + 1;
+                    continue;
+                }
+            }
+
+            // Bare braced subscript/superscript outside $...$ (e.g. ΔH_{\text{rxn}}, ΣH_{\text{products}}, Fe^{2+}, 10^{-5})
+            if ((s[i] == L'_' || s[i] == L'^') && i > 0 && !iswspace(s[i - 1]) &&
+                i + 1 < n && s[i + 1] == L'{') {
+                int sc = (s[i] == L'^') ? 1 : -1;
+                size_t gPos = i + 1;
+                std::wstring grp = readLatexGroup(s, gPos);
+                if (!grp.empty()) {
+                    parseLatexSpans(grp, bold, false, sc, out, false);
+                    i = gPos;
+                    continue;
+                }
+            }
+
+            // Bare simple exponent outside $...$ (e.g. m/s^2, 10^-5, x^2, Fe^2+, Cl^-)
+            if (s[i] == L'^' && i > 0 && !iswspace(s[i - 1]) && i + 1 < n && !iswspace(s[i + 1])) {
+                size_t k = i + 1;
+                std::wstring tok;
+                if (s[k] == L'-' || s[k] == L'+') {
+                    tok.push_back(s[k] == L'-' ? L'\u2212' : L'+');
+                    k++;
+                }
+                while (k < n && iswdigit(s[k])) tok.push_back(s[k++]);
+                if (!tok.empty() && k < n && (s[k] == L'+' || s[k] == L'-')) {
+                    tok.push_back(s[k] == L'-' ? L'\u2212' : L'+');
+                    k++;
+                }
+                if (!tok.empty()) {
+                    pushSpanMerged(out, tok, bold, false, false, strike, false, 1);
+                    i = k;
+                    continue;
+                }
+            }
+
+            // Bare numeric subscript outside $...$ (e.g. H_2O, CO_2, v_0, x_1 — never breaks snake_case_2)
+            if (s[i] == L'_' && i > 0 && iswalpha(s[i - 1]) && i + 1 < n && iswdigit(s[i + 1])) {
+                size_t k = i + 1;
+                while (k < n && iswdigit(s[k])) k++;
+                bool looksSnake = (k < n && (s[k] == L'_' || (s[k] >= L'a' && s[k] <= L'z')));
+                if (!looksSnake) {
+                    pushSpanMerged(out, s.substr(i + 1, k - (i + 1)), bold, false, false, strike, false, -1);
+                    i = k;
                     continue;
                 }
             }
@@ -2940,34 +3069,58 @@ struct DocumentLayout {
                                 blk.kind = BlockKind::Table;
                                 blk.y = curY;
 
-                                std::vector<float> weights(numCols, 72.0f);
+                                // Pre-parse inline spans so column sizing measures rendered text, not raw LaTeX tokens
+                                std::vector<std::vector<std::vector<InlineSpan>>> parsedCells(rawRows.size());
+                                std::vector<float> weights(numCols, 64.0f);
+                                std::vector<float> minCols(numCols, 58.0f);
                                 for (size_t rIdx = 0; rIdx < rawRows.size(); ++rIdx) {
-                                    const auto& r = rawRows[rIdx];
-                                    for (size_t c = 0; c < r.size() && c < numCols; ++c) {
-                                        float cap = (rIdx == 0) ? 180.0f : 220.0f;
-                                        float lenScore = std::clamp(static_cast<float>(r[c].size()) * 5.8f + 34.0f, 72.0f, cap);
+                                    parsedCells[rIdx].resize(numCols);
+                                    for (size_t c = 0; c < numCols; ++c) {
+                                        std::wstring cellTxt = (c < rawRows[rIdx].size()) ? rawRows[rIdx][c] : L"";
+                                        parsedCells[rIdx][c] = parseInline(cellTxt);
+                                        std::wstring visTxt;
+                                        for (const auto& sp : parsedCells[rIdx][c]) visTxt += sp.text;
+                                        float cap = (rIdx == 0) ? 160.0f : 210.0f;
+                                        float lenScore = std::clamp(static_cast<float>(visTxt.size()) * 6.2f + 28.0f, 64.0f, cap);
                                         weights[c] = std::max(weights[c], lenScore);
+                                        if (rIdx == 0 && !visTxt.empty()) {
+                                            // Keep longest single header word (e.g. "Symbol", "Meaning") from splitting mid-word
+                                            float maxWordW = 0.0f;
+                                            size_t wi = 0;
+                                            while (wi < visTxt.size()) {
+                                                while (wi < visTxt.size() && visTxt[wi] == L' ') wi++;
+                                                size_t ws = wi;
+                                                while (wi < visTxt.size() && visTxt[wi] != L' ') wi++;
+                                                if (wi > ws) {
+                                                    maxWordW = std::max(maxWordW, measureFastW(hdc, fonts.bold, visTxt.substr(ws, wi - ws)));
+                                                }
+                                            }
+                                            minCols[c] = std::clamp(maxWordW + 20.0f, 58.0f, std::min(108.0f, width / static_cast<float>(numCols) * 1.15f));
+                                        }
                                     }
                                 }
-                                float minCol = std::min(78.0f, std::max(54.0f, width / static_cast<float>(numCols) * 0.65f));
-                                float sumW = 0.0f;
-                                for (float wt : weights) sumW += wt;
-                                blk.col_widths.resize(numCols);
-                                float rawSum = 0.0f;
-                                for (size_t c = 0; c < numCols; ++c) {
-                                    blk.col_widths[c] = std::max(minCol, (weights[c] / sumW) * width);
-                                    rawSum += blk.col_widths[c];
+                                float sumMin = 0.0f;
+                                for (float mc : minCols) sumMin += mc;
+                                if (sumMin > width && sumMin > 1.0f) {
+                                    float sc = width / sumMin;
+                                    for (float& mc : minCols) mc *= sc;
+                                    sumMin = width;
                                 }
-                                if (rawSum > 1.0f) {
-                                    float scale = width / rawSum;
-                                    float usedW = 0.0f;
-                                    for (size_t c = 0; c < numCols; ++c) {
-                                        if (c + 1 == numCols) {
-                                            blk.col_widths[c] = std::max(44.0f, width - usedW);
-                                        } else {
-                                            blk.col_widths[c] = blk.col_widths[c] * scale;
-                                            usedW += blk.col_widths[c];
-                                        }
+                                float extraW = std::max(0.0f, width - sumMin);
+                                float sumExtraWt = 0.0f;
+                                std::vector<float> extraWts(numCols, 0.0f);
+                                for (size_t c = 0; c < numCols; ++c) {
+                                    extraWts[c] = std::max(1.0f, weights[c] - minCols[c]);
+                                    sumExtraWt += extraWts[c];
+                                }
+                                blk.col_widths.resize(numCols);
+                                float usedW = 0.0f;
+                                for (size_t c = 0; c < numCols; ++c) {
+                                    if (c + 1 == numCols) {
+                                        blk.col_widths[c] = std::max(44.0f, width - usedW);
+                                    } else {
+                                        blk.col_widths[c] = minCols[c] + (sumExtraWt > 0.0f ? (extraW * (extraWts[c] / sumExtraWt)) : 0.0f);
+                                        usedW += blk.col_widths[c];
                                     }
                                 }
 
@@ -2981,8 +3134,7 @@ struct DocumentLayout {
 
                                     float cx = 0.0f;
                                     for (size_t cIdx = 0; cIdx < numCols; ++cIdx) {
-                                        std::wstring cellTxt = (cIdx < rawRows[rIdx].size()) ? rawRows[rIdx][cIdx] : L"";
-                                        auto sp = parseInline(cellTxt);
+                                        const auto& sp = parsedCells[rIdx][cIdx];
                                         tr.cells[cIdx] = wrapRichSpans(hdc, fonts, sp,
                                             std::max(32.0f, blk.col_widths[cIdx] - 16.0f), 0, tr.is_header, false, nullptr, 0.0f, spMult);
                                         indexLinesForSelection(hdc, tr.cells[cIdx], cx + 8.0f, blk.y + rowY + 7.0f, 0, tr.is_header);

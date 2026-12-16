@@ -468,6 +468,21 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     // ==================== LIVE MODEL AUTO-FETCH & COOLDOWN ROUTING ====================
+    static bool isModelTermsOrUnsupportedError(const std::string& errBody) {
+        std::string low = toLowerAscii(errBody);
+        return (low.find("model_terms_required") != std::string::npos ||
+                low.find("requires terms acceptance") != std::string::npos ||
+                low.find("does not support chat completions") != std::string::npos ||
+                low.find("model_decommissioned") != std::string::npos ||
+                low.find("has been decommissioned") != std::string::npos);
+    }
+
+    void markModelCooldownMs(int provider, const std::wstring& model, ULONGLONG durationMs) {
+        if (durationMs == 0) return;
+        std::lock_guard<std::mutex> lock(model_mtx_);
+        model_cooldown_until_[cooldownKey(provider, model)] = GetTickCount64() + durationMs;
+    }
+
     void markModelCooldown(int provider, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
         ULONGLONG durationMs = 0;
         if (status == 503 || status == 500 || status == 502 || status == 504) {
@@ -481,10 +496,7 @@ class QuickAnswerPlugin : public IPlugin {
         } else if (status == 404) {
             durationMs = 3600000ULL;
         }
-        if (durationMs == 0) return;
-
-        std::lock_guard<std::mutex> lock(model_mtx_);
-        model_cooldown_until_[cooldownKey(provider, model)] = GetTickCount64() + durationMs;
+        markModelCooldownMs(provider, model, durationMs);
     }
 
     bool isModelCoolingDown(int provider, const std::wstring& model) {
@@ -492,6 +504,14 @@ class QuickAnswerPlugin : public IPlugin {
         auto it = model_cooldown_until_.find(cooldownKey(provider, model));
         if (it == model_cooldown_until_.end()) return false;
         return GetTickCount64() < it->second;
+    }
+
+    bool isModelBlockedForSession(int provider, const std::wstring& model) {
+        std::lock_guard<std::mutex> lock(model_mtx_);
+        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
+        if (it == model_cooldown_until_.end()) return false;
+        ULONGLONG now = GetTickCount64();
+        return it->second > now && (it->second - now) > 600000ULL;
     }
 
     static int rankGeminiModel(const std::string& lowName) {
@@ -543,9 +563,11 @@ class QuickAnswerPlugin : public IPlugin {
         if (lowName.find("gpt-oss-120b") != std::string::npos) score += 320;
         else if (lowName.find("qwen3.8-27b") != std::string::npos) score += 300;
         else if (lowName.find("gpt-oss-20b") != std::string::npos) score += 280;
-        else if (lowName.find("muse-spark") != std::string::npos) score += 250;
+        else if (lowName.find("llama-4-maverick") != std::string::npos) score += 240;
+        else if (lowName.find("llama-4-scout") != std::string::npos) score += 230;
         else if (lowName.find("llama-3.3-70b") != std::string::npos) score += 210;
         else if (lowName.find("llama-3.1-8b") != std::string::npos) score += 190;
+        else if (lowName.find("muse-spark") != std::string::npos) score = 20; // Gated: requires Console terms acceptance
         else if (lowName.find("qwen") != std::string::npos || lowName.find("llama") != std::string::npos) score += 150;
         return score;
     }
@@ -704,16 +726,21 @@ class QuickAnswerPlugin : public IPlugin {
                 addUnique(0, L"gemini-3.1-flash-lite");
                 addUnique(0, L"gemma-4-31b-it");
             } else {
+                bool userPickedMuse = (toLower(groqPrimary).find(L"muse-spark") != std::wstring::npos);
                 addUnique(1, groqPrimary);
-                for (const auto& m : AiModels::Registry::instance().getModels(1)) addUnique(1, m);
+                for (const auto& m : AiModels::Registry::instance().getModels(1)) {
+                    // Never auto-failover onto gated Muse Spark unless the user explicitly selected it
+                    if (!userPickedMuse && toLower(m).find(L"muse-spark") != std::wstring::npos) continue;
+                    addUnique(1, m);
+                }
                 if (hasImages) {
                     addUnique(1, L"qwen/qwen3.8-27b");
-                    addUnique(1, L"meta-models/muse-spark-open");
+                    addUnique(1, L"meta-llama/llama-4-scout-17b-16e-instruct");
                 } else {
                     addUnique(1, L"openai/gpt-oss-120b");
                     addUnique(1, L"qwen/qwen3.8-27b");
                     addUnique(1, L"openai/gpt-oss-20b");
-                    addUnique(1, L"meta-models/muse-spark-open");
+                    addUnique(1, L"llama-3.3-70b-versatile");
                 }
             }
         };
@@ -731,7 +758,10 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::vector<ModelTarget> healthy;
         std::vector<ModelTarget> cooling;
-        for (const auto& t : ordered) {
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            const auto& t = ordered[i];
+            // Drop terms-gated / decommissioned models from fallback completely (unless user's sole primary)
+            if (i > 0 && isModelBlockedForSession(t.provider, t.model)) continue;
             if (isModelCoolingDown(t.provider, t.model)) cooling.push_back(t);
             else healthy.push_back(t);
         }
@@ -1121,7 +1151,7 @@ class QuickAnswerPlugin : public IPlugin {
         std::string body = "{";
         if (!minimalPayload && !isGemma) {
             std::string sysPrompt =
-                "Respond using clean Markdown (headings, bold, bullet lists, code blocks where helpful). Do not generate images, audio, video, or files.";
+                "Respond using clean Markdown (headings, bold, bullet lists, code blocks where helpful). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside table cells. Do not generate images, audio, video, or files.";
             if (effThink == L"minimal" || effThink == L"low") {
                 sysPrompt += " Be direct and concise.";
             }
@@ -1188,7 +1218,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         // Stable system message maximizes Groq automatic Prompt Caching
         const std::string sysPrompt =
-            "Respond clearly using clean Markdown (bold, lists, headings, code blocks where helpful). Be direct and concise.";
+            "Respond clearly using clean Markdown (bold, lists, headings, code blocks where helpful). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside table cells. Be direct and concise.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
         // Smart character/token budget trimmer (~18K chars ≈ 4.5K tokens) to stay safely under Groq's 8K TPM cap
@@ -1537,8 +1567,13 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // HTTP 400 on optional parameter: retry SAME model ONCE with bare minimal payload before falling back
+                    // HTTP 400: terms-gated or non-chat model -> block for session & skip immediately without retrying
                     if (lastNetOk && lastStatus == 400) {
+                        if (isModelTermsOrUnsupportedError(lastErrorBody)) {
+                            markModelCooldownMs(target.provider, target.model, 86400000ULL);
+                            lastFailReason = shortM + L" (terms/unsupported)";
+                            break;
+                        }
                         if (!useMinimalRetry && attempt + 1 < maxTries) {
                             useMinimalRetry = true;
                             continue;
