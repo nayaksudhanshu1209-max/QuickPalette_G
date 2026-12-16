@@ -211,6 +211,91 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
+    static void skipJsonWs(const std::string& json, size_t& pos) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n'))
+            pos++;
+    }
+
+    static void skipJsonValue(const std::string& json, size_t& pos) {
+        skipJsonWs(json, pos);
+        if (pos >= json.size()) return;
+        char c = json[pos];
+        if (c == '"') {
+            pos++;
+            while (pos < json.size()) {
+                char ch = json[pos++];
+                if (ch == '\\' && pos < json.size()) pos++;
+                else if (ch == '"') break;
+            }
+        } else if (c == '{' || c == '[') {
+            char open = c, close = (c == '{') ? '}' : ']';
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char ch = json[pos++];
+                if (inStr) {
+                    if (ch == '\\' && pos < json.size()) pos++;
+                    else if (ch == '"') inStr = false;
+                } else {
+                    if (ch == '"') inStr = true;
+                    else if (ch == open) depth++;
+                    else if (ch == close) {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+            }
+        } else {
+            while (pos < json.size() && json[pos] != ',' && json[pos] != '}' && json[pos] != ']')
+                pos++;
+        }
+    }
+
+    // Safe depth-1 JSON object lookup: skips string contents & nested objects so embedded quotes never spoof keys
+    static bool findTopLevelFieldPos(const std::string& obj, const std::string& targetKey, size_t& outValPos) {
+        size_t pos = 0;
+        skipJsonWs(obj, pos);
+        if (pos >= obj.size() || obj[pos] != '{') return false;
+        pos++;
+        while (pos < obj.size()) {
+            skipJsonWs(obj, pos);
+            if (pos >= obj.size() || obj[pos] == '}') return false;
+            if (obj[pos] == ',') { pos++; continue; }
+            if (obj[pos] != '"') { pos++; continue; }
+            pos++;
+            std::string key = readJsonStringAt(obj, pos);
+            skipJsonWs(obj, pos);
+            if (pos >= obj.size() || obj[pos] != ':') return false;
+            pos++;
+            skipJsonWs(obj, pos);
+            if (key == targetKey) {
+                outValPos = pos;
+                return true;
+            }
+            skipJsonValue(obj, pos);
+        }
+        return false;
+    }
+
+    static std::string extractTopLevelString(const std::string& obj, const std::string& targetKey) {
+        size_t valPos = 0;
+        if (!findTopLevelFieldPos(obj, targetKey, valPos)) return "";
+        if (valPos >= obj.size() || obj[valPos] != '"') return "";
+        valPos++;
+        return readJsonStringAt(obj, valPos);
+    }
+
+    // True ONLY if the SSE JSON payload actually has a top-level "error": { ... } object (never "error": null or text!)
+    static bool hasTopLevelErrorObject(const std::string& json) {
+        size_t valPos = 0;
+        if (!findTopLevelFieldPos(json, "error", valPos)) return false;
+        return (valPos < json.size() && objCharIsObjectOrString(json[valPos]));
+    }
+
+    static bool objCharIsObjectOrString(char c) {
+        return c == '{' || c == '"';
+    }
+
     static std::string extractJsonStringField(const std::string& json, const std::string& field, size_t startPos = 0) {
         std::string key = "\"" + field + "\"";
         size_t pos = json.find(key, startPos);
@@ -218,8 +303,7 @@ class QuickAnswerPlugin : public IPlugin {
         pos = json.find(':', pos + key.size());
         if (pos == std::string::npos) return "";
         pos++;
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n'))
-            pos++;
+        skipJsonWs(json, pos);
         if (pos >= json.size() || json[pos] != '"') return "";
         pos++;
         return readJsonStringAt(json, pos);
@@ -246,32 +330,16 @@ class QuickAnswerPlugin : public IPlugin {
             if (json[pos] != '{') { pos++; continue; }
 
             size_t objStart = pos;
-            int depth = 0;
-            bool inStr = false;
-            while (pos < json.size()) {
-                char c = json[pos++];
-                if (inStr) {
-                    if (c == '\\' && pos < json.size()) pos++;
-                    else if (c == '"') inStr = false;
-                } else {
-                    if (c == '"') inStr = true;
-                    else if (c == '{') depth++;
-                    else if (c == '}') {
-                        depth--;
-                        if (depth == 0) break;
-                    }
-                }
-            }
-
+            skipJsonValue(json, pos);
             std::string partObj = json.substr(objStart, pos - objStart);
-            bool isThought = (partObj.find("\"thought\":true") != std::string::npos ||
-                              partObj.find("\"thought\": true") != std::string::npos);
-            if (isThought) {
+
+            size_t thPos = 0;
+            if (findTopLevelFieldPos(partObj, "thought", thPos) && partObj.compare(thPos, 4, "true") == 0) {
                 skippedThought = true;
                 continue;
             }
 
-            std::string txt = extractJsonStringField(partObj, "text", 0);
+            std::string txt = extractTopLevelString(partObj, "text");
             if (!txt.empty()) text += txt;
         }
 
@@ -284,36 +352,64 @@ class QuickAnswerPlugin : public IPlugin {
     static void extractGroqDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
         outContent.clear();
         outReasoning.clear();
-        size_t deltaPos = json.find("\"delta\"");
-        if (deltaPos == std::string::npos) deltaPos = json.find("\"message\"");
-        if (deltaPos == std::string::npos) return;
-        size_t objStart = json.find('{', deltaPos);
-        if (objStart == std::string::npos) return;
 
-        size_t pos = objStart;
-        int depth = 0;
-        bool inStr = false;
-        while (pos < json.size()) {
-            char c = json[pos++];
-            if (inStr) {
-                if (c == '\\' && pos < json.size()) pos++;
-                else if (c == '"') inStr = false;
-            } else {
-                if (c == '"') inStr = true;
-                else if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) break;
-                }
-            }
+        size_t choicesVal = 0;
+        if (!findTopLevelFieldPos(json, "choices", choicesVal) || choicesVal >= json.size() || json[choicesVal] != '[') {
+            return;
         }
-        std::string deltaObj = json.substr(objStart, pos - objStart);
-        outContent = extractJsonStringField(deltaObj, "content", 0);
-        outReasoning = extractJsonStringField(deltaObj, "reasoning", 0);
+        size_t pos = choicesVal + 1;
+        skipJsonWs(json, pos);
+        if (pos >= json.size() || json[pos] != '{') return;
+
+        size_t choiceStart = pos;
+        skipJsonValue(json, pos);
+        std::string choiceObj = json.substr(choiceStart, pos - choiceStart);
+
+        size_t deltaVal = 0;
+        if (!findTopLevelFieldPos(choiceObj, "delta", deltaVal)) {
+            if (!findTopLevelFieldPos(choiceObj, "message", deltaVal)) return;
+        }
+        if (deltaVal >= choiceObj.size() || choiceObj[deltaVal] != '{') return;
+
+        size_t dPos = deltaVal;
+        skipJsonValue(choiceObj, dPos);
+        std::string deltaObj = choiceObj.substr(deltaVal, dPos - deltaVal);
+
+        outContent = extractTopLevelString(deltaObj, "content");
+        outReasoning = extractTopLevelString(deltaObj, "reasoning");
+        if (outReasoning.empty()) {
+            outReasoning = extractTopLevelString(deltaObj, "reasoning_content");
+        }
+    }
+
+    // Strips <think>...</think> blocks (including in-progress streaming <think> blocks) when reasoning is hidden
+    static std::string stripThinkTags(const std::string& raw) {
+        std::string out;
+        out.reserve(raw.size());
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t open = raw.find("<think>", pos);
+            if (open == std::string::npos) {
+                out.append(raw, pos, std::string::npos);
+                break;
+            }
+            out.append(raw, pos, open - pos);
+            size_t close = raw.find("</think>", open + 7);
+            if (close == std::string::npos) {
+                // Still streaming inside <think>...</think>; hide until closing tag arrives
+                break;
+            }
+            pos = close + 8;
+            while (pos < raw.size() && (raw[pos] == '\n' || raw[pos] == '\r')) pos++;
+        }
+        return out;
     }
 
     static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content, bool showReasoning) {
-        if (!showReasoning || reasoning.empty()) return content;
+        if (!showReasoning) {
+            return stripThinkTags(content);
+        }
+        if (reasoning.empty()) return content;
         std::string out = "> *Thinking:* ";
         for (char c : reasoning) {
             if (c == '\r') continue;
@@ -434,27 +530,11 @@ class QuickAnswerPlugin : public IPlugin {
             if (resp[pos] != '{') { pos++; continue; }
 
             size_t objStart = pos;
-            int depth = 0;
-            bool inStr = false;
-            while (pos < resp.size()) {
-                char c = resp[pos++];
-                if (inStr) {
-                    if (c == '\\' && pos < resp.size()) pos++;
-                    else if (c == '"') inStr = false;
-                } else {
-                    if (c == '"') inStr = true;
-                    else if (c == '{') depth++;
-                    else if (c == '}') {
-                        depth--;
-                        if (depth == 0) break;
-                    }
-                }
-            }
-
+            skipJsonValue(resp, pos);
             std::string obj = resp.substr(objStart, pos - objStart);
             if (obj.find("\"generateContent\"") == std::string::npos) continue;
 
-            std::string name = extractJsonStringField(obj, "name", 0);
+            std::string name = extractTopLevelString(obj, "name");
             if (name.rfind("models/", 0) == 0) name = name.substr(7);
             if (name.empty()) continue;
 
@@ -498,29 +578,14 @@ class QuickAnswerPlugin : public IPlugin {
             if (resp[pos] != '{') { pos++; continue; }
 
             size_t objStart = pos;
-            int depth = 0;
-            bool inStr = false;
-            while (pos < resp.size()) {
-                char c = resp[pos++];
-                if (inStr) {
-                    if (c == '\\' && pos < resp.size()) pos++;
-                    else if (c == '"') inStr = false;
-                } else {
-                    if (c == '"') inStr = true;
-                    else if (c == '{') depth++;
-                    else if (c == '}') {
-                        depth--;
-                        if (depth == 0) break;
-                    }
-                }
-            }
-
+            skipJsonValue(resp, pos);
             std::string obj = resp.substr(objStart, pos - objStart);
-            if (obj.find("\"active\":false") != std::string::npos ||
-                obj.find("\"active\": false") != std::string::npos) {
+
+            size_t actPos = 0;
+            if (findTopLevelFieldPos(obj, "active", actPos) && obj.compare(actPos, 5, "false") == 0) {
                 continue;
             }
-            std::string id = extractJsonStringField(obj, "id", 0);
+            std::string id = extractTopLevelString(obj, "id");
             if (id.empty()) continue;
 
             int score = rankGroqModel(toLowerAscii(id));
@@ -616,11 +681,9 @@ class QuickAnswerPlugin : public IPlugin {
         if (autoFailover) {
             appendProviderPool(1 - firstProv);
         } else if (hasImages && firstProv == 1 && ordered.empty() && hasGeminiKey) {
-            // Even without general failover, rescue image prompt if Groq has no vision model
             appendProviderPool(0);
         }
 
-        // Healthy (non-cooling-down) models first, cooling-down models last as fallback
         std::vector<ModelTarget> healthy;
         std::vector<ModelTarget> cooling;
         for (const auto& t : ordered) {
@@ -1004,23 +1067,24 @@ class QuickAnswerPlugin : public IPlugin {
 
     static std::string buildGeminiRequestJson(const std::string& contentsJson,
                                               const std::wstring& model,
-                                              const std::wstring& requestedThinkingLevel) {
+                                              const std::wstring& requestedThinkingLevel,
+                                              bool minimalPayload = false) {
         const std::wstring lowModel = toLower(model);
         const std::wstring effThink = AiModels::clampThinkingLevel(0, model, requestedThinkingLevel);
         const bool isGemma = AiModels::isGemmaModel(model);
 
         std::string body = "{";
-        if (!isGemma) {
+        if (!minimalPayload && !isGemma) {
             std::string sysPrompt =
-                "Respond using text and Markdown only. Do not generate, embed, or attach images, audio, video, or downloadable files.";
+                "Respond using clean Markdown (headings, bold, bullet lists, code blocks where helpful). Do not generate images, audio, video, or files.";
             if (effThink == L"minimal" || effThink == L"low") {
-                sysPrompt += " Be direct, concise, and answer immediately without unnecessary preamble.";
+                sysPrompt += " Be direct and concise.";
             }
             body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
         }
 
         bool isFlashLiteNativeMinimal = (lowModel.find(L"flash-lite") != std::wstring::npos && effThink == L"minimal");
-        if (effThink != L"off" && !isFlashLiteNativeMinimal) {
+        if (!minimalPayload && effThink != L"off" && !isFlashLiteNativeMinimal) {
             std::string lvlUpper = toUpperAscii(AppConfig::toUtf8(effThink));
             body += "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"" + lvlUpper + "\"}},";
         }
@@ -1034,42 +1098,52 @@ class QuickAnswerPlugin : public IPlugin {
                                             const std::wstring& requestedThinkingLevel,
                                             bool browserSearch,
                                             bool codeExec,
-                                            bool showReasoning) {
-        const std::string effApi = AiModels::groqReasoningEffortApiValue(model, requestedThinkingLevel);
-        const bool isReasoning = AiModels::isGroqReasoningModel(model);
+                                            bool showReasoning,
+                                            bool minimalPayload = false) {
+        const std::wstring lowModel = toLower(model);
+        const bool isGptOss = (lowModel.find(L"gpt-oss") != std::wstring::npos);
+        const bool isQwen3  = (lowModel.find(L"qwen3") != std::wstring::npos);
         const bool supportsTools = AiModels::isGroqToolModel(model);
         const size_t maxImgs = AiModels::maxImagesForGroqModel(model);
+        const std::string effApi = AiModels::groqReasoningEffortApiValue(model, requestedThinkingLevel);
 
         std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) + "\",\"stream\":true";
 
-        if (!effApi.empty()) {
-            body += ",\"reasoning_effort\":\"" + effApi + "\"";
-        }
-        if (isReasoning) {
-            // Mutually exclusive with reasoning_format; works safely alongside built-in tools
-            body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
+        if (!minimalPayload) {
+            if (!effApi.empty()) {
+                body += ",\"reasoning_effort\":\"" + effApi + "\"";
+            }
+
+            // Per Groq docs: GPT-OSS separates reasoning into delta.reasoning by default;
+            // omitting include_reasoning avoids streaming quirks while client-side filtering keeps answers clean.
+            // Qwen 3 uses reasoning_format ("parsed" / "hidden") instead of include_reasoning.
+            if (isQwen3) {
+                body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
+            } else if (!isGptOss && AiModels::isGroqReasoningModel(model) && showReasoning) {
+                body += ",\"include_reasoning\":true";
+            }
+
+            if (supportsTools && (browserSearch || codeExec)) {
+                body += ",\"tools\":[";
+                bool firstTool = true;
+                if (browserSearch) {
+                    body += "{\"type\":\"browser_search\"}";
+                    firstTool = false;
+                }
+                if (codeExec) {
+                    if (!firstTool) body += ",";
+                    body += "{\"type\":\"code_interpreter\"}";
+                }
+                body += "]";
+            }
         }
 
-        if (supportsTools && (browserSearch || codeExec)) {
-            body += ",\"tools\":[";
-            bool firstTool = true;
-            if (browserSearch) {
-                body += "{\"type\":\"browser_search\"}";
-                firstTool = false;
-            }
-            if (codeExec) {
-                if (!firstTool) body += ",";
-                body += "{\"type\":\"code_interpreter\"}";
-            }
-            body += "]";
-        }
-
-        // Stable system message maximizes Groq automatic Prompt Caching (cached tokens bypass rate limits)
+        // Stable system message maximizes Groq automatic Prompt Caching
         const std::string sysPrompt =
-            "Respond clearly using text and Markdown. Be direct and concise without unnecessary preamble.";
+            "Respond clearly using clean Markdown (bold, lists, headings, code blocks where helpful). Be direct and concise.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
-        // Cap Groq history to the latest 6 turns so free-tier 8K TPM does not overflow on long threads
+        // Cap Groq history to latest 6 turns so free-tier 8K TPM does not overflow on long threads
         size_t startIdx = (list.size() > 6) ? (list.size() - 6) : 0;
         size_t imgStartIdx = (list.size() > 2) ? (list.size() - 2) : 0;
 
@@ -1240,6 +1314,7 @@ class QuickAnswerPlugin : public IPlugin {
             DWORD lastStatus = 0;
             std::string lastErrorBody;
             std::wstring lastNetErr;
+            std::wstring lastFailReason;
 
             for (size_t idx = 0; idx < candidates.size() && !succeeded; ++idx) {
                 const ModelTarget target = candidates[idx];
@@ -1249,21 +1324,28 @@ class QuickAnswerPlugin : public IPlugin {
                 }
                 triedKeys.push_back(tKey);
 
+                // Actively track prompt sent to this model
+                AiModels::UsageTracker::instance().recordPrompt(target.model, ctx_ ? ctx_->config : nullptr);
+
                 const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
                 const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider, target.model)) ? 2 : 1;
-
-                const std::string body = (target.provider == 1)
-                    ? buildGroqRequestJson(snapshot, target.model, thinkingLevel,
-                                           groqBrowserSearch, groqCodeExec, groqShowReasoning)
-                    : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel);
+                bool useMinimalRetry = false;
 
                 for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
                     if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                        std::wstring routeMsg = lastFailReason.empty()
+                            ? (L"Routing to " + pillLabel + L"...")
+                            : (lastFailReason + L" -> Routing to " + pillLabel + L"...");
                         ctx_->show_answer_card(
                             pillLabel + L" \u00B7 Switching...",
-                            formatTranscript(snapshot, L"Routing to " + pillLabel + L"...")
+                            formatTranscript(snapshot, routeMsg)
                         );
                     }
+
+                    const std::string body = (target.provider == 1)
+                        ? buildGroqRequestJson(snapshot, target.model, thinkingLevel,
+                                               groqBrowserSearch, groqCodeExec, groqShowReasoning, useMinimalRetry)
+                        : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, useMinimalRetry);
 
                     std::string repContent;
                     std::string repReasoning;
@@ -1302,7 +1384,7 @@ class QuickAnswerPlugin : public IPlugin {
                         std::string payload = line.substr(start);
                         if (payload.empty() || payload == "[DONE]") return;
 
-                        if (payload.find("\"error\"") != std::string::npos && repContent.empty()) {
+                        if (hasTopLevelErrorObject(payload) && repContent.empty()) {
                             sseEmbeddedError = true;
                             lastErrorBody = payload;
                             return;
@@ -1320,17 +1402,19 @@ class QuickAnswerPlugin : public IPlugin {
                         }
 
                         if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
-                            ULONGLONG now = GetTickCount64();
-                            if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
-                                lastUiTick = now;
-                                std::string disp = (target.provider == 1)
-                                    ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
-                                    : repContent;
-                                liveTurns.back().text = AppConfig::fromUtf8(disp);
-                                ctx_->show_answer_card(
-                                    pillLabel + L" \u00B7 Streaming...",
-                                    formatTranscript(liveTurns)
-                                );
+                            std::string disp = (target.provider == 1)
+                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                                : repContent;
+                            if (!disp.empty()) {
+                                ULONGLONG now = GetTickCount64();
+                                if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
+                                    lastUiTick = now;
+                                    liveTurns.back().text = AppConfig::fromUtf8(disp);
+                                    ctx_->show_answer_card(
+                                        pillLabel + L" \u00B7 Streaming...",
+                                        formatTranscript(liveTurns)
+                                    );
+                                }
                             }
                         }
                     };
@@ -1351,10 +1435,11 @@ class QuickAnswerPlugin : public IPlugin {
 
                     if (lastNetOk && lastStatus == 200) {
                         if (!sseBuf.empty()) processSseLine(sseBuf);
-                        if (!repContent.empty() || (target.provider == 1 && groqShowReasoning && !repReasoning.empty())) {
-                            finalAnswerUtf8 = (target.provider == 1)
-                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
-                                : repContent;
+                        std::string finalCandidate = (target.provider == 1)
+                            ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                            : repContent;
+                        if (!finalCandidate.empty()) {
+                            finalAnswerUtf8 = std::move(finalCandidate);
                             usedProvider = target.provider;
                             usedModel = target.model;
                             succeeded = true;
@@ -1362,10 +1447,24 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                         if (sseEmbeddedError) {
                             lastStatus = 503;
+                        } else if (!useMinimalRetry && attempt + 1 < maxTries) {
+                            // Empty 200 (e.g. reasoning budget or parameter quirk): retry SAME model cleanly
+                            useMinimalRetry = true;
+                            continue;
                         }
                     }
 
-                    // Fatal auth errors (401/403): if auto-failover is on, skip remaining models of THIS provider; else stop
+                    // Record transparent short failure reason for the status banner
+                    std::wstring shortM = AiModels::shortModelName(target.provider, target.model);
+                    if (!lastNetOk) {
+                        lastFailReason = shortM + L" (network error)";
+                    } else if (lastStatus == 200) {
+                        lastFailReason = shortM + L" (empty reply)";
+                    } else {
+                        lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
+                    }
+
+                    // Fatal auth errors (401/403): skip remaining models of THIS provider if failover is enabled
                     if (lastNetOk && (lastStatus == 401 || lastStatus == 403)) {
                         if (!autoFailover) {
                             idx = candidates.size();
@@ -1379,8 +1478,12 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // Model-specific 400 (unsupported param/payload on a particular model): move straight to next candidate
+                    // HTTP 400 on optional parameter: retry SAME model ONCE with bare minimal payload before falling back
                     if (lastNetOk && lastStatus == 400) {
+                        if (!useMinimalRetry && attempt + 1 < maxTries) {
+                            useMinimalRetry = true;
+                            continue;
+                        }
                         break;
                     }
 
@@ -1453,6 +1556,9 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
+            // Actively track completed response for the exact model that generated it
+            AiModels::UsageTracker::instance().recordResponse(usedModel, ctx_ ? ctx_->config : nullptr);
+
             appendChatHistoryTxt(usedModel, storedText, savedImages.size(), finalAnswerUtf8);
             std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
 
@@ -1488,6 +1594,7 @@ public:
         ctx_ = &ctx;
         loadSessions();
         if (ctx_ && ctx_->config) {
+            AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
             if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
             if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
             triggerBackgroundModelDiscovery(false);
@@ -1502,6 +1609,7 @@ public:
             model_cooldown_until_.clear();
         }
         if (ctx_ && ctx_->config) {
+            AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
             if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
             if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
             triggerBackgroundModelDiscovery(false);

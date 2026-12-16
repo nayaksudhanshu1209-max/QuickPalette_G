@@ -367,22 +367,22 @@ namespace QpMarkdown {
             baseSize = basePx;
             faceName = fName;
             float scPx = std::max(9.5f, basePx * 0.72f);
-            regular      = makeFont(basePx, FW_NORMAL,   false, false, false, faceName.c_str());
-            bold         = makeFont(basePx, FW_SEMIBOLD, false, false, false, faceName.c_str());
-            italic       = makeFont(basePx, FW_NORMAL,   true,  false, false, faceName.c_str());
-            boldItalic   = makeFont(basePx, FW_SEMIBOLD, true,  false, false, faceName.c_str());
-            strike       = makeFont(basePx, FW_NORMAL,   false, false, true,  faceName.c_str());
-            link         = makeFont(basePx, FW_NORMAL,   false, true,  false, faceName.c_str());
+            regular      = makeFont(basePx, FW_NORMAL, false, false, false, faceName.c_str());
+            bold         = makeFont(basePx, FW_BOLD,   false, false, false, faceName.c_str());
+            italic       = makeFont(basePx, FW_NORMAL, true,  false, false, faceName.c_str());
+            boldItalic   = makeFont(basePx, FW_BOLD,   true,  false, false, faceName.c_str());
+            strike       = makeFont(basePx, FW_NORMAL, false, false, true,  faceName.c_str());
+            link         = makeFont(basePx, FW_NORMAL, false, true,  false, faceName.c_str());
             code         = makeFont(std::max(11.0f, basePx - 1.0f), FW_NORMAL, false, false, false, L"Consolas");
-            scriptReg    = makeFont(scPx,   FW_NORMAL,   false, false, false, faceName.c_str());
-            scriptBold   = makeFont(scPx,   FW_SEMIBOLD, false, false, false, faceName.c_str());
-            scriptItalic = makeFont(scPx,   FW_NORMAL,   true,  false, false, faceName.c_str());
-            h1           = makeFont(basePx + 4.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
-            h2           = makeFont(basePx + 2.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
-            h3           = makeFont(basePx + 1.0f, FW_SEMIBOLD, false, false, false, faceName.c_str());
-            smallReg     = makeFont(std::max(10.5f, basePx - 2.2f), FW_NORMAL,   false, false, false, faceName.c_str());
-            smallBold    = makeFont(std::max(10.5f, basePx - 2.2f), FW_SEMIBOLD, false, false, false, faceName.c_str());
-            promptBold   = makeFont(basePx + 1.5f, FW_SEMIBOLD, false, false, false, faceName.c_str());
+            scriptReg    = makeFont(scPx,   FW_NORMAL, false, false, false, faceName.c_str());
+            scriptBold   = makeFont(scPx,   FW_BOLD,   false, false, false, faceName.c_str());
+            scriptItalic = makeFont(scPx,   FW_NORMAL, true,  false, false, faceName.c_str());
+            h1           = makeFont(basePx + 5.5f, FW_BOLD, false, false, false, faceName.c_str());
+            h2           = makeFont(basePx + 3.0f, FW_BOLD, false, false, false, faceName.c_str());
+            h3           = makeFont(basePx + 1.2f, FW_BOLD, false, false, false, faceName.c_str());
+            smallReg     = makeFont(std::max(10.5f, basePx - 2.2f), FW_NORMAL, false, false, false, faceName.c_str());
+            smallBold    = makeFont(std::max(10.5f, basePx - 2.2f), FW_BOLD,   false, false, false, faceName.c_str());
+            promptBold   = makeFont(basePx + 1.5f, FW_BOLD, false, false, false, faceName.c_str());
         }
 
         HFONT pickFont(const LayoutSeg& seg, int headingLevel = 0, bool forceBold = false) const {
@@ -710,6 +710,16 @@ namespace QpMarkdown {
 
     inline bool looksLikeInlineMath(const std::wstring& content) {
         if (content.empty()) return false;
+        if (content.front() == L' ' || content.back() == L' ') return false;
+        // Reject currency amounts like "$5" or "$12.50"
+        bool allMoney = true;
+        for (wchar_t c : content) {
+            if (!iswdigit(c) && c != L'.' && c != L',' && c != L'k' && c != L'K' && c != L'M' && c != L'B') {
+                allMoney = false;
+                break;
+            }
+        }
+        if (allMoney) return false;
         if (content.find_first_of(L"\\_^={}+*/()<>~") != std::wstring::npos) return true;
         if (content.find(L' ') == std::wstring::npos) return true;
         return false;
@@ -769,10 +779,17 @@ namespace QpMarkdown {
             }
 
             if (s[i] == L'`') {
-                size_t end = s.find(L'`', i + 1);
-                if (end != std::wstring::npos && end > i + 1) {
-                    pushSpanMerged(out, s.substr(i + 1, end - i - 1), false, false, true, false, false, 0);
-                    i = end + 1;
+                size_t ticks = 1;
+                while (i + ticks < n && s[i + ticks] == L'`') ticks++;
+                std::wstring closeTicks(ticks, L'`');
+                size_t end = s.find(closeTicks, i + ticks);
+                if (end != std::wstring::npos && end > i + ticks) {
+                    std::wstring codeTxt = s.substr(i + ticks, end - (i + ticks));
+                    if (ticks > 1 && codeTxt.size() >= 2 && codeTxt.front() == L' ' && codeTxt.back() == L' ') {
+                        codeTxt = codeTxt.substr(1, codeTxt.size() - 2);
+                    }
+                    pushSpanMerged(out, codeTxt, false, false, true, false, false, 0);
+                    i = end + ticks;
                     continue;
                 }
             }
@@ -829,6 +846,19 @@ namespace QpMarkdown {
 
             if (s[i] == L'*' && i + 1 < n && s[i + 1] != L' ' && s[i + 1] != L'*') {
                 size_t end = s.find(L'*', i + 1);
+                if (end != std::wstring::npos && end > i + 1 && s[end - 1] != L' ') {
+                    parseInlineImpl(s.substr(i + 1, end - i - 1), bold, true, strike, script, out);
+                    i = end + 1;
+                    continue;
+                }
+            }
+
+            if (s[i] == L'_' && i + 1 < n && s[i + 1] != L' ' && s[i + 1] != L'_' &&
+                (i == 0 || !iswalnum(s[i - 1]))) {
+                size_t end = s.find(L'_', i + 1);
+                while (end != std::wstring::npos && end + 1 < n && iswalnum(s[end + 1])) {
+                    end = s.find(L'_', end + 1);
+                }
                 if (end != std::wstring::npos && end > i + 1 && s[end - 1] != L' ') {
                     parseInlineImpl(s.substr(i + 1, end - i - 1), bold, true, strike, script, out);
                     i = end + 1;
@@ -1595,14 +1625,15 @@ struct DocumentLayout {
                             continue;
                         }
 
-                        // 1. Fenced Code Block
-                        if (trimmed.rfind(L"```", 0) == 0) {
+                        // 1. Fenced Code Block (``` or ~~~)
+                        if (trimmed.rfind(L"```", 0) == 0 || trimmed.rfind(L"~~~", 0) == 0) {
+                            std::wstring fenceTok = (trimmed[0] == L'~') ? L"~~~" : L"```";
                             std::wstring lang = AppConfig::trim(trimmed.substr(3));
                             std::vector<std::wstring> codeLines;
                             std::wstring joinedCode;
                             i++;
                             while (i < rawLines.size()) {
-                                if (AppConfig::trim(rawLines[i]).rfind(L"```", 0) == 0) {
+                                if (AppConfig::trim(rawLines[i]).rfind(fenceTok, 0) == 0) {
                                     i++;
                                     break;
                                 }
@@ -1788,9 +1819,11 @@ struct DocumentLayout {
                         if (trimmed[0] == L'#') {
                             int lvl = 0;
                             while (lvl < 6 && lvl < (int)trimmed.size() && trimmed[lvl] == L'#') lvl++;
-                            if (lvl > 0 && lvl < (int)trimmed.size() && trimmed[lvl] == L' ') {
+                            if (lvl > 0 && lvl < (int)trimmed.size() && (trimmed[lvl] == L' ' || trimmed[lvl] == L'\t')) {
                                 std::wstring hTxt = AppConfig::trim(trimmed.substr(lvl + 1));
-                                if (curY > 8.0f) curY += 6.0f;
+                                while (!hTxt.empty() && hTxt.back() == L'#') hTxt.pop_back();
+                                hTxt = AppConfig::trim(hTxt);
+                                if (curY > 8.0f) curY += 8.0f;
                                 LayoutBlock blk;
                                 blk.kind = BlockKind::Heading;
                                 blk.level = lvl;
@@ -1806,15 +1839,24 @@ struct DocumentLayout {
                             }
                         }
 
-                        // 6. Blockquote / Callout
+                        // 6. Blockquote / Callout (group consecutive '>' lines into one clean block)
                         if (trimmed[0] == L'>') {
-                            std::wstring qTxt = AppConfig::trim(trimmed.substr(1));
+                            std::vector<std::wstring> qLines;
+                            while (i < rawLines.size()) {
+                                std::wstring qt = AppConfig::trim(rawLines[i]);
+                                if (qt.empty() || qt[0] != L'>') break;
+                                qLines.push_back(AppConfig::trim(qt.substr(1)));
+                                i++;
+                            }
                             int callout = 0;
                             std::wstring cLabel;
-                            if (qTxt.rfind(L"[!NOTE]", 0) == 0) { callout = 1; cLabel = L"Note"; qTxt = AppConfig::trim(qTxt.substr(7)); }
-                            else if (qTxt.rfind(L"[!TIP]", 0) == 0) { callout = 2; cLabel = L"Tip"; qTxt = AppConfig::trim(qTxt.substr(6)); }
-                            else if (qTxt.rfind(L"[!WARNING]", 0) == 0) { callout = 3; cLabel = L"Warning"; qTxt = AppConfig::trim(qTxt.substr(10)); }
-                            else if (qTxt.rfind(L"[!IMPORTANT]", 0) == 0) { callout = 1; cLabel = L"Important"; qTxt = AppConfig::trim(qTxt.substr(12)); }
+                            if (!qLines.empty()) {
+                                std::wstring& first = qLines[0];
+                                if (first.rfind(L"[!NOTE]", 0) == 0) { callout = 1; cLabel = L"Note"; first = AppConfig::trim(first.substr(7)); }
+                                else if (first.rfind(L"[!TIP]", 0) == 0) { callout = 2; cLabel = L"Tip"; first = AppConfig::trim(first.substr(6)); }
+                                else if (first.rfind(L"[!WARNING]", 0) == 0) { callout = 3; cLabel = L"Warning"; first = AppConfig::trim(first.substr(10)); }
+                                else if (first.rfind(L"[!IMPORTANT]", 0) == 0) { callout = 1; cLabel = L"Important"; first = AppConfig::trim(first.substr(12)); }
+                            }
 
                             LayoutBlock blk;
                             blk.kind = BlockKind::Blockquote;
@@ -1822,15 +1864,24 @@ struct DocumentLayout {
                             blk.level = callout;
                             blk.label = cLabel;
                             blk.indent = 16.0f;
-                            std::wstring displayQ = (!cLabel.empty() && qTxt.empty()) ? cLabel : qTxt;
-                            blk.lines = wrapRichSpans(hdc, fonts, parseInline(displayQ),
-                                std::max(80.0f, width - blk.indent - 8.0f), 0, !cLabel.empty() && qTxt.empty(), callout == 0, nullptr, 0.0f, spMult);
-                            float textH = blk.lines.empty() ? 0.0f : (blk.lines.back().y + blk.lines.back().h);
-                            blk.h = textH + 6.0f;
+                            float qMaxW = std::max(80.0f, width - blk.indent - 8.0f);
+                            float qYOff = 0.0f;
+                            if (!cLabel.empty()) {
+                                auto hdrLines = wrapRichSpans(hdc, fonts, parseInline(cLabel), qMaxW, 0, true, false, nullptr, 0.0f, spMult);
+                                for (auto& ln : hdrLines) { ln.y = qYOff; qYOff += ln.h; blk.lines.push_back(std::move(ln)); }
+                            }
+                            for (const auto& ql : qLines) {
+                                if (ql.empty()) {
+                                    if (!blk.lines.empty()) qYOff += fonts.baseSize * 0.45f;
+                                    continue;
+                                }
+                                auto wrapped = wrapRichSpans(hdc, fonts, parseInline(ql), qMaxW, 0, false, callout == 0, nullptr, 0.0f, spMult);
+                                for (auto& ln : wrapped) { ln.y = qYOff; qYOff += ln.h; blk.lines.push_back(std::move(ln)); }
+                            }
+                            blk.h = std::max(fonts.baseSize * spMult, qYOff) + 6.0f;
                             indexLinesForSelection(hdc, blk.lines, blk.indent, blk.y + 3.0f, 0, false);
-                            curY += blk.h + 5.0f;
+                            curY += blk.h + 6.0f;
                             blocks.push_back(std::move(blk));
-                            i++;
                             continue;
                         }
 
@@ -1839,17 +1890,20 @@ struct DocumentLayout {
                         while (leadSp < line.size() && (line[leadSp] == L' ' || line[leadSp] == L'\t')) leadSp++;
                         std::wstring rest = line.substr(leadSp);
 
-                        bool isBullet = (rest.size() >= 2 && (rest[0] == L'-' || rest[0] == L'*' || rest[0] == L'+') && rest[1] == L' ');
+                        bool isBullet = (rest.size() >= 2 && (rest[0] == L'-' || rest[0] == L'*' || rest[0] == L'+' || rest[0] == L'\u2022') &&
+                                         (rest[1] == L' ' || rest[1] == L'\t'));
                         std::wstring listPrefix;
                         std::wstring itemBody;
                         int chkState = 0;
 
                         if (isBullet) {
-                            std::wstring after = rest.substr(2);
+                            size_t bStart = 1;
+                            while (bStart < rest.size() && (rest[bStart] == L' ' || rest[bStart] == L'\t')) bStart++;
+                            std::wstring after = rest.substr(bStart);
                             if (after.size() >= 4 && after[0] == L'[' && (after[1] == L' ' || after[1] == L'x' || after[1] == L'X') && after[2] == L']' && after[3] == L' ') {
                                 chkState = (after[1] == L' ') ? 1 : 2;
                                 listPrefix = L" ";
-                                itemBody = after.substr(4);
+                                itemBody = AppConfig::trim(after.substr(4));
                             } else {
                                 listPrefix = L"\u2022";
                                 itemBody = after;
@@ -1857,9 +1911,12 @@ struct DocumentLayout {
                         } else {
                             size_t dPos = 0;
                             while (dPos < rest.size() && iswdigit(rest[dPos])) dPos++;
-                            if (dPos > 0 && dPos + 1 < rest.size() && (rest[dPos] == L'.' || rest[dPos] == L')') && rest[dPos + 1] == L' ') {
+                            if (dPos > 0 && dPos + 1 < rest.size() && (rest[dPos] == L'.' || rest[dPos] == L')') &&
+                                (rest[dPos + 1] == L' ' || rest[dPos + 1] == L'\t')) {
                                 listPrefix = rest.substr(0, dPos + 1);
-                                itemBody = rest.substr(dPos + 2);
+                                size_t bStart = dPos + 1;
+                                while (bStart < rest.size() && (rest[bStart] == L' ' || rest[bStart] == L'\t')) bStart++;
+                                itemBody = rest.substr(bStart);
                             }
                         }
 

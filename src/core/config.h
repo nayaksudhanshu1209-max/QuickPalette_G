@@ -34,6 +34,12 @@ struct FrecencyEntry {
     long long last_used = 0;
 };
 
+struct ModelUsageEntry {
+    int prompts = 0;
+    int responses = 0;
+    long long last_used = 0;
+};
+
 struct ThemePreset {
     const wchar_t* name;
     COLORREF bg_color;
@@ -156,6 +162,9 @@ struct AppConfig {
 
     // [Frecency]
     std::map<std::wstring, FrecencyEntry> frecency;
+
+    // [ModelUsage]
+    std::map<std::wstring, ModelUsageEntry> model_usage;
 
     static const std::vector<ThemePreset>& getBuiltInThemes() {
         static const std::vector<ThemePreset> themes = {
@@ -504,6 +513,7 @@ struct AppConfig {
         hidden_ids.clear();
         url_habits.clear();
         frecency.clear();
+        model_usage.clear();
 
         bool sawDockSection = false;
         std::string line_utf8;
@@ -636,6 +646,20 @@ struct AppConfig {
                     e.count = _wtoi(val.substr(0, comma).c_str());
                     e.last_used = _wtoi64(val.substr(comma + 1).c_str());
                     if (e.count > 0) frecency[key] = e;
+                }
+            } else if (section == L"ModelUsage") {
+                size_t c1 = val.find(L',');
+                if (c1 != std::wstring::npos && !key.empty()) {
+                    size_t c2 = val.find(L',', c1 + 1);
+                    ModelUsageEntry u;
+                    u.prompts = std::max(0, _wtoi(val.substr(0, c1).c_str()));
+                    if (c2 != std::wstring::npos) {
+                        u.responses = std::max(0, _wtoi(val.substr(c1 + 1, c2 - c1 - 1).c_str()));
+                        u.last_used = _wtoi64(val.substr(c2 + 1).c_str());
+                    } else {
+                        u.responses = std::max(0, _wtoi(val.substr(c1 + 1).c_str()));
+                    }
+                    if (u.prompts > 0 || u.responses > 0) model_usage[key] = u;
                 }
             }
         }
@@ -770,6 +794,9 @@ struct AppConfig {
         f << "[Frecency]\n";
         for (const auto& [k, e] : frecency)
             f << toUtf8(k) << "=" << e.count << "," << e.last_used << "\n";
+        f << "\n[ModelUsage]\n";
+        for (const auto& [k, u] : model_usage)
+            f << toUtf8(k) << "=" << u.prompts << "," << u.responses << "," << u.last_used << "\n";
     }
 
     bool parseHotkey(UINT& mods, UINT& vk) const {
@@ -957,4 +984,102 @@ namespace AiModels {
         }
     };
 
+// Thread-safe active tracker for per-model prompts sent & responses generated
+    class UsageTracker {
+        std::mutex mtx_;
+        std::map<std::wstring, ModelUsageEntry> stats_;
+    public:
+        static UsageTracker& instance() {
+            static UsageTracker t;
+            return t;
+        }
+
+        static std::wstring normalizeKey(const std::wstring& model) {
+            return lowerCopy(AppConfig::trim(model));
+        }
+
+        void loadFromConfig(const AppConfig& cfg) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stats_ = cfg.model_usage;
+        }
+
+        void syncToConfig(AppConfig& cfg) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            cfg.model_usage = stats_;
+        }
+
+        void recordPrompt(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
+            std::wstring key = normalizeKey(model);
+            if (key.empty()) return;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                auto& e = stats_[key];
+                e.prompts++;
+                e.last_used = static_cast<long long>(std::time(nullptr));
+                if (cfgToPersist) {
+                    cfgToPersist->model_usage = stats_;
+                    cfgToPersist->save();
+                }
+            }
+        }
+
+        void recordResponse(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
+            std::wstring key = normalizeKey(model);
+            if (key.empty()) return;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                auto& e = stats_[key];
+                e.responses++;
+                e.last_used = static_cast<long long>(std::time(nullptr));
+                if (cfgToPersist) {
+                    cfgToPersist->model_usage = stats_;
+                    cfgToPersist->save();
+                }
+            }
+        }
+
+        ModelUsageEntry getForModel(const std::wstring& model) {
+            std::wstring key = normalizeKey(model);
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto it = stats_.find(key);
+            if (it == stats_.end()) return {};
+            return it->second;
+        }
+
+        std::vector<std::pair<std::wstring, ModelUsageEntry>> getAllSorted() {
+            std::vector<std::pair<std::wstring, ModelUsageEntry>> out;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                for (const auto& kv : stats_) {
+                    if (kv.second.prompts > 0 || kv.second.responses > 0) {
+                        out.push_back(kv);
+                    }
+                }
+            }
+            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+                if (a.second.responses != b.second.responses) return a.second.responses > b.second.responses;
+                if (a.second.prompts != b.second.prompts) return a.second.prompts > b.second.prompts;
+                return a.second.last_used > b.second.last_used;
+            });
+            return out;
+        }
+
+        void clearAll(AppConfig* cfgToPersist = nullptr) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stats_.clear();
+            if (cfgToPersist) {
+                cfgToPersist->model_usage.clear();
+                cfgToPersist->save();
+            }
+        }
+    };
+
+    inline std::wstring shortAnyModelName(const std::wstring& model) {
+        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) return model.substr(7);
+        size_t slash = model.find(L'/');
+        if (slash != std::wstring::npos && slash + 1 < model.size()) return model.substr(slash + 1);
+        return model;
+    }
+
 } // namespace AiModels
+

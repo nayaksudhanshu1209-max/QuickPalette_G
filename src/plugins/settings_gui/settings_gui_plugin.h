@@ -228,6 +228,8 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_GROQ_SHOW_THINK,
         IDC_REFRESH_MODELS,
         IDC_MODEL_STATUS,
+        IDC_USAGE_STATUS,
+        IDC_RESET_USAGE,
         IDC_AI_POS_BOT,
         IDC_AI_POS_TOP,
         IDC_CHAT_PILL,
@@ -653,6 +655,26 @@ private:
         } else {
             SendMessageW(combo, CB_SETCURSEL, 0, 0);
         }
+    }
+
+    static std::wstring formatUsageSummary() {
+        auto all = AiModels::UsageTracker::instance().getAllSorted();
+        if (all.empty()) return L"Usage: No prompts tracked yet";
+        std::wstring out = L"Usage: ";
+        size_t limit = std::min<size_t>(all.size(), 4);
+        for (size_t i = 0; i < limit; ++i) {
+            if (i > 0) out += L"  |  ";
+            out += AiModels::shortAnyModelName(all[i].first) + L" (" +
+                   std::to_wstring(all[i].second.prompts) + L"p/" +
+                   std::to_wstring(all[i].second.responses) + L"r)";
+        }
+        return out;
+    }
+
+    void refreshUsageLabel(HWND h) {
+        if (!h) return;
+        HWND lbl = GetDlgItem(h, IDC_USAGE_STATUS);
+        if (lbl) SetWindowTextW(lbl, formatUsageSummary().c_str());
     }
 
     void applyLoadedModelsToCombo(HWND h) {
@@ -1334,9 +1356,12 @@ private:
 
         if (active_tab_ != 1 && active_tab_ != 2) hidePreviewWindow();
         if (active_tab_ == 4) populateIconList(dlg_, getEditText(GetDlgItem(dlg_, IDC_ICON_SEARCH)));
-        if (active_tab_ == 6 && !models_loaded_once_ &&
-            (!ctx_->config->gemini_api_key.empty() || !ctx_->config->groq_api_key.empty())) {
-            refreshAvailableModels(dlg_);
+        if (active_tab_ == 6) {
+            refreshUsageLabel(dlg_);
+            if (!models_loaded_once_ &&
+                (!ctx_->config->gemini_api_key.empty() || !ctx_->config->groq_api_key.empty())) {
+                refreshAvailableModels(dlg_);
+            }
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
@@ -1800,7 +1825,11 @@ private:
         addCtrl(6, L"STATIC", L"Max Clips (5 - 100):", 0, cx, 466, 135, 20, 0);
         addCtrl(6, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, cx + 140, 462, 65, 26, IDC_CB_MAX,
             L"Maximum number of recent copied text & image items kept in memory/disk.");
-        addCtrl(6, L"STATIC", L"AI Tips: Click model pill or press Ctrl+M / Ctrl+T to switch Gemini, Groq & thinking. Ctrl+V / Ctrl+O attach up to 5 images.", 0, cx + 220, 460, 420, 36, 0);
+        std::wstring usageTxt = formatUsageSummary();
+        addCtrl(6, L"STATIC", usageTxt.c_str(), 0, cx + 220, 466, 305, 22, IDC_USAGE_STATUS,
+            L"Live tracked count of prompts sent (p) and responses generated (r) per model.");
+        addCtrl(6, L"BUTTON", L"Reset Stats", BS_OWNERDRAW, cx + 532, 462, 106, 26, IDC_RESET_USAGE,
+            L"Resets all tracked per-model prompt and response counters to zero.");
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
@@ -1986,6 +2015,7 @@ private:
         draft_.hidden_ids = cfg->hidden_ids;
         draft_.url_habits = cfg->url_habits;
         draft_.frecency = cfg->frecency;
+        AiModels::UsageTracker::instance().syncToConfig(draft_);
 
         *cfg = draft_;
         cfg->save();
@@ -2600,6 +2630,13 @@ private:
 
             case IDC_REFRESH_MODELS:
                 self->refreshAvailableModels(h);
+                break;
+
+            case IDC_RESET_USAGE:
+                AiModels::UsageTracker::instance().clearAll(self->ctx_->config);
+                self->draft_.model_usage.clear();
+                self->refreshUsageLabel(h);
+                self->setStatus(h, L"Model prompt/response usage counters reset.");
                 break;
 
             case IDC_OPEN_HISTORY: {

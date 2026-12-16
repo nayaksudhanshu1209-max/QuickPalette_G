@@ -30,6 +30,8 @@ public:
     static constexpr int MAX_INPUT_LINES = 4;
     static constexpr int MENU_ITEM_H = 34;
     static constexpr int MENU_W = 236;
+    static constexpr int AI_MENU_ITEM_H = 26;
+    static constexpr int AI_MENU_W = 212;
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
     static constexpr int TIMER_QUERY = 3;
@@ -1439,6 +1441,9 @@ private:
         applyAiSelection(prov, m, valid[nextIdx]);
     }
 
+    int curMenuItemH() const { return ai_picker_menu_ ? AI_MENU_ITEM_H : MENU_ITEM_H; }
+    int curMenuW() const     { return ai_picker_menu_ ? AI_MENU_W : MENU_W; }
+
     void openAiThinkingPickerMenu() {
         if (!config) return;
         int prov = config->ai_provider;
@@ -1451,11 +1456,11 @@ private:
         std::wstring cur = AiModels::clampThinkingLevel(prov, m, config->gemini_thinking_level);
         for (size_t i = 0; i < valid.size(); ++i) {
             std::wstring lvl = valid[i];
-            std::wstring lbl = (lvl == cur ? L"\u2713 " : L"   ");
+            std::wstring lbl = (lvl == cur ? L"\u2713 " : L"  ");
             if (lvl == L"minimal") lbl += (prov == 1) ? L"None (Instant)" : L"Minimal (Instant)";
             else if (lvl == L"low") lbl += L"Low (Fast)";
-            else if (lvl == L"medium") lbl += L"Medium (Balanced)";
-            else if (lvl == L"high") lbl += L"High (Thinking)";
+            else if (lvl == L"medium") lbl += L"Medium";
+            else if (lvl == L"high") lbl += L"High";
             else if (lvl == L"xhigh") lbl += L"XHigh (Deep)";
             else lbl += lvl;
 
@@ -1480,14 +1485,47 @@ private:
         std::wstring curM = toLower(provider == 1 ? config->groq_model : config->gemini_model);
         bool isActiveProv = (config->ai_provider == provider);
 
-        size_t limit = std::min<size_t>(models.size(), 9);
+        size_t limit = std::min<size_t>(models.size(), 7);
         for (size_t i = 0; i < limit; ++i) {
             std::wstring m = models[i];
             bool active = isActiveProv && (toLower(m) == curM);
             if (active) menu_idx = (int)i;
-            std::wstring lbl = (active ? L"\u2713 " : L"   ") + AiModels::shortModelName(provider, m);
+            auto st = AiModels::UsageTracker::instance().getForModel(m);
+            std::wstring lbl = (active ? L"\u2713 " : L"  ") + AiModels::shortModelName(provider, m);
+            if (st.prompts > 0 || st.responses > 0) {
+                lbl += L" (" + std::to_wstring(st.prompts) + L"/" + std::to_wstring(st.responses) + L")";
+            }
             menu_items.push_back({ lbl, [this, provider, m]() {
                 applyAiSelection(provider, m, config->gemini_thinking_level);
+            } });
+        }
+        menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
+        menu_open = !menu_items.empty();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void openAiUsageStatsMenu() {
+        if (!config) return;
+        menu_items.clear();
+        menu_idx = 0;
+        ai_picker_menu_ = true;
+
+        auto all = AiModels::UsageTracker::instance().getAllSorted();
+        if (all.empty()) {
+            menu_items.push_back({ L"  No prompts tracked yet", [this]() { openAiModelPickerMenu(); } });
+        } else {
+            size_t limit = std::min<size_t>(all.size(), 6);
+            for (size_t i = 0; i < limit; ++i) {
+                std::wstring nm = AiModels::shortAnyModelName(all[i].first);
+                std::wstring lbl = L"  " + nm + L": " +
+                    std::to_wstring(all[i].second.prompts) + L"p / " +
+                    std::to_wstring(all[i].second.responses) + L"r";
+                menu_items.push_back({ lbl, [this]() { openAiUsageStatsMenu(); } });
+            }
+            menu_items.push_back({ L"  Reset Usage Stats", [this]() {
+                AiModels::UsageTracker::instance().clearAll(config);
+                openAiModelPickerMenu();
             } });
         }
         menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
@@ -1503,41 +1541,40 @@ private:
         ai_picker_menu_ = true;
 
         int prov = config->ai_provider;
+        int otherProv = 1 - prov;
         std::wstring curModel = activeAiModel();
-        std::wstring curModelLow = toLower(curModel);
         std::wstring curLvl = AiModels::clampThinkingLevel(prov, curModel, config->gemini_thinking_level);
 
-        auto models = getPickerModelsForProvider(prov);
-        size_t quickCount = std::min<size_t>(models.size(), 5);
-        for (size_t i = 0; i < quickCount; ++i) {
-            std::wstring m = models[i];
-            bool active = (toLower(m) == curModelLow);
-            if (active) menu_idx = (int)i;
-            std::wstring lbl = (active ? L"\u2713 " : L"   ") + AiModels::shortModelName(prov, m);
-            menu_items.push_back({ lbl, [this, prov, m]() {
-                applyAiSelection(prov, m, config->gemini_thinking_level);
-            } });
-        }
+        // 1. One-click provider flip (Gemini <-> Groq)
+        std::wstring otherModel = (otherProv == 1)
+            ? (config->groq_model.empty() ? L"openai/gpt-oss-120b" : config->groq_model)
+            : (config->gemini_model.empty() ? L"gemini-4-hydrogen" : config->gemini_model);
+        menu_items.push_back({
+            std::wstring(L"\u21C4 ") + (otherProv == 1 ? L"Use Groq (" : L"Use Gemini (") +
+                AiModels::shortModelName(otherProv, otherModel) + L")",
+            [this, otherProv, otherModel]() {
+                applyAiSelection(otherProv, otherModel, config->gemini_thinking_level);
+            }
+        });
 
-        if (models.size() > quickCount) {
-            std::wstring moreLbl = (prov == 1) ? L"   All Groq Models \u25B8" : L"   All Gemini Models \u25B8";
-            menu_items.push_back({ moreLbl, [this, prov]() { openAiProviderModelsMenu(prov); } });
-        }
+        // 2. Active provider's live auto-fetched models
+        menu_items.push_back({
+            L"Model: " + AiModels::shortModelName(prov, curModel) + L" \u25B8",
+            [this, prov]() { openAiProviderModelsMenu(prov); }
+        });
 
-        int otherProv = 1 - prov;
-        std::wstring otherLbl = (otherProv == 1) ? L"   Groq Models \u25B8" : L"   Gemini Models \u25B8";
-        menu_items.push_back({ otherLbl, [this, otherProv]() { openAiProviderModelsMenu(otherProv); } });
-
+        // 3. Thinking level submenu (when supported)
         if (!AiModels::validThinkingLevels(prov, curModel).empty()) {
             menu_items.push_back({
-                L"   Thinking: " + AiModels::shortThinkingTag(curLvl) + L" \u25B8",
+                L"Think: " + AiModels::shortThinkingTag(curLvl) + L" \u25B8",
                 [this]() { openAiThinkingPickerMenu(); }
             });
         }
 
+        // 4. Compact Groq GPT-OSS tool toggles (only shown when relevant)
         if (prov == 1 && AiModels::isGroqToolModel(curModel)) {
             menu_items.push_back({
-                std::wstring(L"   Browser Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
+                std::wstring(L"Web Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
                 [this]() {
                     config->groq_browser_search = !config->groq_browser_search;
                     config->save();
@@ -1545,7 +1582,7 @@ private:
                 }
             });
             menu_items.push_back({
-                std::wstring(L"   Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
+                std::wstring(L"Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
                 [this]() {
                     config->groq_code_exec = !config->groq_code_exec;
                     config->save();
@@ -1554,25 +1591,11 @@ private:
             });
         }
 
-        if (prov == 1 && AiModels::isGroqReasoningModel(curModel)) {
-            bool showThink = (config->groq_reasoning_format == L"parsed");
-            menu_items.push_back({
-                std::wstring(L"   Show Thinking: ") + (showThink ? L"On" : L"Off"),
-                [this, showThink]() {
-                    config->groq_reasoning_format = showThink ? L"hidden" : L"parsed";
-                    config->save();
-                    openAiModelPickerMenu();
-                }
-            });
-        }
-
+        // 5. Active model live prompt/response counter + full breakdown
+        auto st = AiModels::UsageTracker::instance().getForModel(curModel);
         menu_items.push_back({
-            std::wstring(L"   Auto Failover: ") + (config->ai_auto_failover ? L"On" : L"Off"),
-            [this]() {
-                config->ai_auto_failover = !config->ai_auto_failover;
-                config->save();
-                openAiModelPickerMenu();
-            }
+            L"Stats: " + std::to_wstring(st.prompts) + L"p / " + std::to_wstring(st.responses) + L"r \u25B8",
+            [this]() { openAiUsageStatsMenu(); }
         });
 
         menu_open = !menu_items.empty();
@@ -1580,7 +1603,7 @@ private:
         presentLayered();
     }
 
-    void renderMenuOverlay(int w, int h, float rad, int mX, int mY, int mH,
+    void renderMenuOverlay(int w, int h, float rad, int mX, int mY, int mW, int mH, int itemH,
                            bool isLight, COLORREF fgCol, BYTE acR, BYTE acG, BYTE acB) {
         size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
         {
@@ -1590,7 +1613,7 @@ private:
             Gdiplus::GraphicsPath bgPath;
             addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
             g.SetClip(&bgPath);
-            Gdiplus::SolidBrush dimBr(Gdiplus::Color(95, 0, 0, 0));
+            Gdiplus::SolidBrush dimBr(Gdiplus::Color(ai_picker_menu_ ? 55 : 95, 0, 0, 0));
             g.FillRectangle(&dimBr, 0, 0, w, h);
         }
 
@@ -1625,21 +1648,21 @@ private:
             float mRad = std::min(10.0f, (float)std::max(6, config->corner_radius - 2));
 
             Gdiplus::GraphicsPath shPath;
-            addRoundedRect(shPath, (float)mX - 1.0f, (float)mY + 2.0f, (float)MENU_W + 2.0f, (float)mH + 2.0f, mRad + 1.0f);
+            addRoundedRect(shPath, (float)mX - 1.0f, (float)mY + 2.0f, (float)mW + 2.0f, (float)mH + 2.0f, mRad + 1.0f);
             Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
             g.FillPath(&shBr, &shPath);
 
             Gdiplus::GraphicsPath mPath;
-            addRoundedRect(mPath, (float)mX, (float)mY, (float)MENU_W, (float)mH, mRad);
+            addRoundedRect(mPath, (float)mX, (float)mY, (float)mW, (float)mH, mRad);
             COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
                                     : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 16);
             Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
             g.FillPath(&mBg, &mPath);
 
             if (menu_idx >= 0 && menu_idx < (int)menu_items.size()) {
-                float iy = (float)(mY + 6 + menu_idx * MENU_ITEM_H);
+                float iy = (float)(mY + 5 + menu_idx * itemH);
                 Gdiplus::GraphicsPath hPath;
-                addRoundedRect(hPath, (float)(mX + 6), iy, (float)(MENU_W - 12), (float)(MENU_ITEM_H - 2), 7.0f);
+                addRoundedRect(hPath, (float)(mX + 5), iy, (float)(mW - 10), (float)(itemH - 2), 6.0f);
                 COLORREF hiRowCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
                 Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiRowCol, 255));
                 g.FillPath(&hBg, &hPath);
@@ -1652,7 +1675,7 @@ private:
         GdiFlush();
         int rx0 = std::clamp(mX, 0, w);
         int ry0 = std::clamp(mY, 0, h);
-        int rx1 = std::clamp(mX + MENU_W, 0, w);
+        int rx1 = std::clamp(mX + mW, 0, w);
         int ry1 = std::clamp(mY + mH, 0, h);
         int rw = std::max(0, rx1 - rx0);
         int rh = std::max(0, ry1 - ry0);
@@ -1670,10 +1693,11 @@ private:
         {
             int savedDC = SaveDC(win_buf_dc);
             SetBkMode(win_buf_dc, TRANSPARENT);
+            HFONT mFont = ai_picker_menu_ ? gdi_fonts_.meta : gdi_fonts_.menu;
             for (int i = 0; i < (int)menu_items.size(); ++i) {
-                float iy = (float)(mY + 6 + i * MENU_ITEM_H);
-                drawGdiTextBox(win_buf_dc, gdi_fonts_.menu, fgCol, menu_items[i].label,
-                    (float)(mX + 14), iy, (float)(MENU_W - 24), (float)(MENU_ITEM_H - 2), 0, true, true);
+                float iy = (float)(mY + 5 + i * itemH);
+                drawGdiTextBox(win_buf_dc, mFont, fgCol, menu_items[i].label,
+                    (float)(mX + 11), iy, (float)(mW - 20), (float)(itemH - 2), 0, true, true);
             }
             RestoreDC(win_buf_dc, savedDC);
         }
@@ -1858,8 +1882,8 @@ private:
 
             int desiredH = hdrH + auxH + viewH + 22;
             if (menu_open && !menu_items.empty()) {
-                int menuH = (int)menu_items.size() * MENU_ITEM_H + 12;
-                desiredH = std::max(desiredH, hdrH + menuH + 16);
+                int menuH = (int)menu_items.size() * curMenuItemH() + 10;
+                desiredH = std::max(desiredH, hdrH + menuH + 14);
             }
             target_height = (float)desiredH;
             if (!config->animations || !config->anim_height) {
@@ -1892,8 +1916,8 @@ private:
         }
 
         if (menu_open && !menu_items.empty()) {
-            int menuH = (int)menu_items.size() * MENU_ITEM_H + 12;
-            int minH = hdrH + menuH + 16;
+            int menuH = (int)menu_items.size() * curMenuItemH() + 10;
+            int minH = hdrH + menuH + 14;
             if (h < minH) h = minH;
         }
 
@@ -2406,22 +2430,22 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
         }
 
-        // Precompute context menu box
-        int mX = 0, mY = 0, mH = 0;
+        // Precompute context / compact AI picker menu box
+        int mX = 0, mY = 0, mW = curMenuW(), mH = 0, mItemH = curMenuItemH();
         if (menu_open && !menu_items.empty()) {
-            mH = (int)menu_items.size() * MENU_ITEM_H + 12;
+            mH = (int)menu_items.size() * mItemH + 10;
             if (ai_picker_menu_ && model_pill_rc_.right > model_pill_rc_.left) {
-                mX = std::clamp((int)model_pill_rc_.right - MENU_W, pad, std::max(pad, w - MENU_W - pad));
+                mX = std::clamp((int)model_pill_rc_.right - mW, pad, std::max(pad, w - mW - pad));
                 mY = isInputAtBottom() ? (hdrTopY - mH - 6) : (hdrH + 6);
             } else {
-                mX = w - MENU_W - pad - 4;
+                mX = w - mW - pad - 4;
                 mY = isInputAtBottom() ? std::max(8, hdrTopY - mH - 8) : (hdrH + 8);
                 for (const auto& rr : row_rects) {
                     if (rr.result_idx == selected_idx) { mY = rr.rc.top; break; }
                 }
             }
             mY = std::clamp(mY, 8, std::max(8, h - mH - 8));
-            menu_box = { mX, mY, mX + MENU_W, mY + mH };
+            menu_box = { mX, mY, mX + mW, mY + mH };
         }
 
         // Zero-clear active w * h slice
@@ -2932,7 +2956,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         if (!isAns) {
             float_bar_visible_ = false;
             if (menu_open && !menu_items.empty()) {
-                renderMenuOverlay(w, h, rad, mX, mY, mH, isLight, fgCol, acR, acG, acB);
+                renderMenuOverlay(w, h, rad, mX, mY, mW, mH, mItemH, isLight, fgCol, acR, acG, acB);
             }
 
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
@@ -3033,7 +3057,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
 
         if (menu_open && !menu_items.empty()) {
-            renderMenuOverlay(w, h, rad, mX, mY, mH, isLight, fgCol, acR, acG, acB);
+            renderMenuOverlay(w, h, rad, mX, mY, mW, mH, mItemH, isLight, fgCol, acR, acG, acB);
         }
 
         {
@@ -3089,7 +3113,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
     int hitTestMenu(POINT pt) const {
         if (!menu_open || !PtInRect(&menu_box, pt)) return -1;
-        int idx = (pt.y - (menu_box.top + 6)) / MENU_ITEM_H;
+        int idx = (pt.y - (menu_box.top + 5)) / curMenuItemH();
         if (idx >= 0 && idx < (int)menu_items.size()) return idx;
         return -1;
     }
