@@ -887,11 +887,12 @@ namespace AiModels {
     inline const std::vector<std::wstring>& defaultNvidiaModels() {
         static const std::vector<std::wstring> kModels = {
             L"meta/llama-3.3-70b-instruct",
+            L"minimaxai/minimax-m3.1-flash",
             L"nvidia/llama-3.3-nemotron-super-49b-v1.5",
             L"deepseek-ai/deepseek-v3.2",
             L"nvidia/nemotron-3-super-120b-a12b",
-            L"nvidia/nemotron-3.5-super-vl-120b-a12b",
             L"qwen/qwen3-next-80b-a3b-instruct",
+            L"moonshotai/kimi-k2.5",
             L"openai/gpt-oss-120b"
         };
         return kModels;
@@ -954,34 +955,55 @@ namespace AiModels {
                 low.find(L"omni") != std::wstring::npos ||
                 low.find(L"llama-4") != std::wstring::npos ||
                 low.find(L"qwen3.6") != std::wstring::npos ||
+                low.find(L"kimi-k2.5") != std::wstring::npos ||
+                low.find(L"kimi-k2.6") != std::wstring::npos ||
                 low.find(L"kimi-k3") != std::wstring::npos ||
                 low.find(L"minimax-m3") != std::wstring::npos ||
                 low.find(L"phi-4-multimodal") != std::wstring::npos);
     }
 
-    // Per-family NVIDIA NIM thinking parameter style:
-    // 0 = standard instruct (no thinking kwargs)
-    // 1 = chat_template_kwargs: {"enable_thinking": true/false} (Qwen3, QwQ, GLM)
-    // 2 = chat_template_kwargs: {"thinking": true/false} (DeepSeek V3/V4/R1, Kimi K2, Nemotron 3)
-    // 3 = reasoning_effort: "none"|"low"|"medium"|"high" (Nemotron 3.5, GPT-OSS, Inkling)
+    // Exact per-family NVIDIA NIM thinking parameter style:
+    // 0 = Standard instruct (NO thinking kwargs — e.g. llama-3.3, kimi-k2-instruct, devstral, minimax-m2.7)
+    // 1 = chat_template_kwargs: {"enable_thinking": true|false} (Qwen3, QwQ, Nemotron-3 Super/Nano/Ultra)
+    // 2 = chat_template_kwargs: {"thinking": true|false} (Kimi K2.5, Kimi K2.6, Kimi K2-thinking, DeepSeek V3/V4/R1)
+    // 3 = reasoning_effort: "low"|"medium"|"high" (Kimi K3/K3.1, Nemotron 3.5, GPT-OSS, Inkling)
+    // 4 = chat_template_kwargs: {"thinking_mode": "disabled"|"adaptive"|"enabled"} (MiniMax M3 / M3.1)
+    // 5 = chat_template_kwargs: {"enable_thinking": true, "clear_thinking": false} (GLM-5 / GLM-4.7)
     inline int nvidiaThinkingStyle(const std::wstring& model) {
         std::wstring low = lowerCopy(model);
-        if (low.find(L"nemotron-3.5") != std::wstring::npos ||
+        // Non-thinking Kimi K2 Instruct explicitly uses NO thinking kwargs (sending thinking causes 400/500)
+        if (low.find(L"kimi-k2-instruct") != std::wstring::npos) {
+            return 0;
+        }
+        // Kimi K3 / K3.1 Pro, Nemotron 3.5, GPT-OSS, Inkling -> OpenAI reasoning_effort
+        if (low.find(L"kimi-k3") != std::wstring::npos ||
+            low.find(L"nemotron-3.5") != std::wstring::npos ||
             low.find(L"gpt-oss") != std::wstring::npos ||
             low.find(L"inkling") != std::wstring::npos) {
             return 3;
         }
+        // MiniMax M3 / M3.1 Flash -> chat_template_kwargs.thinking_mode
+        if (low.find(L"minimax-m3") != std::wstring::npos) {
+            return 4;
+        }
+        // GLM-5 / GLM-4.7 -> chat_template_kwargs.enable_thinking + clear_thinking
+        if (low.find(L"glm-5") != std::wstring::npos || low.find(L"glm-4.7") != std::wstring::npos) {
+            return 5;
+        }
+        // Kimi K2.5 / K2.6 / K2-thinking & DeepSeek V3/V4/R1 -> chat_template_kwargs.thinking
+        if (low.find(L"kimi-k2.5") != std::wstring::npos ||
+            low.find(L"kimi-k2.6") != std::wstring::npos ||
+            low.find(L"kimi-k2-thinking") != std::wstring::npos ||
+            low.find(L"deepseek-v4") != std::wstring::npos ||
+            low.find(L"deepseek-v3") != std::wstring::npos ||
+            low.find(L"deepseek-r1") != std::wstring::npos) {
+            return 2;
+        }
+        // Qwen3, QwQ, Nemotron 3 Super/Nano/Ultra -> chat_template_kwargs.enable_thinking
         if (low.find(L"qwen3") != std::wstring::npos ||
             low.find(L"qwq") != std::wstring::npos ||
-            low.find(L"glm-") != std::wstring::npos) {
-            return 1;
-        }
-        if (low.find(L"deepseek-v4") != std::wstring::npos ||
-            low.find(L"deepseek-v3") != std::wstring::npos ||
-            low.find(L"deepseek-r1") != std::wstring::npos ||
-            low.find(L"kimi-k2") != std::wstring::npos ||
             low.find(L"nemotron-3") != std::wstring::npos) {
-            return 2;
+            return 1;
         }
         return 0;
     }
@@ -1007,8 +1029,19 @@ namespace AiModels {
 
         if (provider == 2) { // NVIDIA NIM
             int st = nvidiaThinkingStyle(model);
-            if (st == 3) return { L"minimal", L"low", L"medium", L"high" };
-            if (st == 1 || st == 2) return { L"minimal", L"high" };
+            if (st == 3) {
+                // Kimi K3 & GPT-OSS require low/medium/high (no "none"); Nemotron 3.5 / Inkling allow minimal ("none")
+                if (low.find(L"kimi-k3") != std::wstring::npos || low.find(L"gpt-oss") != std::wstring::npos) {
+                    return { L"low", L"medium", L"high" };
+                }
+                return { L"minimal", L"low", L"medium", L"high" };
+            }
+            if (st == 4) {
+                return { L"minimal", L"medium", L"high" }; // disabled / adaptive / enabled
+            }
+            if (st == 1 || st == 2 || st == 5) {
+                return { L"minimal", L"high" }; // Off vs Thinking On
+            }
             return {};
         }
 
@@ -1418,6 +1451,33 @@ namespace AiModels {
             } else if (q.tpm_remaining >= 0) {
                 out += L" \u00B7 " + formatCompactTokens(q.tpm_remaining) + L"/" + formatCompactTokens(q.tpm_limit);
             }
+            return out;
+        }
+
+        std::wstring formatGroqQuotaLine() {
+            std::wstring out = L"Groq Quota: ";
+            const auto& list = allowedGroqChatModels();
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i > 0) out += L"  \u00B7  ";
+                QuotaSnapshot q = getSnapshot(list[i]);
+                std::wstring nm = shortModelName(1, list[i]);
+                if (nm == L"gpt-oss-120b") nm = L"120b";
+                else if (nm == L"gpt-oss-20b") nm = L"20b";
+                else if (nm == L"qwen3.8-27b") nm = L"qwen";
+                else if (nm == L"allam-2-7b") nm = L"allam";
+                out += nm + L" " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m " +
+                       std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
+            }
+            return out;
+        }
+
+        std::wstring formatNimQuotaLine() {
+            QuotaSnapshot nq = getNimSnapshot();
+            std::wstring out = L"NVIDIA NIM Quota: " + std::to_wstring(nq.rpm_used) + L"/" +
+                std::to_wstring(nq.rpm_limit) + L" req/min  \u00B7  " +
+                std::to_wstring(nq.rpd_used) + L" requests today";
+            if (nq.is_rpm_limited) out += L"  (resets in " + formatWaitDuration(nq.rpm_reset_sec) + L")";
+            else if (nq.retry_wait_sec > 0) out += L"  (cooldown " + formatWaitDuration(nq.retry_wait_sec) + L")";
             return out;
         }
 

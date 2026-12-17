@@ -288,6 +288,12 @@ namespace HttpUtils {
                 if (attempt == 1 && lastErr != 12030 && lastErr != 12152) {
                     continue;
                 }
+                // If TLS connection succeeded and upstream model timed out during response/stream read,
+                // don't double the wait by retrying the same stalled endpoint on the alternate proxy mode
+                if (attempt == 2 && lastErr == 12002 &&
+                    (wcscmp(stage, L"ReceiveResponse") == 0 || wcscmp(stage, L"ReadData") == 0)) {
+                    break;
+                }
 
                 const int mode = attemptModes[attempt];
                 HINTERNET hConnect = pool.getConnect(mode, host, lastErr, stage);

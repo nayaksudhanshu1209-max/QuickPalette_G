@@ -351,6 +351,41 @@ class QuickAnswerPlugin : public IPlugin {
         return text;
     }
 
+    // Extracts text whether the field is a plain JSON string OR a list of {"text": "..."} / string chunks (e.g. Kimi K2.6 on NIM)
+    static std::string extractTopLevelStringOrParts(const std::string& obj, const std::string& targetKey) {
+        size_t valPos = 0;
+        if (!findTopLevelFieldPos(obj, targetKey, valPos) || valPos >= obj.size()) return "";
+        if (obj[valPos] == '"') {
+            valPos++;
+            return readJsonStringAt(obj, valPos);
+        }
+        if (obj[valPos] == '[') {
+            std::string acc;
+            size_t pos = valPos + 1;
+            while (pos < obj.size()) {
+                skipJsonWs(obj, pos);
+                if (pos >= obj.size() || obj[pos] == ']') break;
+                if (obj[pos] == ',') { pos++; continue; }
+                if (obj[pos] == '"') {
+                    pos++;
+                    acc += readJsonStringAt(obj, pos);
+                } else if (obj[pos] == '{') {
+                    size_t st = pos;
+                    skipJsonValue(obj, pos);
+                    std::string item = obj.substr(st, pos - st);
+                    std::string t = extractTopLevelString(item, "text");
+                    if (t.empty()) t = extractTopLevelString(item, "content");
+                    if (t.empty()) t = extractTopLevelString(item, "thinking");
+                    acc += t;
+                } else {
+                    skipJsonValue(obj, pos);
+                }
+            }
+            return acc;
+        }
+        return "";
+    }
+
     static void extractGroqDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
         outContent.clear();
         outReasoning.clear();
@@ -377,10 +412,10 @@ class QuickAnswerPlugin : public IPlugin {
         skipJsonValue(choiceObj, dPos);
         std::string deltaObj = choiceObj.substr(deltaVal, dPos - deltaVal);
 
-        outContent = extractTopLevelString(deltaObj, "content");
-        outReasoning = extractTopLevelString(deltaObj, "reasoning");
+        outContent = extractTopLevelStringOrParts(deltaObj, "content");
+        outReasoning = extractTopLevelStringOrParts(deltaObj, "reasoning");
         if (outReasoning.empty()) {
-            outReasoning = extractTopLevelString(deltaObj, "reasoning_content");
+            outReasoning = extractTopLevelStringOrParts(deltaObj, "reasoning_content");
         }
     }
 
@@ -450,12 +485,17 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content, bool showReasoning) {
+    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content,
+                                              bool showReasoning, bool fallbackReasoningIfEmpty = false) {
         std::string cleanContent = stripGroqCitations(showReasoning ? content : stripThinkTags(content));
-        if (!showReasoning) {
-            return cleanContent;
-        }
         std::string cleanReason = stripGroqCitations(reasoning);
+        if (!showReasoning) {
+            if (!cleanContent.empty() || !fallbackReasoningIfEmpty || cleanReason.empty()) {
+                return cleanContent;
+            }
+            // Reasoning model exhausted budget before emitting final content: surface reasoning cleanly instead of failing
+            return "> *Thinking (hit token limit before final summary):*\n\n" + cleanReason;
+        }
         if (cleanReason.empty()) return cleanContent;
         std::string out = "> *Thinking:* ";
         for (char c : cleanReason) {
@@ -1381,23 +1421,50 @@ class QuickAnswerPlugin : public IPlugin {
     static std::string buildNvidiaRequestJson(const std::vector<ChatTurn>& list,
                                               const std::wstring& model,
                                               const std::wstring& requestedThinkingLevel,
-                                              bool minimalPayload = false) {
+                                              bool minimalPayload = false,
+                                              bool useStream = true) {
+        const std::wstring lowModel = toLower(model);
         const std::wstring effThink = AiModels::clampThinkingLevel(2, model, requestedThinkingLevel);
         const int thinkStyle = AiModels::nvidiaThinkingStyle(model);
+        const bool isReasoner = AiModels::isNvidiaReasoningModel(model);
         const bool visionOk = AiModels::isNvidiaVisionModel(model);
+        // Generous token ceiling for reasoning models (Kimi/DeepSeek/MiniMax M3) so thinking never starves final content
+        const int maxToks = (isReasoner && !minimalPayload) ? 16384 : 8192;
 
-        std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) + "\",\"stream\":true,\"max_tokens\":4096";
+        std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
+                           "\",\"stream\":" + (useStream ? "true" : "false") +
+                           ",\"max_tokens\":" + std::to_string(maxToks);
 
         if (!minimalPayload) {
             if (thinkStyle == 3 && effThink != L"off") {
                 std::string effApi = (effThink == L"minimal") ? "none" : AppConfig::toUtf8(effThink);
+                // Kimi K3 & GPT-OSS do not accept "none" — clamp to "low"
+                if (effApi == "none" && (lowModel.find(L"kimi-k3") != std::wstring::npos || lowModel.find(L"gpt-oss") != std::wstring::npos)) {
+                    effApi = "low";
+                }
                 body += ",\"reasoning_effort\":\"" + effApi + "\"";
+                if (lowModel.find(L"kimi-k3") != std::wstring::npos) {
+                    body += ",\"temperature\":1.0,\"top_p\":0.95";
+                }
             } else if (thinkStyle == 1 && effThink != L"off") {
                 bool enableT = (effThink != L"minimal");
                 body += std::string(",\"chat_template_kwargs\":{\"enable_thinking\":") + (enableT ? "true}" : "false}");
             } else if (thinkStyle == 2 && effThink != L"off") {
                 bool enableT = (effThink != L"minimal");
                 body += std::string(",\"chat_template_kwargs\":{\"thinking\":") + (enableT ? "true}" : "false}");
+                if (lowModel.find(L"kimi-k2") != std::wstring::npos) {
+                    body += enableT ? ",\"temperature\":1.0,\"top_p\":0.95" : ",\"temperature\":0.6,\"top_p\":0.95";
+                }
+            } else if (thinkStyle == 4 && effThink != L"off") {
+                // MiniMax M3 / M3.1 Flash native thinking_mode: disabled / adaptive / enabled
+                std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
+                body += ",\"temperature\":1.0,\"top_p\":0.95,\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
+            } else if (thinkStyle == 5 && effThink != L"off") {
+                // GLM-5 / GLM-4.7 on NVIDIA NIM
+                bool enableT = (effThink != L"minimal");
+                body += enableT
+                    ? ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"clear_thinking\":false}"
+                    : ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
             }
         }
 
@@ -1645,8 +1712,9 @@ class QuickAnswerPlugin : public IPlugin {
                 }
 
                 const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
-                const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider, target.model)) ? 2 : 1;
+                const int maxTries = (target.provider == 2 || (idx == 0 && !isModelCoolingDown(target.provider, target.model))) ? 2 : 1;
                 bool useMinimalRetry = false;
+                bool useNonStreamFallback = false;
 
                 for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
                     if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
@@ -1660,11 +1728,12 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     const bool isOpenAiCompat = (target.provider == 1 || target.provider == 2);
+                    const bool nimNonStream = (target.provider == 2 && useNonStreamFallback);
                     const std::string body = (target.provider == 1)
                         ? buildGroqRequestJson(snapshot, target.model, thinkingLevel,
                                                groqBrowserSearch, groqCodeExec, groqShowReasoning, useMinimalRetry)
                         : ((target.provider == 2)
-                            ? buildNvidiaRequestJson(snapshot, target.model, thinkingLevel, useMinimalRetry)
+                            ? buildNvidiaRequestJson(snapshot, target.model, thinkingLevel, useMinimalRetry, !nimNonStream)
                             : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, useMinimalRetry));
 
                     std::string repContent;
@@ -1684,7 +1753,7 @@ class QuickAnswerPlugin : public IPlugin {
 
                     std::vector<std::string> headers = {
                         "Content-Type: application/json",
-                        "Accept: text/event-stream",
+                        nimNonStream ? "Accept: application/json" : "Accept: text/event-stream",
                         "Cache-Control: no-cache",
                         (target.provider == 1)
                             ? ("Authorization: Bearer " + AppConfig::toUtf8(groqKey))
@@ -1694,7 +1763,9 @@ class QuickAnswerPlugin : public IPlugin {
                     };
 
                     std::string sseBuf;
+                    std::string rawRespAccum;
                     ULONGLONG lastUiTick = 0;
+                    ULONGLONG lastThinkTick = 0;
                     std::vector<ChatTurn> liveTurns = snapshot;
                     liveTurns.push_back({ false, L"", {} });
 
@@ -1715,10 +1786,11 @@ class QuickAnswerPlugin : public IPlugin {
                         }
 
                         bool changed = false;
+                        bool reasonArrived = false;
                         if (isOpenAiCompat) {
                             std::string dc, dr;
                             extractGroqDelta(payload, dc, dr);
-                            if (!dr.empty()) { repReasoning += dr; if (groqShowReasoning) changed = true; }
+                            if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (groqShowReasoning) changed = true; }
                             if (!dc.empty()) { repContent += dc; changed = true; }
                         } else {
                             std::string delta = extractGeminiReplyText(payload);
@@ -1727,7 +1799,7 @@ class QuickAnswerPlugin : public IPlugin {
 
                         if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
                             std::string disp = isOpenAiCompat
-                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning, false)
                                 : repContent;
                             if (!disp.empty()) {
                                 ULONGLONG now = GetTickCount64();
@@ -1740,24 +1812,52 @@ class QuickAnswerPlugin : public IPlugin {
                                     );
                                 }
                             }
+                        } else if (reasonArrived && repContent.empty() && !groqShowReasoning &&
+                                   isUiActive() && ctx_ && ctx_->show_answer_card) {
+                            // Live progress indicator while Kimi/DeepSeek/Nemotron/MiniMax think before final answer arrives
+                            ULONGLONG now = GetTickCount64();
+                            if (lastThinkTick == 0 || (now - lastThinkTick) >= 350ULL) {
+                                lastThinkTick = now;
+                                ctx_->show_answer_card(
+                                    pillLabel + L" \u00B7 Reasoning...",
+                                    formatTranscript(snapshot, L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...")
+                                );
+                            }
                         }
                     };
 
+                    // NVIDIA NIM reasoning models (e.g. Kimi K2.5/K3.1, DeepSeek V4) can take 60-110s for first token
+                    const int readTimeoutSec = (target.provider == 2) ? 115 : 60;
                     HttpUtils::RateLimitHeaders rlHeaders{};
-                    lastNetOk = HttpUtils::httpsStreamRequest(
-                        L"POST", host, path, headers, body, 60,
-                        [&](const char* data, size_t len) -> bool {
-                            sseBuf.append(data, len);
-                            size_t nl = 0;
-                            while ((nl = sseBuf.find('\n')) != std::string::npos) {
-                                processSseLine(sseBuf.substr(0, nl));
-                                sseBuf.erase(0, nl + 1);
-                            }
-                            return true;
-                        },
-                        lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr,
-                        isOpenAiCompat ? &rlHeaders : nullptr
-                    );
+
+                    if (nimNonStream) {
+                        std::string respBody;
+                        lastNetOk = HttpUtils::httpsRequest(
+                            L"POST", host, path, headers, body, readTimeoutSec,
+                            respBody, lastStatus, lastNetErr
+                        );
+                        if (lastNetOk && lastStatus == 200) {
+                            extractGroqDelta(respBody, repContent, repReasoning);
+                        } else {
+                            lastErrorBody = std::move(respBody);
+                        }
+                    } else {
+                        lastNetOk = HttpUtils::httpsStreamRequest(
+                            L"POST", host, path, headers, body, readTimeoutSec,
+                            [&](const char* data, size_t len) -> bool {
+                                if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
+                                sseBuf.append(data, len);
+                                size_t nl = 0;
+                                while ((nl = sseBuf.find('\n')) != std::string::npos) {
+                                    processSseLine(sseBuf.substr(0, nl));
+                                    sseBuf.erase(0, nl + 1);
+                                }
+                                return true;
+                            },
+                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr,
+                            isOpenAiCompat ? &rlHeaders : nullptr
+                        );
+                    }
 
                     if (target.provider == 1 && lastNetOk && (rlHeaders.any() || lastStatus == 429)) {
                         AiModels::RateLimitTracker::instance().updateFromServerHeaders(
@@ -1771,9 +1871,15 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     if (lastNetOk && lastStatus == 200) {
-                        if (!sseBuf.empty()) processSseLine(sseBuf);
+                        if (!nimNonStream && !sseBuf.empty()) processSseLine(sseBuf);
+                        // Some OpenAI-compatible gateways ignore stream:true and return a single JSON object without "data:"
+                        if (isOpenAiCompat && repContent.empty() && repReasoning.empty() &&
+                            !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
+                            rawRespAccum.find("data:") == std::string::npos) {
+                            extractGroqDelta(rawRespAccum, repContent, repReasoning);
+                        }
                         std::string finalCandidate = isOpenAiCompat
-                            ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning)
+                            ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning, true)
                             : repContent;
                         if (!finalCandidate.empty()) {
                             finalAnswerUtf8 = std::move(finalCandidate);
@@ -1784,9 +1890,10 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                         if (sseEmbeddedError) {
                             lastStatus = 503;
-                        } else if (!useMinimalRetry && attempt + 1 < maxTries) {
-                            // Empty 200 (e.g. reasoning budget or parameter quirk): retry SAME model cleanly
+                        } else if (attempt + 1 < maxTries) {
+                            // Empty 200: retry SAME model cleanly with minimal payload (and non-stream on NIM)
                             useMinimalRetry = true;
+                            if (target.provider == 2) useNonStreamFallback = true;
                             continue;
                         }
                     }
@@ -1815,8 +1922,8 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // HTTP 400 / 422: terms-gated/unsupported -> block & skip; optional param quirk -> retry once with minimal payload
-                    if (lastNetOk && (lastStatus == 400 || lastStatus == 422)) {
+                    // HTTP 400 / 422 / 500 on optional thinking kwargs -> retry SAME model ONCE with clean minimal payload
+                    if (lastNetOk && (lastStatus == 400 || lastStatus == 422 || lastStatus == 500)) {
                         if (isModelTermsOrUnsupportedError(lastErrorBody)) {
                             markModelCooldownMs(target.provider, target.model, 86400000ULL);
                             lastFailReason = shortM + L" (terms/unsupported)";
@@ -1826,7 +1933,7 @@ class QuickAnswerPlugin : public IPlugin {
                             useMinimalRetry = true;
                             continue;
                         }
-                        break;
+                        if (lastStatus != 500) break;
                     }
 
                     // Discover live models on first failover error for this provider
@@ -1874,6 +1981,12 @@ class QuickAnswerPlugin : public IPlugin {
                     if (lastNetOk && (lastStatus == 429 || lastStatus == 404)) {
                         markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
                         std::this_thread::sleep_for(std::chrono::milliseconds(100 + (GetTickCount64() % 120)));
+                        break;
+                    }
+
+                    // Stalled/timed-out model (e.g. Kimi K3 server hang): cool down and immediately try next healthy model
+                    if (!lastNetOk && lastNetErr.find(L"12002") != std::wstring::npos) {
+                        markModelCooldownMs(target.provider, target.model, 180000ULL);
                         break;
                     }
 
