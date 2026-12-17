@@ -170,7 +170,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         if (quote.empty()) return question;
 
-        std::wstring out = L"Regarding the following excerpt from our conversation:\n> ";
+        std::wstring out = L"Re:\n> ";
         for (wchar_t c : quote) {
             if (c == L'\r') continue;
             if (c == L'\n') out += L"\n> ";
@@ -1356,7 +1356,7 @@ class QuickAnswerPlugin : public IPlugin {
 
             std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
             if (contentW.empty() && t.is_user && !t.images.empty()) {
-                contentW = L"Analyze this image.";
+                contentW = L"Describe.";
             }
 
             if (!contentW.empty()) {
@@ -1386,7 +1386,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::string body = "{";
         if (!minimalPayload && !isGemma) {
-            const std::string sysPrompt = "You are a fast, accurate assistant. Give direct, well-reasoned answers using clean Markdown (bold key terms, concise bullets, headings, fenced code blocks). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside tables. Be concise for simple queries and thorough for complex technical, math, or coding problems. Never add filler intros.";
+            const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
             body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
         }
 
@@ -1449,7 +1449,7 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         // Stable system message maximizes Groq automatic Prompt Caching
-        const std::string sysPrompt = "You are a fast, accurate assistant. Give direct, well-reasoned answers using clean Markdown (bold key terms, concise bullets, headings, fenced code blocks). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside tables. Be concise for simple queries and thorough for complex technical, math, or coding problems. Never add filler intros.";
+        const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
         // Per-model character/token budget trimmer (6.5K chars for allam-2-7b's 4K context; 18K chars for 8K TPM models)
@@ -1474,7 +1474,7 @@ class QuickAnswerPlugin : public IPlugin {
 
             bool attachImgs = (t.is_user && maxImgs > 0 && i >= imgStartIdx && !t.images.empty());
             if (attachImgs) {
-                if (contentW.empty()) contentW = L"Analyze this image.";
+                if (contentW.empty()) contentW = L"Describe.";
                 std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
                 size_t added = 0;
                 for (const auto& imgPath : t.images) {
@@ -1553,7 +1553,7 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         // Always use standard "system" role (never "developer", which causes HTTP 500 on NIM with chat_template_kwargs)
-        const std::string sysPrompt = "You are a fast, accurate assistant. Give direct, well-reasoned answers using clean Markdown (bold key terms, concise bullets, headings, fenced code blocks). Always wrap math/chemistry LaTeX in $...$ or $$...$$, including inside tables. Be concise for simple queries and thorough for complex technical, math, or coding problems. Never add filler intros.";
+        const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
         // Keep context clean and fast (~28K chars across recent 14 turns)
@@ -1578,7 +1578,7 @@ class QuickAnswerPlugin : public IPlugin {
 
             bool attachImgs = (t.is_user && visionOk && i >= imgStartIdx && !t.images.empty());
             if (attachImgs) {
-                if (contentW.empty()) contentW = L"Analyze this image.";
+                if (contentW.empty()) contentW = L"Describe.";
                 std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
                 size_t added = 0;
                 for (const auto& imgPath : t.images) {
@@ -1639,7 +1639,7 @@ class QuickAnswerPlugin : public IPlugin {
             storedText.push_back(kQuoteMark);
         }
         storedText += question.empty()
-            ? ((rawImages.size() == 1) ? L"Analyze this image." : L"Analyze these images.")
+            ? ((rawImages.size() == 1) ? L"Describe." : L"Describe.")
             : question;
 
         uint64_t chatId = 0;

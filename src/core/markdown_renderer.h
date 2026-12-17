@@ -392,6 +392,12 @@ namespace QpMarkdown {
         HFONT smallBold = nullptr;
         HFONT promptBold = nullptr;
         HFONT mathOp = nullptr;
+        // Cached GDI per-glyph fallback fonts (eliminates missing-glyph boxes for Unicode math/chem/arrows)
+        HFONT symFallback = nullptr;
+        HFONT symSmallFallback = nullptr;
+        HFONT mathFallback = nullptr;
+        HFONT mathSmallFallback = nullptr;
+        mutable std::unordered_map<uint64_t, HFONT> glyph_font_cache_;
 
         GdiFontSet() = default;
         ~GdiFontSet() { destroy(); }
@@ -413,6 +419,8 @@ namespace QpMarkdown {
             del(strike); del(link); del(code);
             del(scriptReg); del(scriptBold); del(scriptItalic);
             del(h1); del(h2); del(h3); del(smallReg); del(smallBold); del(promptBold); del(mathOp);
+            del(symFallback); del(symSmallFallback); del(mathFallback); del(mathSmallFallback);
+            glyph_font_cache_.clear();
             baseSize = 0.0f;
             faceName.clear();
         }
@@ -441,6 +449,137 @@ namespace QpMarkdown {
             smallBold    = makeFont(std::max(10.5f, basePx - 2.2f), FW_BOLD,   false, false, false, faceName.c_str());
             promptBold   = makeFont(basePx + 1.5f, FW_BOLD, false, false, false, faceName.c_str());
             mathOp       = makeFont(basePx * 1.42f, FW_NORMAL, false, false, false, faceName.c_str());
+            symFallback       = makeFont(basePx, FW_NORMAL, false, false, false, L"Segoe UI Symbol");
+            symSmallFallback  = makeFont(scPx,   FW_NORMAL, false, false, false, L"Segoe UI Symbol");
+            mathFallback      = makeFont(basePx, FW_NORMAL, false, false, false, L"Cambria Math");
+            mathSmallFallback = makeFont(scPx,   FW_NORMAL, false, false, false, L"Cambria Math");
+        }
+
+        static bool fontHasGlyph(HDC hdc, HFONT f, wchar_t ch) {
+            if (!hdc || !f) return false;
+            HGDIOBJ old = SelectObject(hdc, f);
+            WORD gi = 0xFFFF;
+            DWORD r = GetGlyphIndicesW(hdc, &ch, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS);
+            SelectObject(hdc, old);
+            return (r != GDI_ERROR && gi != 0xFFFF);
+        }
+
+        HFONT resolveFontForChar(HDC hdc, HFONT primary, wchar_t ch) const {
+            if (ch < 128 || !hdc || !primary) return primary;
+            uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(primary)) << 16) ^ static_cast<uint64_t>(ch);
+            auto it = glyph_font_cache_.find(key);
+            if (it != glyph_font_cache_.end()) return it->second;
+
+            HFONT chosen = nullptr;
+            if (fontHasGlyph(hdc, primary, ch)) {
+                chosen = primary;
+            } else {
+                bool isSmall = (primary == scriptReg || primary == scriptBold || primary == scriptItalic ||
+                                primary == smallReg || primary == smallBold);
+                HFONT cand1 = isSmall ? symSmallFallback : symFallback;
+                HFONT cand2 = isSmall ? mathSmallFallback : mathFallback;
+                if (fontHasGlyph(hdc, cand1, ch)) chosen = cand1;
+                else if (fontHasGlyph(hdc, cand2, ch)) chosen = cand2;
+                else if (primary != regular && fontHasGlyph(hdc, regular, ch)) chosen = regular;
+            }
+            if (glyph_font_cache_.size() > 4096) glyph_font_cache_.clear();
+            glyph_font_cache_[key] = chosen;
+            return chosen;
+        }
+
+        static bool hasNonAscii(const std::wstring& s) {
+            for (wchar_t c : s) if (c >= 128) return true;
+            return false;
+        }
+
+        float measureWithFallback(HDC hdc, HFONT primary, const std::wstring& s) const {
+            if (s.empty() || !hdc || !primary) return 0.0f;
+            if (!hasNonAscii(s)) {
+                HGDIOBJ old = SelectObject(hdc, primary);
+                SIZE sz{};
+                GetTextExtentPoint32W(hdc, s.c_str(), static_cast<int>(s.size()), &sz);
+                SelectObject(hdc, old);
+                return static_cast<float>(sz.cx);
+            }
+            int total = 0;
+            size_t i = 0, n = s.size();
+            while (i < n) {
+                HFONT runF = resolveFontForChar(hdc, primary, s[i]);
+                size_t j = i + 1;
+                while (j < n && resolveFontForChar(hdc, primary, s[j]) == runF) j++;
+                if (runF) {
+                    HGDIOBJ old = SelectObject(hdc, runF);
+                    SIZE sz{};
+                    GetTextExtentPoint32W(hdc, s.c_str() + i, static_cast<int>(j - i), &sz);
+                    SelectObject(hdc, old);
+                    total += sz.cx;
+                }
+                i = j;
+            }
+            return static_cast<float>(total);
+        }
+
+        void measureCharXWithFallback(HDC hdc, HFONT primary, const std::wstring& s, std::vector<int>& outDx) const {
+            outDx.clear();
+            if (s.empty() || !hdc || !primary) return;
+            outDx.resize(s.size(), 0);
+            if (!hasNonAscii(s)) {
+                HGDIOBJ old = SelectObject(hdc, primary);
+                SIZE sz{};
+                int fit = 0;
+                GetTextExtentExPointW(hdc, s.c_str(), static_cast<int>(s.size()), 1000000, &fit, outDx.data(), &sz);
+                SelectObject(hdc, old);
+                return;
+            }
+            int curX = 0;
+            size_t i = 0, n = s.size();
+            while (i < n) {
+                HFONT runF = resolveFontForChar(hdc, primary, s[i]);
+                size_t j = i + 1;
+                while (j < n && resolveFontForChar(hdc, primary, s[j]) == runF) j++;
+                size_t len = j - i;
+                if (runF) {
+                    std::vector<int> localDx(len, 0);
+                    HGDIOBJ old = SelectObject(hdc, runF);
+                    SIZE sz{};
+                    int fit = 0;
+                    GetTextExtentExPointW(hdc, s.c_str() + i, static_cast<int>(len), 1000000, &fit, localDx.data(), &sz);
+                    SelectObject(hdc, old);
+                    for (size_t k = 0; k < len; ++k) outDx[i + k] = curX + localDx[k];
+                    curX += sz.cx;
+                } else {
+                    for (size_t k = 0; k < len; ++k) outDx[i + k] = curX;
+                }
+                i = j;
+            }
+        }
+
+        void drawWithFallback(HDC hdc, HFONT primary, COLORREF col, float x, float y, const std::wstring& s) const {
+            if (s.empty() || !hdc || !primary) return;
+            SetTextColor(hdc, col);
+            int iy = static_cast<int>(std::round(y));
+            if (!hasNonAscii(s)) {
+                HGDIOBJ old = SelectObject(hdc, primary);
+                TextOutW(hdc, static_cast<int>(std::round(x)), iy, s.c_str(), static_cast<int>(s.size()));
+                SelectObject(hdc, old);
+                return;
+            }
+            int curX = static_cast<int>(std::round(x));
+            size_t i = 0, n = s.size();
+            while (i < n) {
+                HFONT runF = resolveFontForChar(hdc, primary, s[i]);
+                size_t j = i + 1;
+                while (j < n && resolveFontForChar(hdc, primary, s[j]) == runF) j++;
+                if (runF) {
+                    HGDIOBJ old = SelectObject(hdc, runF);
+                    SIZE sz{};
+                    TextOutW(hdc, curX, iy, s.c_str() + i, static_cast<int>(j - i));
+                    GetTextExtentPoint32W(hdc, s.c_str() + i, static_cast<int>(j - i), &sz);
+                    SelectObject(hdc, old);
+                    curX += sz.cx;
+                }
+                i = j;
+            }
         }
 
         HFONT pickFont(const LayoutSeg& seg, int headingLevel = 0, bool forceBold = false) const {
@@ -465,7 +604,8 @@ namespace QpMarkdown {
         }
     };
 
-    inline float measureFastW(HDC hdc, HFONT font, const std::wstring& s) {
+    inline float measureFastW(HDC hdc, HFONT font, const std::wstring& s, const GdiFontSet* fonts = nullptr) {
+        if (fonts) return fonts->measureWithFallback(hdc, font, s);
         if (s.empty() || !hdc || !font) return 0.0f;
         HGDIOBJ old = SelectObject(hdc, font);
         SIZE sz{};
@@ -474,7 +614,8 @@ namespace QpMarkdown {
         return static_cast<float>(sz.cx);
     }
 
-    inline void measureCharCumulativeX(HDC hdc, HFONT font, const std::wstring& s, std::vector<int>& outDx) {
+    inline void measureCharCumulativeX(HDC hdc, HFONT font, const std::wstring& s, std::vector<int>& outDx, const GdiFontSet* fonts = nullptr) {
+        if (fonts) { fonts->measureCharXWithFallback(hdc, font, s, outDx); return; }
         outDx.clear();
         if (s.empty() || !hdc || !font) return;
         outDx.resize(s.size(), 0);
@@ -483,6 +624,84 @@ namespace QpMarkdown {
         int fit = 0;
         GetTextExtentExPointW(hdc, s.c_str(), static_cast<int>(s.size()), 1000000, &fit, outDx.data(), &sz);
         SelectObject(hdc, old);
+    }
+
+    // Maps Unicode subscript/superscript codepoints to clean ASCII + script direction (-1 sub, +1 sup)
+    inline bool decodeUnicodeScriptChar(wchar_t c, wchar_t& outAscii, int& outScript) {
+        if (c >= 0x2080 && c <= 0x2089) { outAscii = static_cast<wchar_t>(L'0' + (c - 0x2080)); outScript = -1; return true; }
+        if (c >= 0x2074 && c <= 0x2079) { outAscii = static_cast<wchar_t>(L'0' + (c - 0x2070)); outScript = +1; return true; }
+        switch (c) {
+        case 0x2070: outAscii = L'0'; outScript = +1; return true;
+        case 0x00B9: outAscii = L'1'; outScript = +1; return true;
+        case 0x00B2: outAscii = L'2'; outScript = +1; return true;
+        case 0x00B3: outAscii = L'3'; outScript = +1; return true;
+        case 0x207A: outAscii = L'+'; outScript = +1; return true;
+        case 0x207B: outAscii = L'-'; outScript = +1; return true;
+        case 0x207C: outAscii = L'='; outScript = +1; return true;
+        case 0x207D: outAscii = L'('; outScript = +1; return true;
+        case 0x207E: outAscii = L')'; outScript = +1; return true;
+        case 0x207F: outAscii = L'n'; outScript = +1; return true;
+        case 0x2071: outAscii = L'i'; outScript = +1; return true;
+        case 0x208A: outAscii = L'+'; outScript = -1; return true;
+        case 0x208B: outAscii = L'-'; outScript = -1; return true;
+        case 0x208C: outAscii = L'='; outScript = -1; return true;
+        case 0x208D: outAscii = L'('; outScript = -1; return true;
+        case 0x208E: outAscii = L')'; outScript = -1; return true;
+        case 0x2090: outAscii = L'a'; outScript = -1; return true;
+        case 0x2091: outAscii = L'e'; outScript = -1; return true;
+        case 0x2092: outAscii = L'o'; outScript = -1; return true;
+        case 0x2093: outAscii = L'x'; outScript = -1; return true;
+        case 0x2095: outAscii = L'h'; outScript = -1; return true;
+        case 0x2096: outAscii = L'k'; outScript = -1; return true;
+        case 0x2097: outAscii = L'l'; outScript = -1; return true;
+        case 0x2098: outAscii = L'm'; outScript = -1; return true;
+        case 0x2099: outAscii = L'n'; outScript = -1; return true;
+        case 0x209A: outAscii = L'p'; outScript = -1; return true;
+        case 0x209B: outAscii = L's'; outScript = -1; return true;
+        case 0x209C: outAscii = L't'; outScript = -1; return true;
+        default: return false;
+        }
+    }
+
+    // Normalizes exotic Unicode hyphens, NBSP/narrow spaces, invisible format chars, and emojis that GDI draws as boxes
+    inline std::wstring sanitizeForGdi(const std::wstring& raw, bool forCode = false) {
+        std::wstring out;
+        out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            wchar_t c = raw[i];
+            // Strip UTF-16 surrogate pairs (emojis / astral chars that GDI TextOutW renders as boxes)
+            if (c >= 0xD800 && c <= 0xDFFF) continue;
+            // Strip invisible format/variation/zero-width chars that GDI draws as boxes
+            if (c == 0x00AD || (c >= 0x200B && c <= 0x200F) ||
+                (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
+                (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF) {
+                continue;
+            }
+            // Exotic hyphens (especially U+2011 non-breaking hyphen used heavily by LLMs) -> clean ASCII '-'
+            if (c == 0x2010 || c == 0x2011 || c == 0x2012 || c == 0x2015 || c == 0xFE63 || c == 0xFF0D) {
+                out.push_back(L'-');
+                continue;
+            }
+            // Exotic spaces (NBSP, narrow NBSP U+202F, en/em/thin spaces) -> regular space
+            if (c == 0x00A0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000) {
+                out.push_back(L' ');
+                continue;
+            }
+            if (forCode) {
+                if (c == 0x2212 || c == 0x2013 || c == 0x2014) { out.push_back(L'-'); continue; }
+                if (c == 0x2018 || c == 0x2019) { out.push_back(L'\''); continue; }
+                if (c == 0x201C || c == 0x201D) { out.push_back(L'"'); continue; }
+                if (c == 0x2571) { out.push_back(L'/'); continue; }
+                if (c == 0x2572) { out.push_back(L'\\'); continue; }
+                wchar_t ascii = 0; int sc = 0;
+                if (decodeUnicodeScriptChar(c, ascii, sc)) {
+                    out.push_back(ascii);
+                    continue;
+                }
+            }
+            out.push_back(c);
+        }
+        return out;
     }
 
     // ==================== COMPREHENSIVE PHYSICS, CHEMISTRY & MATHS LATEX PARSER ====================
@@ -1665,6 +1884,7 @@ namespace QpMarkdown {
                     if (ticks > 1 && codeTxt.size() >= 2 && codeTxt.front() == L' ' && codeTxt.back() == L' ') {
                         codeTxt = codeTxt.substr(1, codeTxt.size() - 2);
                     }
+                    codeTxt = sanitizeForGdi(codeTxt, true);
                     pushSpanMerged(out, codeTxt, false, false, true, false, false, 0);
                     i = end + ticks;
                     continue;
@@ -1932,12 +2152,19 @@ namespace QpMarkdown {
                 }
             }
 
-            pushSpanMerged(out, std::wstring(1, s[i++]), bold, italic, false, strike, false, script);
+            wchar_t scAscii = 0;
+            int scDir = 0;
+            if (decodeUnicodeScriptChar(s[i], scAscii, scDir)) {
+                pushSpanMerged(out, std::wstring(1, scAscii), bold, italic, false, strike, false, scDir);
+                i++;
+            } else {
+                pushSpanMerged(out, std::wstring(1, s[i++]), bold, italic, false, strike, false, script);
+            }
         }
     }
 
     inline std::vector<InlineSpan> parseInline(const std::wstring& raw) {
-        std::wstring dec = decodeBasicHtmlEntities(raw);
+        std::wstring dec = sanitizeForGdi(decodeBasicHtmlEntities(raw), false);
         std::wstring s;
         s.reserve(dec.size());
         for (wchar_t c : dec) {
@@ -2033,7 +2260,7 @@ namespace QpMarkdown {
                 continue;
             }
             if (inCodeFence) {
-                out.push_back(line);
+                out.push_back(sanitizeForGdi(line, true));
                 continue;
             }
             if (inDispMath) {
@@ -2221,7 +2448,7 @@ namespace QpMarkdown {
 
             HFONT f = overrideFont ? overrideFont : fonts.pickFont(seg, headingLevel, forceBold);
             float pad = seg.code ? 8.0f : (seg.kbd ? 10.0f : 0.0f);
-            float tw = measureFastW(hdc, f, token) + pad;
+            float tw = measureFastW(hdc, f, token, &fonts) + pad;
 
             bool allSpaces = (token.find_first_not_of(L' ') == std::wstring::npos);
             if (allSpaces && curX <= 0.1f && !lines.empty()) return;
@@ -2234,12 +2461,12 @@ namespace QpMarkdown {
                 std::wstring chunk;
                 for (size_t k = 0; k < token.size(); ++k) {
                     std::wstring nextChunk = chunk + token[k];
-                    float nw = measureFastW(hdc, f, nextChunk) + pad;
+                    float nw = measureFastW(hdc, f, nextChunk, &fonts) + pad;
                     if (!chunk.empty() && curX + nw > maxW) {
                         LayoutSeg sPart = seg;
                         sPart.text = chunk;
                         sPart.x = curX;
-                        sPart.w = measureFastW(hdc, f, chunk) + pad;
+                        sPart.w = measureFastW(hdc, f, chunk, &fonts) + pad;
                         curLine.segs.push_back(std::move(sPart));
                         pushNewLine();
                         chunk.assign(1, token[k]);
@@ -2251,7 +2478,7 @@ namespace QpMarkdown {
                     LayoutSeg sPart = seg;
                     sPart.text = chunk;
                     sPart.x = curX;
-                    sPart.w = measureFastW(hdc, f, chunk) + pad;
+                    sPart.w = measureFastW(hdc, f, chunk, &fonts) + pad;
                     curX += sPart.w;
                     curLine.segs.push_back(std::move(sPart));
                 }
@@ -2266,7 +2493,7 @@ namespace QpMarkdown {
                     prev.underline == seg.underline && prev.highlight == seg.highlight &&
                     prev.upright == seg.upright) {
                     prev.text += seg.text;
-                    prev.w = measureFastW(hdc, f, prev.text);
+                    prev.w = measureFastW(hdc, f, prev.text, &fonts);
                     curX = prev.x + prev.w;
                     return;
                 }
@@ -2353,7 +2580,7 @@ namespace QpMarkdown {
             else if (line[0] == L'+' && line.rfind(L"+++", 0) != 0) { role = 6; outDiffKind = 1; }
             else if (line[0] == L'-' && line.rfind(L"---", 0) != 0) { role = 7; outDiffKind = 2; }
             LayoutSeg sg;
-            sg.text = line; sg.x = 0.0f; sg.w = measureFastW(hdc, fonts.code, line);
+            sg.text = line; sg.x = 0.0f; sg.w = measureFastW(hdc, fonts.code, line, &fonts);
             sg.code = true; sg.syntax_role = role;
             segs.push_back(std::move(sg));
             return segs;
@@ -2370,12 +2597,12 @@ namespace QpMarkdown {
             if (txt.empty()) return;
             if (!segs.empty() && segs.back().syntax_role == role) {
                 segs.back().text += txt;
-                segs.back().w = measureFastW(hdc, fonts.code, segs.back().text);
+                segs.back().w = measureFastW(hdc, fonts.code, segs.back(, &fonts).text);
                 curX = segs.back().x + segs.back().w;
                 return;
             }
             LayoutSeg sg;
-            sg.text = txt; sg.x = curX; sg.w = measureFastW(hdc, fonts.code, txt);
+            sg.text = txt; sg.x = curX; sg.w = measureFastW(hdc, fonts.code, txt, &fonts);
             sg.code = true; sg.syntax_role = role;
             curX += sg.w;
             segs.push_back(std::move(sg));
@@ -2579,7 +2806,7 @@ namespace QpMarkdown {
             float colW = usableW / static_cast<float>(nActors);
             for (size_t i = 0; i < nActors; ++i) {
                 auto& nd = outDiag.nodes[i];
-                float tw = measureFastW(hdc, fonts.smallBold, nd.label) + 18.0f;
+                float tw = measureFastW(hdc, fonts.smallBold, nd.label, &fonts) + 18.0f;
                 nd.w = std::clamp(tw, 56.0f, std::max(60.0f, colW - 8.0f));
                 nd.h = 26.0f;
                 nd.x = 12.0f + colW * (static_cast<float>(i) + 0.5f) - nd.w * 0.5f;
@@ -2701,7 +2928,7 @@ namespace QpMarkdown {
         }
 
         for (auto& nd : outDiag.nodes) {
-            float tw = measureFastW(hdc, fonts.smallBold, nd.label) + (nd.shape == 2 ? 32.0f : 22.0f);
+            float tw = measureFastW(hdc, fonts.smallBold, nd.label, &fonts) + (nd.shape == 2 ? 32.0f : 22.0f);
             nd.w = std::clamp(tw, 68.0f, std::min(190.0f, usableW - 12.0f));
             nd.h = (nd.shape == 2) ? 38.0f : 30.0f;
         }
@@ -2794,7 +3021,7 @@ namespace QpMarkdown {
                 if (c == L'\t') expanded += L"    ";
                 else if (c != L'\r') expanded.push_back(c);
             }
-            if (expanded.empty() || measureFastW(hdc, fonts.code, expanded) <= maxW) {
+            if (expanded.empty() || measureFastW(hdc, fonts.code, expanded, &fonts) <= maxW) {
                 emitLine(expanded);
                 continue;
             }
@@ -2802,7 +3029,7 @@ namespace QpMarkdown {
             std::wstring cur;
             for (size_t i = 0; i < expanded.size(); ++i) {
                 cur.push_back(expanded[i]);
-                if (cur.size() > 1 && measureFastW(hdc, fonts.code, cur) > maxW) {
+                if (cur.size() > 1 && measureFastW(hdc, fonts.code, cur, &fonts) > maxW) {
                     wchar_t lastC = cur.back();
                     cur.pop_back();
                     emitLine(cur);
@@ -3029,7 +3256,7 @@ namespace QpMarkdown {
                 seg.script = sp.script;
                 HFONT f = fonts.pickFont(seg, 0, false);
                 seg.x = x;
-                seg.w = measureFastW(hdc, f, seg.text);
+                seg.w = measureFastW(hdc, f, seg.text, &fonts);
                 x += seg.w;
                 outSegs.push_back(std::move(seg));
             }
@@ -3216,7 +3443,7 @@ namespace QpMarkdown {
                     LayoutSeg baseSeg;
                     baseSeg.text = opSym;
                     baseSeg.x = 0.0f;
-                    baseSeg.w = measureFastW(hdc, fonts.mathOp, opSym);
+                    baseSeg.w = measureFastW(hdc, fonts.mathOp, opSym, &fonts);
                     el.base_w = baseSeg.w;
                     el.segs.push_back(std::move(baseSeg));
 
@@ -3248,7 +3475,7 @@ namespace QpMarkdown {
         flushPlainChunk(n);
 
         std::vector<MathRow> rows;
-        float tagReserve = pml.eq_tag.empty() ? 0.0f : (measureFastW(hdc, fonts.smallReg, pml.eq_tag) + 18.0f);
+        float tagReserve = pml.eq_tag.empty() ? 0.0f : (measureFastW(hdc, fonts.smallReg, pml.eq_tag, &fonts) + 18.0f);
         float availW = std::max(120.0f, maxMathW - tagReserve);
 
         MathRow curRow;
@@ -3349,7 +3576,7 @@ struct DocumentLayout {
                     if (seg.text.empty()) continue;
                     HFONT f = overrideFont ? overrideFont : fonts.pickFont(seg, headingLevel, forceBold);
                     float pad = seg.code ? 4.0f : 0.0f;
-                    measureCharCumulativeX(hdc, f, seg.text, dx);
+                    measureCharCumulativeX(hdc, f, seg.text, dx, &fonts);
                     float segBase = seg.x + pad;
                     for (size_t k = 0; k < seg.text.size(); ++k) {
                         float leftOff = (k == 0) ? 0.0f : static_cast<float>(dx[k - 1]);
@@ -3984,7 +4211,7 @@ struct DocumentLayout {
                                                 size_t ws = wi;
                                                 while (wi < visTxt.size() && visTxt[wi] != L' ') wi++;
                                                 if (wi > ws) {
-                                                    maxWordW = std::max(maxWordW, measureFastW(hdc, fonts.bold, visTxt.substr(ws, wi - ws)));
+                                                    maxWordW = std::max(maxWordW, measureFastW(hdc, fonts.bold, visTxt.substr(ws, wi - ws, &fonts)));
                                                 }
                                             }
                                             minCols[c] = std::clamp(maxWordW + 20.0f, 58.0f, std::min(108.0f, width / static_cast<float>(numCols) * 1.15f));
@@ -4116,7 +4343,7 @@ struct DocumentLayout {
                                 blk.kind = BlockKind::FootnoteItem;
                                 blk.y = curY;
                                 blk.label = L"[" + fnId + L"]";
-                                blk.indent = std::max(24.0f, measureFastW(hdc, fonts.smallBold, blk.label) + 8.0f);
+                                blk.indent = std::max(24.0f, measureFastW(hdc, fonts.smallBold, blk.label, &fonts) + 8.0f);
                                 blk.lines = wrapRichSpans(hdc, fonts, parseInline(fnBody),
                                     std::max(80.0f, width - blk.indent), 0, false, false, fonts.smallReg,
                                     std::max(10.5f, fonts.baseSize - 2.0f) * spMult, spMult);
@@ -4263,7 +4490,7 @@ struct DocumentLayout {
                                 i++;
                             }
                             float nestIndent = std::min(48.0f, static_cast<float>(leadSp / 2) * 14.0f);
-                            float prefixW = (chkState > 0) ? 22.0f : std::max(18.0f, measureFastW(hdc, fonts.bold, listPrefix) + 8.0f);
+                            float prefixW = (chkState > 0) ? 22.0f : std::max(18.0f, measureFastW(hdc, fonts.bold, listPrefix, &fonts) + 8.0f);
 
                             LayoutBlock blk;
                             blk.kind = BlockKind::ListItem;
@@ -4931,15 +5158,9 @@ struct DocumentLayout {
             COLORREF colCodeTxt = light ? RGB(30, 41, 59) : RGB(222, 230, 245);
             COLORREF colCopied = RGB(52, 211, 153);
 
-            HFONT activeFont = nullptr;
-            COLORREF activeCol = CLR_INVALID;
-
             auto drawTxt = [&](HFONT f, COLORREF col, float x, float y, const std::wstring& txt) {
                 if (txt.empty()) return;
-                if (f != activeFont) { SelectObject(dc, f); activeFont = f; }
-                if (col != activeCol) { SetTextColor(dc, col); activeCol = col; }
-                TextOutW(dc, static_cast<int>(std::round(x)), static_cast<int>(std::round(y)),
-                    txt.c_str(), static_cast<int>(txt.size()));
+                fonts.drawWithFallback(dc, f, col, x, y, txt);
             };
 
             auto drawSegsAt = [&](const std::vector<LayoutSeg>& segs, float baseX, float baseY, float lineH,
@@ -5062,7 +5283,7 @@ struct DocumentLayout {
                 case BlockKind::DiagramBlock: {
                     drawTxt(fonts.smallBold, mutCol, 12.0f, by + 6.0f, blk.label);
                     for (const auto& nd : blk.diagram.nodes) {
-                        float tw = measureFastW(dc, fonts.smallBold, nd.label);
+                        float tw = measureFastW(dc, fonts.smallBold, nd.label, &fonts);
                         float tx = nd.x + std::max(4.0f, (nd.w - tw) * 0.5f);
                         float ty = by + nd.y + (nd.h - std::max(10.5f, fonts.baseSize - 2.2f)) * 0.5f - 1.0f;
                         drawTxt(fonts.smallBold, fgCol, tx, ty, nd.label);
@@ -5074,7 +5295,7 @@ struct DocumentLayout {
                             float x1 = blk.diagram.nodes[e.from].x + blk.diagram.nodes[e.from].w * 0.5f;
                             float x2 = blk.diagram.nodes[e.to].x + blk.diagram.nodes[e.to].w * 0.5f;
                             float ey = by + 78.0f + static_cast<float>(ei) * 32.0f - 15.0f;
-                            float tw = measureFastW(dc, fonts.smallReg, e.label);
+                            float tw = measureFastW(dc, fonts.smallReg, e.label, &fonts);
                             float lx = std::clamp((x1 + x2) * 0.5f - tw * 0.5f, 10.0f, std::max(10.0f, fW - tw - 10.0f));
                             drawTxt(fonts.smallReg, softAccCol, lx, ey, e.label);
                         }
@@ -5085,7 +5306,7 @@ struct DocumentLayout {
                             const auto& b = blk.diagram.nodes[e.to];
                             float mx = (a.x + a.w * 0.5f + b.x + b.w * 0.5f) * 0.5f;
                             float my = by + (a.y + a.h * 0.5f + b.y + b.h * 0.5f) * 0.5f - 7.0f;
-                            float tw = measureFastW(dc, fonts.smallReg, e.label);
+                            float tw = measureFastW(dc, fonts.smallReg, e.label, &fonts);
                             drawTxt(fonts.smallReg, softAccCol, std::clamp(mx - tw * 0.5f, 8.0f, std::max(8.0f, fW - tw - 8.0f)), my, e.label);
                         }
                     }
@@ -5178,7 +5399,7 @@ struct DocumentLayout {
                             }
                         }
                         if (!mr.eq_tag.empty()) {
-                            float tw = measureFastW(dc, fonts.smallReg, mr.eq_tag);
+                            float tw = measureFastW(dc, fonts.smallReg, mr.eq_tag, &fonts);
                             float tagX = std::max(14.0f, fW - tw - 12.0f);
                             if (mr.y < 24.0f) tagX = std::max(14.0f, fW - tw - 36.0f);
                             drawTxt(fonts.smallReg, mutCol, tagX, midY - fonts.baseSize * 0.48f, mr.eq_tag);
