@@ -1596,6 +1596,16 @@ private:
         if (config->ai_provider == 1) {
             return config->groq_model.empty() ? L"openai/gpt-oss-120b" : config->groq_model;
         }
+        if (config->ai_provider == 2) {
+            return config->nvidia_model.empty() ? L"meta/llama-3.3-70b-instruct" : config->nvidia_model;
+        }
+        return config->gemini_model.empty() ? L"gemini-4-hydrogen" : config->gemini_model;
+    }
+
+    std::wstring modelForProvider(int provider) const {
+        if (!config) return L"gemini-4-hydrogen";
+        if (provider == 1) return config->groq_model.empty() ? L"openai/gpt-oss-120b" : config->groq_model;
+        if (provider == 2) return config->nvidia_model.empty() ? L"meta/llama-3.3-70b-instruct" : config->nvidia_model;
         return config->gemini_model.empty() ? L"gemini-4-hydrogen" : config->gemini_model;
     }
 
@@ -1610,21 +1620,26 @@ private:
             out.push_back(m);
         };
 
-        auto live = AiModels::Registry::instance().getModels(provider);
-        for (const auto& m : live) addUnique(m);
-
         if (provider == 1) {
-            out.clear();
             for (const auto& m : AiModels::allowedGroqChatModels()) addUnique(m);
-        } else {
-            if (config && !config->gemini_model.empty()) addUnique(config->gemini_model);
-            if (out.empty()) {
-                addUnique(L"gemini-4-hydrogen");
-                addUnique(L"gemini-3.8-flash");
-                addUnique(L"gemini-3.5-flash-lite");
-                addUnique(L"gemini-3.1-flash-lite");
-                addUnique(L"gemma-4-31b-it");
-            }
+            return out;
+        }
+        if (provider == 2) {
+            if (config && !config->nvidia_model.empty()) addUnique(config->nvidia_model);
+            for (const auto& m : AiModels::Registry::instance().getModels(2)) addUnique(m);
+            for (const auto& m : AiModels::defaultNvidiaModels()) addUnique(m);
+            return out;
+        }
+
+        auto live = AiModels::Registry::instance().getModels(0);
+        for (const auto& m : live) addUnique(m);
+        if (config && !config->gemini_model.empty()) addUnique(config->gemini_model);
+        if (out.empty()) {
+            addUnique(L"gemini-4-hydrogen");
+            addUnique(L"gemini-3.8-flash");
+            addUnique(L"gemini-3.5-flash-lite");
+            addUnique(L"gemini-3.1-flash-lite");
+            addUnique(L"gemma-4-31b-it");
         }
         return out;
     }
@@ -1644,8 +1659,9 @@ private:
 
     void applyAiSelection(int provider, const std::wstring& model, const std::wstring& level) {
         if (!config) return;
-        config->ai_provider = (provider == 1) ? 1 : 0;
+        config->ai_provider = std::clamp(provider, 0, 2);
         if (config->ai_provider == 1) config->groq_model = model;
+        else if (config->ai_provider == 2) config->nvidia_model = model;
         else config->gemini_model = model;
         config->gemini_thinking_level = AiModels::clampThinkingLevel(config->ai_provider, model, level);
         config->save();
@@ -1711,10 +1727,10 @@ private:
         ai_picker_menu_ = true;
 
         auto models = getPickerModelsForProvider(provider);
-        std::wstring curM = toLower(provider == 1 ? config->groq_model : config->gemini_model);
+        std::wstring curM = toLower(modelForProvider(provider));
         bool isActiveProv = (config->ai_provider == provider);
 
-        size_t limit = std::min<size_t>(models.size(), 7);
+        size_t limit = std::min<size_t>(models.size(), 9);
         for (size_t i = 0; i < limit; ++i) {
             std::wstring m = models[i];
             bool active = isActiveProv && (toLower(m) == curM);
@@ -1754,17 +1770,29 @@ private:
             } });
         }
 
-        // Also show Gemini totals if used
+        // Live NVIDIA NIM rolling 40 RPM quota tracker
+        {
+            auto nq = AiModels::RateLimitTracker::instance().getNimSnapshot();
+            std::wstring nimLine = L"  NVIDIA NIM: " + std::to_wstring(nq.rpm_used) + L"/" +
+                std::to_wstring(nq.rpm_limit) + L"m (" + std::to_wstring(nq.rpd_used) + L" today)";
+            if (nq.is_rpm_limited) nimLine += L" [Wait " + AiModels::formatWaitDuration(nq.rpm_reset_sec) + L"]";
+            else if (nq.retry_wait_sec > 0) nimLine += L" [Wait " + AiModels::formatWaitDuration(nq.retry_wait_sec) + L"]";
+            menu_items.push_back({ nimLine, [this]() {
+                applyAiSelection(2, modelForProvider(2), config->gemini_thinking_level);
+            } });
+        }
+
+        // Also show Gemini / NIM per-model totals if used
         auto all = AiModels::UsageTracker::instance().getAllSorted();
-        int gemShown = 0;
+        int extraShown = 0;
         for (const auto& kv : all) {
             if (AiModels::isAllowedGroqChatModel(kv.first)) continue;
-            if (gemShown >= 2) break;
+            if (extraShown >= 2) break;
             std::wstring lbl = L"  " + AiModels::shortAnyModelName(kv.first) + L": " +
                 std::to_wstring(kv.second.prompts) + L"p / " +
                 std::to_wstring(kv.second.responses) + L"r";
             menu_items.push_back({ lbl, [this]() { openAiUsageStatsMenu(); } });
-            gemShown++;
+            extraShown++;
         }
 
         menu_items.push_back({ L"  Reset Quota & Stats", [this]() {
@@ -1779,27 +1807,41 @@ private:
         presentLayered();
     }
 
+    void openAiProviderSwitchMenu() {
+        if (!config) return;
+        menu_items.clear();
+        menu_idx = std::clamp(config->ai_provider, 0, 2);
+        ai_picker_menu_ = true;
+
+        for (int p = 0; p < 3; ++p) {
+            bool active = (config->ai_provider == p);
+            std::wstring m = modelForProvider(p);
+            std::wstring lbl = (active ? L"\u2713 " : L"  ") + AiModels::providerDisplayName(p) +
+                L" (" + AiModels::shortModelName(p, m) + L")";
+            menu_items.push_back({ lbl, [this, p, m]() {
+                applyAiSelection(p, m, config->gemini_thinking_level);
+            } });
+        }
+        menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
+        menu_open = !menu_items.empty();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
     void openAiModelPickerMenu() {
         if (!config) return;
         menu_items.clear();
         menu_idx = 0;
         ai_picker_menu_ = true;
 
-        int prov = config->ai_provider;
-        int otherProv = 1 - prov;
+        int prov = std::clamp(config->ai_provider, 0, 2);
         std::wstring curModel = activeAiModel();
         std::wstring curLvl = AiModels::clampThinkingLevel(prov, curModel, config->gemini_thinking_level);
 
-        // 1. One-click provider flip (Gemini <-> Groq)
-        std::wstring otherModel = (otherProv == 1)
-            ? (config->groq_model.empty() ? L"openai/gpt-oss-120b" : config->groq_model)
-            : (config->gemini_model.empty() ? L"gemini-4-hydrogen" : config->gemini_model);
+        // 1. Provider switcher (Gemini / Groq / NVIDIA NIM)
         menu_items.push_back({
-            std::wstring(L"\u21C4 ") + (otherProv == 1 ? L"Use Groq (" : L"Use Gemini (") +
-                AiModels::shortModelName(otherProv, otherModel) + L")",
-            [this, otherProv, otherModel]() {
-                applyAiSelection(otherProv, otherModel, config->gemini_thinking_level);
-            }
+            L"Provider: " + AiModels::providerDisplayName(prov) + L" \u25B8",
+            [this]() { openAiProviderSwitchMenu(); }
         });
 
         // 2. Active provider's live auto-fetched models
@@ -1808,7 +1850,7 @@ private:
             [this, prov]() { openAiProviderModelsMenu(prov); }
         });
 
-        // 3. Thinking level submenu (when supported)
+        // 3. Thinking level submenu (when supported by active model)
         if (!AiModels::validThinkingLevels(prov, curModel).empty()) {
             menu_items.push_back({
                 L"Think: " + AiModels::shortThinkingTag(curLvl) + L" \u25B8",
@@ -1840,6 +1882,11 @@ private:
         if (prov == 1) {
             menu_items.push_back({
                 L"Quota: " + AiModels::RateLimitTracker::instance().formatPillQuota(curModel) + L" \u25B8",
+                [this]() { openAiUsageStatsMenu(); }
+            });
+        } else if (prov == 2) {
+            menu_items.push_back({
+                L"Quota: NIM " + AiModels::RateLimitTracker::instance().formatNimPillQuota() + L" \u25B8",
                 [this]() { openAiUsageStatsMenu(); }
             });
         } else {

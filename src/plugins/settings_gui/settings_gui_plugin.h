@@ -61,6 +61,7 @@ class SettingsGuiPlugin : public IPlugin {
     std::mutex models_mtx_;
     std::vector<std::wstring> fetched_gemini_models_;
     std::vector<std::wstring> fetched_groq_models_;
+    std::vector<std::wstring> fetched_nvidia_models_;
     std::wstring fetched_model_status_;
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
@@ -136,12 +137,17 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_GROQ_KEY,
         IDC_GROQ_STATUS,
         IDC_CLEAR_GROQ_KEY,
+        IDC_NVIDIA_KEY,
+        IDC_NVIDIA_STATUS,
+        IDC_CLEAR_NVIDIA_KEY,
         IDC_PROV_GEMINI,
         IDC_PROV_GROQ,
+        IDC_PROV_NVIDIA,
         IDC_AI_FAILOVER,
         IDC_REFRESH_MODELS,
         IDC_AI_MODEL,
         IDC_GROQ_MODEL,
+        IDC_NVIDIA_MODEL,
         IDC_AI_THINKING,
         IDC_MODEL_STATUS,
         IDC_GROQ_SEARCH,
@@ -429,6 +435,98 @@ private:
         return out;
     }
 
+
+    static std::vector<std::wstring> parseNvidiaModels(const std::string& json) {
+        std::vector<std::pair<int, std::wstring>> ranked;
+        std::set<std::wstring> seen;
+        size_t dataPos = json.find("\"data\"");
+        if (dataPos == std::string::npos) return {};
+        size_t arrStart = json.find('[', dataPos);
+        if (arrStart == std::string::npos) return {};
+
+        static const char* kExcluded[] = {
+            "embed", "rerank", "reward", "guard", "safety", "parse", "ocr",
+            "riva", "translate", "whisper", "tts", "audio", "speech", "parakeet",
+            "diffusion", "flux", "sdxl", "cosmos", "paligemma", "usdcode", "bionemo",
+            "evo-", "alphafold", "proteina", "nvclip", "clip", "grounding", "detect",
+            "segment", "deplot", "neva", "fuyu", "vila", "trellis", "edify", "corrdiff",
+            "fourcastnet", "molmim", "diffdock", "openfold", "esmfold", "boltz"
+        };
+
+        size_t pos = arrStart + 1;
+        while (pos < json.size()) {
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+                pos++;
+            if (pos >= json.size() || json[pos] == ']') break;
+            if (json[pos] != '{') { pos++; continue; }
+
+            size_t objStart = pos;
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char c = json[pos++];
+                if (inStr) {
+                    if (c == '\\' && pos < json.size()) pos++;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{') depth++;
+                    else if (c == '}') { depth--; if (depth == 0) break; }
+                }
+            }
+
+            std::string obj = json.substr(objStart, pos - objStart);
+            size_t idKey = obj.find("\"id\"");
+            if (idKey == std::string::npos) continue;
+            size_t colon = obj.find(':', idKey + 4);
+            if (colon == std::string::npos) continue;
+            size_t q1 = obj.find('"', colon + 1);
+            if (q1 == std::string::npos) continue;
+            size_t q2 = obj.find('"', q1 + 1);
+            if (q2 == std::string::npos) continue;
+
+            std::string idUtf8 = obj.substr(q1 + 1, q2 - q1 - 1);
+            std::string low = toLowerAscii(idUtf8);
+            bool excluded = false;
+            for (const char* ex : kExcluded) {
+                if (low.find(ex) != std::string::npos) { excluded = true; break; }
+            }
+            if (excluded) continue;
+
+            std::wstring id = AppConfig::fromUtf8(idUtf8);
+            if (!id.empty() && seen.insert(id).second) {
+                int sc = 100;
+                if (low == "meta/llama-3.3-70b-instruct") sc = 430;
+                else if (low.find("deepseek-v4-flash") != std::string::npos) sc = 420;
+                else if (low.find("deepseek-v3.2") != std::string::npos) sc = 415;
+                else if (low.find("deepseek-v4-pro") != std::string::npos) sc = 410;
+                else if (low.find("nemotron-3.5-super-vl") != std::string::npos) sc = 405;
+                else if (low.find("nemotron-3-super-120b") != std::string::npos) sc = 400;
+                else if (low.find("llama-3.3-nemotron-super-49b-v1.5") != std::string::npos) sc = 395;
+                else if (low.find("qwen3-next-80b") != std::string::npos || low.find("qwen3.6") != std::string::npos) sc = 385;
+                else if (low.find("gpt-oss-120b") != std::string::npos) sc = 380;
+                else if (low.find("llama-4-maverick") != std::string::npos) sc = 375;
+                else if (low.find("llama-4-scout") != std::string::npos) sc = 370;
+                else if (low.find("nemotron-3-nano-30b") != std::string::npos) sc = 365;
+                else if (low.find("deepseek-r1") != std::string::npos) sc = 355;
+                else if (low.find("kimi-k2") != std::string::npos || low.find("kimi-k3") != std::string::npos) sc = 340;
+                else if (low.find("glm-5") != std::string::npos || low.find("glm-4.7") != std::string::npos) sc = 335;
+                else if (low.find("minimax-m3") != std::string::npos) sc = 330;
+                else if (low.find("mistral-nemotron") != std::string::npos) sc = 320;
+                else if (low.find("qwen") != std::string::npos || low.find("llama") != std::string::npos ||
+                         low.find("nemotron") != std::string::npos || low.find("deepseek") != std::string::npos ||
+                         low.find("mistral") != std::string::npos || low.find("gemma") != std::string::npos) sc = 200;
+                else continue;
+                ranked.push_back({ sc, id });
+            }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::wstring> out;
+        out.reserve(ranked.size());
+        for (auto& item : ranked) out.push_back(std::move(item.second));
+        return out;
+    }
+
     static std::wstring thinkingLevelFromIndex(int idx) {
         switch (idx) {
         case 0: return L"minimal";
@@ -459,33 +557,32 @@ private:
         std::wstring groqKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_GROQ_KEY)));
         if (groqKey.empty()) groqKey = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
 
-        if (geminiKey.empty() && groqKey.empty()) {
-            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Enter & save a Gemini or Groq API key first to auto-fetch live models.");
+        std::wstring nvidiaKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_NVIDIA_KEY)));
+        if (nvidiaKey.empty()) nvidiaKey = HttpUtils::sanitizeApiKey(ctx_->config->nvidia_api_key);
+
+        if (geminiKey.empty() && groqKey.empty() && nvidiaKey.empty()) {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Save a Gemini, Groq, or NVIDIA NIM key first to fetch live models.");
             return;
         }
 
         models_loading_ = true;
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching live models from Gemini & Groq APIs...");
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching live models from configured APIs...");
         auto alive = dlg_alive_;
 
-        std::thread([this, h, geminiKey, groqKey, alive]() {
-            std::vector<std::wstring> gParsed, qParsed;
-            std::wstring gMsg, qMsg;
+        std::thread([this, h, geminiKey, groqKey, nvidiaKey, alive]() {
+            std::vector<std::wstring> gParsed, qParsed, nParsed;
+            std::vector<std::wstring> msgs;
 
             if (!geminiKey.empty()) {
                 std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(geminiKey) };
                 std::string resp; DWORD sc = 0; std::wstring err;
                 bool ok = HttpUtils::httpsRequest(L"GET", L"generativelanguage.googleapis.com", L"/v1beta/models?pageSize=200", headers, "", 15, resp, sc, err);
-                if (!ok) gMsg = L"Gemini: " + err;
-                else if (sc != 200) {
-                    std::string je = extractJsonError(resp);
-                    gMsg = je.empty() ? (L"Gemini HTTP " + std::to_wstring(sc)) : (L"Gemini: " + AppConfig::fromUtf8(je));
-                } else {
+                if (!ok) msgs.push_back(L"Gemini: err");
+                else if (sc != 200) msgs.push_back(L"Gemini: HTTP " + std::to_wstring(sc));
+                else {
                     gParsed = parseGeminiModels(resp);
-                    if (!gParsed.empty()) {
-                        AiModels::Registry::instance().setGeminiModels(gParsed);
-                        gMsg = L"Gemini: " + std::to_wstring(gParsed.size()) + L" live models";
-                    } else gMsg = L"Gemini: 0 models";
+                    if (!gParsed.empty()) AiModels::Registry::instance().setGeminiModels(gParsed);
+                    msgs.push_back(L"Gemini: " + std::to_wstring(gParsed.size()));
                 }
             }
 
@@ -493,24 +590,38 @@ private:
                 std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(groqKey) };
                 std::string resp; DWORD sc = 0; std::wstring err;
                 bool ok = HttpUtils::httpsRequest(L"GET", L"api.groq.com", L"/openai/v1/models", headers, "", 15, resp, sc, err);
-                if (!ok) qMsg = L"Groq: " + err;
-                else if (sc != 200) {
-                    std::string je = extractJsonError(resp);
-                    qMsg = je.empty() ? (L"Groq HTTP " + std::to_wstring(sc)) : (L"Groq: " + AppConfig::fromUtf8(je));
-                } else {
+                if (!ok) msgs.push_back(L"Groq: err");
+                else if (sc != 200) msgs.push_back(L"Groq: HTTP " + std::to_wstring(sc));
+                else {
                     qParsed = parseGroqModels(resp);
-                    if (!qParsed.empty()) {
-                        AiModels::Registry::instance().setGroqModels(qParsed);
-                        qMsg = L"Groq: " + std::to_wstring(qParsed.size()) + L" live models";
-                    } else qMsg = L"Groq: 0 models";
+                    if (!qParsed.empty()) AiModels::Registry::instance().setGroqModels(qParsed);
+                    msgs.push_back(L"Groq: " + std::to_wstring(qParsed.size()));
                 }
             }
 
-            std::wstring combined = (!gMsg.empty() && !qMsg.empty()) ? (gMsg + L"   |   " + qMsg) : (!gMsg.empty() ? gMsg : qMsg);
+            if (!nvidiaKey.empty()) {
+                std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(nvidiaKey) };
+                std::string resp; DWORD sc = 0; std::wstring err;
+                bool ok = HttpUtils::httpsRequest(L"GET", L"integrate.api.nvidia.com", L"/v1/models", headers, "", 15, resp, sc, err);
+                if (!ok) msgs.push_back(L"NIM: err");
+                else if (sc != 200) msgs.push_back(L"NIM: HTTP " + std::to_wstring(sc));
+                else {
+                    nParsed = parseNvidiaModels(resp);
+                    if (!nParsed.empty()) AiModels::Registry::instance().setNvidiaModels(nParsed);
+                    msgs.push_back(L"NIM: " + std::to_wstring(nParsed.size()));
+                }
+            }
+
+            std::wstring combined = L"Live models -> ";
+            for (size_t i = 0; i < msgs.size(); ++i) {
+                if (i > 0) combined += L"  |  ";
+                combined += msgs[i];
+            }
             {
                 std::lock_guard<std::mutex> lock(models_mtx_);
                 fetched_gemini_models_ = std::move(gParsed);
                 fetched_groq_models_ = std::move(qParsed);
+                fetched_nvidia_models_ = std::move(nParsed);
                 fetched_model_status_ = std::move(combined);
             }
             if (alive && alive->load()) PostMessageW(h, WM_MODELS_LOADED, 0, 0);
@@ -533,7 +644,7 @@ private:
     }
 
     static std::wstring formatUsageSummary() {
-        return AiModels::RateLimitTracker::instance().formatAllGroqSummary();
+        return AiModels::RateLimitTracker::instance().formatAllQuotaSummary();
     }
 
     void refreshUsageLabel(HWND h) {
@@ -545,16 +656,18 @@ private:
     void applyLoadedModelsToCombo(HWND h) {
         models_loading_ = false;
         models_loaded_once_ = true;
-        std::vector<std::wstring> gList, qList;
+        std::vector<std::wstring> gList, qList, nList;
         std::wstring status;
         {
             std::lock_guard<std::mutex> lock(models_mtx_);
             gList = fetched_gemini_models_;
             qList = fetched_groq_models_;
+            nList = fetched_nvidia_models_;
             status = fetched_model_status_;
         }
         populateComboWithModels(GetDlgItem(h, IDC_AI_MODEL), gList, ctx_->config->gemini_model);
         populateComboWithModels(GetDlgItem(h, IDC_GROQ_MODEL), qList, ctx_->config->groq_model);
+        populateComboWithModels(GetDlgItem(h, IDC_NVIDIA_MODEL), nList, ctx_->config->nvidia_model);
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
 
@@ -961,7 +1074,7 @@ private:
         if (active_tab_ == 2) {
             refreshUsageLabel(dlg_);
             if (!models_loaded_once_ &&
-                (!ctx_->config->gemini_api_key.empty() || !ctx_->config->groq_api_key.empty())) {
+                (!ctx_->config->gemini_api_key.empty() || !ctx_->config->groq_api_key.empty() || !ctx_->config->nvidia_api_key.empty())) {
                 refreshAvailableModels(dlg_);
             }
         }
@@ -1137,82 +1250,106 @@ private:
         addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
 
         // ==================== TAB 2: AI ====================
-        // Card 1 (y=52, h=110): API Keys (DPAPI Encrypted)
-        addCtrl(2, L"STATIC", L"Gemini API Key:", 0, ix, 80, 160, 16, 0);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 98, 242, 24, IDC_API_KEY,
+        // Card 1 (y=50, h=116): API Keys (3 Providers, Windows DPAPI Encrypted)
+        int kColW = (iw - 20) / 3;
+        int kX0 = ix;
+        int kX1 = ix + kColW + 10;
+        int kX2 = ix + (kColW + 10) * 2;
+        int kEditW = kColW - 48;
+
+        addCtrl(2, L"STATIC", L"Gemini API Key:", 0, kX0, 74, kColW, 16, 0);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, kX0, 92, kEditW, 24, IDC_API_KEY,
             L"Google AI Studio API key (encrypted locally via Windows DPAPI).");
-        addCtrl(2, L"BUTTON", L"Clear", BS_OWNERDRAW, ix + 248, 97, 60, 26, IDC_CLEAR_KEY, L"Clears saved Gemini key.");
-        addCtrl(2, L"STATIC", ctx_->config->gemini_api_key.empty() ? L"Gemini: Not saved" : L"Gemini: Saved (blank keeps key)", 0, ix, 127, 308, 16, IDC_API_STATUS);
+        addCtrl(2, L"BUTTON", L"Clr", BS_OWNERDRAW, kX0 + kEditW + 4, 91, 44, 26, IDC_CLEAR_KEY, L"Clears saved Gemini key.");
+        addCtrl(2, L"STATIC", ctx_->config->gemini_api_key.empty() ? L"Gemini: Not saved" : L"Gemini: Saved", 0, kX0, 120, kColW, 16, IDC_API_STATUS);
 
-        addCtrl(2, L"STATIC", L"Groq API Key:", 0, ix + 332, 80, 160, 16, 0);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix + 332, 98, 244, 24, IDC_GROQ_KEY,
+        addCtrl(2, L"STATIC", L"Groq API Key:", 0, kX1, 74, kColW, 16, 0);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, kX1, 92, kEditW, 24, IDC_GROQ_KEY,
             L"Groq Console API key (encrypted locally via Windows DPAPI).");
-        addCtrl(2, L"BUTTON", L"Clear", BS_OWNERDRAW, ix + 582, 97, 60, 26, IDC_CLEAR_GROQ_KEY, L"Clears saved Groq key.");
-        addCtrl(2, L"STATIC", ctx_->config->groq_api_key.empty() ? L"Groq: Not saved" : L"Groq: Saved (blank keeps key)", 0, ix + 332, 127, 310, 16, IDC_GROQ_STATUS);
+        addCtrl(2, L"BUTTON", L"Clr", BS_OWNERDRAW, kX1 + kEditW + 4, 91, 44, 26, IDC_CLEAR_GROQ_KEY, L"Clears saved Groq key.");
+        addCtrl(2, L"STATIC", ctx_->config->groq_api_key.empty() ? L"Groq: Not saved" : L"Groq: Saved", 0, kX1, 120, kColW, 16, IDC_GROQ_STATUS);
 
-        // Card 2 (y=172, h=188): Models, Routing & Groq Tools
-        addCtrl(2, L"STATIC", L"Primary:", 0, ix, 203, 56, 18, 0);
-        addCtrl(2, L"BUTTON", L"Gemini", BS_OWNERDRAW, ix + 58,  199, 76, 26, IDC_PROV_GEMINI, L"Use Gemini as primary provider.");
-        addCtrl(2, L"BUTTON", L"Groq",   BS_OWNERDRAW, ix + 140, 199, 72, 26, IDC_PROV_GROQ,   L"Use Groq as primary provider.");
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover (503 / 429)", BS_AUTOCHECKBOX, ix + 228, 201, 190, 22, IDC_AI_FAILOVER,
-            L"Automatically switches to healthy backup models or the other provider on 503/429."), draft_.ai_auto_failover);
-        addCtrl(2, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, ix + iw - 134, 199, 134, 26, IDC_REFRESH_MODELS,
-            L"Auto-fetches live available models from both Gemini and Groq APIs.");
+        addCtrl(2, L"STATIC", L"NVIDIA NIM Key (nvapi-...):", 0, kX2, 74, kColW, 16, 0);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, kX2, 92, kEditW, 24, IDC_NVIDIA_KEY,
+            L"NVIDIA NIM API key from build.nvidia.com (starts with nvapi-, DPAPI encrypted).");
+        addCtrl(2, L"BUTTON", L"Clr", BS_OWNERDRAW, kX2 + kEditW + 4, 91, 44, 26, IDC_CLEAR_NVIDIA_KEY, L"Clears saved NVIDIA NIM key.");
+        addCtrl(2, L"STATIC", ctx_->config->nvidia_api_key.empty() ? L"NIM: Not saved" : L"NIM: Saved", 0, kX2, 120, kColW, 16, IDC_NVIDIA_STATUS);
 
-        addCtrl(2, L"STATIC", L"Gemini Model (Auto-Fetched):", 0, ix, 234, 208, 16, 0);
-        HWND gCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, ix, 252, 208, 200, IDC_AI_MODEL, L"Primary Gemini model.", true);
+        addCtrl(2, L"STATIC", L"Leave key boxes blank to keep existing saved keys. Get free NVIDIA NIM key (40 RPM) at build.nvidia.com.", 0, ix, 143, iw, 16, 0);
+
+        // Card 2 (y=174, h=202): Models, Routing & Provider Tools
+        addCtrl(2, L"STATIC", L"Primary:", 0, ix, 203, 52, 18, 0);
+        addCtrl(2, L"BUTTON", L"Gemini", BS_OWNERDRAW, ix + 54,  199, 68, 26, IDC_PROV_GEMINI, L"Use Gemini as primary provider.");
+        addCtrl(2, L"BUTTON", L"Groq",   BS_OWNERDRAW, ix + 126, 199, 60, 26, IDC_PROV_GROQ,   L"Use Groq as primary provider.");
+        addCtrl(2, L"BUTTON", L"NVIDIA", BS_OWNERDRAW, ix + 190, 199, 72, 26, IDC_PROV_NVIDIA, L"Use NVIDIA NIM (integrate.api.nvidia.com) as primary provider.");
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix + 276, 201, 118, 22, IDC_AI_FAILOVER,
+            L"Automatically switches across Gemini, Groq & NVIDIA NIM on 429/503."), draft_.ai_auto_failover);
+        addCtrl(2, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, ix + iw - 128, 199, 128, 26, IDC_REFRESH_MODELS,
+            L"Auto-fetches live models from Gemini, Groq & NVIDIA NIM APIs.");
+
+        addCtrl(2, L"STATIC", L"Gemini Model (Auto-Fetched):", 0, kX0, 234, kColW, 16, 0);
+        HWND gCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, kX0, 252, kColW, 200, IDC_AI_MODEL, L"Primary Gemini model.", true);
         {
             auto cachedG = AiModels::Registry::instance().getModels(0);
             if (!cachedG.empty()) populateComboWithModels(gCombo, cachedG, draft_.gemini_model);
             else if (!draft_.gemini_model.empty()) { SendMessageW(gCombo, CB_ADDSTRING, 0, (LPARAM)draft_.gemini_model.c_str()); SendMessageW(gCombo, CB_SETCURSEL, 0, 0); }
         }
 
-        addCtrl(2, L"STATIC", L"Groq Model (Your 4 Active Models):", 0, ix + 218, 234, 212, 16, 0);
-        HWND qCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 218, 252, 212, 200, IDC_GROQ_MODEL, L"Your 4 active Groq Chat Completions models (10 RPM / 100 RPD each).", true);
+        addCtrl(2, L"STATIC", L"Groq Model (4 Active):", 0, kX1, 234, kColW, 16, 0);
+        HWND qCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kX1, 252, kColW, 200, IDC_GROQ_MODEL, L"Your 4 active Groq Chat Completions models (10 RPM / 100 RPD each).", true);
         {
             populateComboWithModels(qCombo, AiModels::allowedGroqChatModels(), AiModels::sanitizeGroqModel(draft_.groq_model));
         }
 
-        addCtrl(2, L"STATIC", L"Thinking Level:", 0, ix + 440, 234, iw - 440, 16, 0);
-        addDrop(2, ix + 440, 252, iw - 440,
+        addCtrl(2, L"STATIC", L"NVIDIA NIM Model (Auto-Fetched):", 0, kX2, 234, kColW, 16, 0);
+        HWND nCombo = addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, kX2, 252, kColW, 200, IDC_NVIDIA_MODEL, L"Primary NVIDIA NIM model (supports typing any catalog ID from build.nvidia.com).", true);
+        {
+            auto cachedN = AiModels::Registry::instance().getModels(2);
+            populateComboWithModels(nCombo, cachedN, draft_.nvidia_model);
+        }
+
+        addCtrl(2, L"STATIC", L"Thinking:", 0, ix, 290, 60, 18, 0);
+        addDrop(2, ix + 64, 286, 144,
             { L"Minimal / None", L"Low (Fast)", L"Medium", L"High (Thinking)", L"XHigh (Deep)" },
             thinkingIndexFromLevel(draft_.gemini_thinking_level), IDC_AI_THINKING,
-            L"Thinking depth (auto-clamped to valid levels per model).");
+            L"Thinking depth (auto-mapped per model across Gemini, Groq & NVIDIA NIM).");
 
-        const wchar_t* modStat = (ctx_->config->gemini_api_key.empty() && ctx_->config->groq_api_key.empty())
-            ? L"Save a Gemini or Groq API key and click Refresh Models to auto-fetch live models."
-            : L"Click Refresh Models to reload live Gemini & Groq models.";
-        addCtrl(2, L"STATIC", modStat, 0, ix, 286, iw, 18, IDC_MODEL_STATUS);
+        const wchar_t* modStat = (ctx_->config->gemini_api_key.empty() && ctx_->config->groq_api_key.empty() && ctx_->config->nvidia_api_key.empty())
+            ? L"Save an API key & click Refresh Models to auto-fetch live models."
+            : L"Click Refresh Models to sync live Gemini, Groq & NVIDIA NIM models.";
+        addCtrl(2, L"STATIC", modStat, 0, ix + 218, 290, iw - 218, 18, IDC_MODEL_STATUS);
 
-        addCtrl(2, L"STATIC", L"Groq Tools:", 0, ix, 318, 76, 18, 0);
-        setChk(addCtrl(2, L"BUTTON", L"Browser Search (GPT-OSS)", BS_AUTOCHECKBOX, ix + 82,  316, 186, 22, IDC_GROQ_SEARCH, L"Enables Groq built-in web browsing on GPT-OSS models (default: Off)."), draft_.groq_browser_search);
-        setChk(addCtrl(2, L"BUTTON", L"Python Exec (GPT-OSS)",    BS_AUTOCHECKBOX, ix + 278, 316, 174, 22, IDC_GROQ_CODE,   L"Enables Groq Python sandbox on GPT-OSS models (default: Off)."), draft_.groq_code_exec);
-        setChk(addCtrl(2, L"BUTTON", L"Show Thinking",            BS_AUTOCHECKBOX, ix + 462, 316, 140, 22, IDC_GROQ_SHOW_THINK, L"Shows Groq reasoning steps above the answer (default: Off)."), draft_.groq_reasoning_format == L"parsed");
+        addCtrl(2, L"STATIC", L"Tools:", 0, ix, 326, 46, 18, 0);
+        setChk(addCtrl(2, L"BUTTON", L"Browser Search (GPT-OSS)", BS_AUTOCHECKBOX, ix + 52,  324, 184, 22, IDC_GROQ_SEARCH, L"Enables Groq built-in web browsing on GPT-OSS models (default: Off)."), draft_.groq_browser_search);
+        setChk(addCtrl(2, L"BUTTON", L"Python Exec (GPT-OSS)",    BS_AUTOCHECKBOX, ix + 244, 324, 170, 22, IDC_GROQ_CODE,   L"Enables Groq Python sandbox on GPT-OSS models (default: Off)."), draft_.groq_code_exec);
+        setChk(addCtrl(2, L"BUTTON", L"Show Thinking (Groq / NIM)", BS_AUTOCHECKBOX, ix + 422, 324, 208, 22, IDC_GROQ_SHOW_THINK, L"Shows reasoning steps above answers for Groq & NVIDIA NIM reasoning models."), draft_.groq_reasoning_format == L"parsed");
 
-        // Card 3 (y=370, h=192): Chat Display & Usage
+        addCtrl(2, L"STATIC", L"NVIDIA NIM auto-maps chat_template_kwargs / reasoning_effort per model & supports vision on VL/Omni models.", 0, ix, 353, iw, 16, 0);
+
+        // Card 3 (y=384, h=182): Chat Display & Quota Tracker
         int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 398, cW, 16, 0);
-        addDrop(2, ix, 416, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 410, cW, 16, 0);
+        addDrop(2, ix, 428, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
 
-        addCtrl(2, L"STATIC", L"Msg Style:", 0, ix + (cW + 10), 398, cW, 16, 0);
-        addDrop(2, ix + (cW + 10), 416, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+        addCtrl(2, L"STATIC", L"Msg Style:", 0, ix + (cW + 10), 410, cW, 16, 0);
+        addDrop(2, ix + (cW + 10), 428, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
 
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 398, cW, 16, 0);
-        addDrop(2, ix + (cW + 10) * 2, 416, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"AI chat reading line height.");
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 410, cW, 16, 0);
+        addDrop(2, ix + (cW + 10) * 2, 428, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"AI chat reading line height.");
 
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 398, cW, 16, 0);
-        addDrop(2, ix + (cW + 10) * 3, 416, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 410, cW, 16, 0);
+        addDrop(2, ix + (cW + 10) * 3, 428, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
 
-        addCompactSlider(2, ix, 456, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 318, 456, 128, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable model & thinking switcher pill in ? mode."), draft_.chat_show_model);
-        addCtrl(2, L"BUTTON", L"History",     BS_OWNERDRAW, ix + 454, 454, 88, 26, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
-        addCtrl(2, L"BUTTON", L"Clear Chats", BS_OWNERDRAW, ix + 550, 454, 92, 26, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
+        addCompactSlider(2, ix, 464, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 318, 464, 128, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model/quota pill in ? mode."), draft_.chat_show_model);
+        addCtrl(2, L"BUTTON", L"History",     BS_OWNERDRAW, ix + 454, 462, 88, 26, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
+        addCtrl(2, L"BUTTON", L"Clear Chats", BS_OWNERDRAW, ix + 550, 462, 92, 26, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
 
         std::wstring usageTxt = formatUsageSummary();
-        addCtrl(2, L"STATIC", usageTxt.c_str(), 0, ix, 498, iw - 118, 20, IDC_USAGE_STATUS, L"Active per-model prompts sent (p) and responses generated (r).");
-        addCtrl(2, L"BUTTON", L"Reset Stats", BS_OWNERDRAW, ix + iw - 108, 494, 108, 26, IDC_RESET_USAGE, L"Resets all model usage counters.");
+        addCtrl(2, L"STATIC", usageTxt.c_str(), 0, ix, 504, iw - 114, 20, IDC_USAGE_STATUS, L"Live Groq RPM/RPD & NVIDIA NIM 40 RPM quota tracker.");
+        addCtrl(2, L"BUTTON", L"Reset Stats", BS_OWNERDRAW, ix + iw - 104, 500, 104, 26, IDC_RESET_USAGE, L"Resets all model usage & quota counters.");
 
-        addCtrl(2, L"STATIC", L"Shortcuts in ? mode: Click model pill or Ctrl+M (model), Ctrl+T (thinking), Ctrl+V / Ctrl+O (attach images).", 0, ix, 530, iw, 16, 0);
+        addCtrl(2, L"STATIC", L"Shortcuts in ? mode: Click model pill or Ctrl+M (provider/model), Ctrl+T (thinking), Ctrl+V / Ctrl+O (images).", 0, ix, 536, iw, 16, 0);
 
         // ==================== TAB 3: CLIPBOARD & DOCK ====================
         // Card 1 (y=52, h=124): Clipboard History
@@ -1372,9 +1509,19 @@ private:
             draft_.groq_api_key = newGroqKey;
             keyUpdated = true;
             SetWindowTextW(GetDlgItem(h, IDC_GROQ_KEY), L"");
-            SetWindowTextW(GetDlgItem(h, IDC_GROQ_STATUS), L"Groq: Saved (blank keeps key)");
+            SetWindowTextW(GetDlgItem(h, IDC_GROQ_STATUS), L"Groq: Saved");
         } else {
             draft_.groq_api_key = cfg->groq_api_key;
+        }
+
+        std::wstring newNvidiaKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_NVIDIA_KEY)));
+        if (!newNvidiaKey.empty()) {
+            draft_.nvidia_api_key = newNvidiaKey;
+            keyUpdated = true;
+            SetWindowTextW(GetDlgItem(h, IDC_NVIDIA_KEY), L"");
+            SetWindowTextW(GetDlgItem(h, IDC_NVIDIA_STATUS), L"NIM: Saved");
+        } else {
+            draft_.nvidia_api_key = cfg->nvidia_api_key;
         }
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1382,6 +1529,8 @@ private:
         if (!newModel.empty()) draft_.gemini_model = newModel;
         std::wstring newGroqModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_GROQ_MODEL)));
         draft_.groq_model = AiModels::sanitizeGroqModel(newGroqModel.empty() ? draft_.groq_model : newGroqModel);
+        std::wstring newNvidiaModel = AppConfig::trim(getEditText(GetDlgItem(h, IDC_NVIDIA_MODEL)));
+        if (!newNvidiaModel.empty()) draft_.nvidia_model = newNvidiaModel;
 
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
         if (thinkSel >= 0) draft_.gemini_thinking_level = thinkingLevelFromIndex(thinkSel);
@@ -1580,9 +1729,9 @@ private:
                 drawSw(ix + 174, cAc);
                 drawSw(ix + 328, cTx);
             } else if (active_tab_ == 2) {
-                drawCard(52, 110, L"API KEYS (LOCAL WINDOWS DPAPI ENCRYPTION)");
-                drawCard(172, 188, L"MODELS, AUTO-FETCH & GROQ TOOLS");
-                drawCard(370, 192, L"CHAT DISPLAY & MODEL USAGE");
+                drawCard(50, 116, L"API KEYS (GEMINI, GROQ & NVIDIA NIM — DPAPI ENCRYPTED)");
+                drawCard(174, 202, L"MODELS, AUTO-FETCH & PROVIDER TOOLS");
+                drawCard(384, 182, L"CHAT DISPLAY & LIVE QUOTA TRACKER");
             } else if (active_tab_ == 3) {
                 drawCard(52, 124, L"CLIPBOARD HISTORY");
                 drawCard(188, 374, L"QUICK-DOCK BAR");
@@ -1612,6 +1761,7 @@ private:
         case IDC_ICON_HIDDEN:   return draft_.icon_mode == 3;
         case IDC_PROV_GEMINI:   return draft_.ai_provider == 0;
         case IDC_PROV_GROQ:     return draft_.ai_provider == 1;
+        case IDC_PROV_NVIDIA:   return draft_.ai_provider == 2;
         default: return false;
         }
     }
@@ -1854,8 +2004,9 @@ private:
                 break;
 
             // Tab 2: AI
-            case IDC_PROV_GEMINI: self->draft_.ai_provider = 0; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ }); break;
-            case IDC_PROV_GROQ:   self->draft_.ai_provider = 1; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ }); break;
+            case IDC_PROV_GEMINI: self->draft_.ai_provider = 0; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ, IDC_PROV_NVIDIA }); break;
+            case IDC_PROV_GROQ:   self->draft_.ai_provider = 1; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ, IDC_PROV_NVIDIA }); break;
+            case IDC_PROV_NVIDIA: self->draft_.ai_provider = 2; self->repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ, IDC_PROV_NVIDIA }); break;
 
             case IDC_CLEAR_KEY:
                 self->ctx_->config->gemini_api_key.clear();
@@ -1877,6 +2028,17 @@ private:
                 SetWindowTextW(GetDlgItem(h, IDC_GROQ_KEY), L"");
                 SetWindowTextW(GetDlgItem(h, IDC_GROQ_STATUS), L"Groq: Not saved");
                 self->setStatus(h, L"Saved Groq API key cleared.");
+                break;
+
+            case IDC_CLEAR_NVIDIA_KEY:
+                self->ctx_->config->nvidia_api_key.clear();
+                self->draft_.nvidia_api_key.clear();
+                self->ctx_->config->save();
+                AiModels::Registry::instance().clearProvider(2);
+                self->models_loaded_once_ = false;
+                SetWindowTextW(GetDlgItem(h, IDC_NVIDIA_KEY), L"");
+                SetWindowTextW(GetDlgItem(h, IDC_NVIDIA_STATUS), L"NIM: Not saved");
+                self->setStatus(h, L"Saved NVIDIA NIM API key cleared.");
                 break;
 
             case IDC_REFRESH_MODELS:
