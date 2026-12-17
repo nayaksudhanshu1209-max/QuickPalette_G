@@ -62,6 +62,10 @@ public:
     virtual void onClipboardUpdate(HWND hwnd) {}
     virtual bool isGeneratingActiveChat() const { return false; }
     virtual void stopActiveGeneration() {}
+    virtual bool canRetryActiveChat() const { return false; }
+    virtual void retryActiveChatWithModel(int provider, const std::wstring& model) {
+        (void)provider; (void)model;
+    }
 
     // Returns a smart paste suggestion if a recent clipboard item exists within maxAgeSeconds
     virtual std::optional<SearchResult> getRecentClip(int maxAgeSeconds) {

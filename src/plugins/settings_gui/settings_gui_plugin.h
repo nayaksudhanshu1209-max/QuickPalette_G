@@ -56,6 +56,7 @@ class SettingsGuiPlugin : public IPlugin {
     std::wstring pending_keys_[3];
     bool syncing_ai_ui_ = false;
     bool ai_manage_models_mode_ = false;
+    int ui_shown_provider_ = 0;
     std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
@@ -419,15 +420,29 @@ private:
             if (q2 == std::string::npos) continue;
 
             std::string idUtf8 = obj.substr(q1 + 1, q2 - q1 - 1);
+            std::string low = toLowerAscii(idUtf8);
+            static const char* kGroqExcluded[] = {
+                "whisper", "tts", "orpheus", "playai", "guard", "safeguard",
+                "embed", "rerank", "moderation", "audio", "speech", "compound", "distil-whisper"
+            };
+            bool excluded = false;
+            for (const char* ex : kGroqExcluded) {
+                if (low.find(ex) != std::string::npos) { excluded = true; break; }
+            }
+            if (excluded) continue;
+
             std::wstring id = AppConfig::fromUtf8(idUtf8);
-            if (!AiModels::isAllowedGroqChatModel(id)) continue;
-            id = AiModels::sanitizeGroqModel(id);
             if (!id.empty() && seen.insert(id).second) {
-                int sc = 100;
-                if (id == L"openai/gpt-oss-120b") sc = 400;
-                else if (id == L"qwen/qwen3.8-27b") sc = 360;
-                else if (id == L"openai/gpt-oss-20b") sc = 320;
-                else if (id == L"allam-2-7b") sc = 260;
+                int sc = 200;
+                if (low == "openai/gpt-oss-120b") sc = 420;
+                else if (low.find("qwen3.8") != std::string::npos || low.find("qwen3") != std::string::npos) sc = 395;
+                else if (low.find("llama-3.3-70b") != std::string::npos) sc = 385;
+                else if (low.find("llama-4-maverick") != std::string::npos) sc = 375;
+                else if (low.find("llama-4-scout") != std::string::npos) sc = 365;
+                else if (low == "openai/gpt-oss-20b") sc = 350;
+                else if (low.find("kimi") != std::string::npos) sc = 340;
+                else if (low.find("llama-3.1-8b") != std::string::npos) sc = 310;
+                else if (low.find("allam") != std::string::npos) sc = 260;
                 ranked.push_back({ sc, id });
             }
         }
@@ -553,13 +568,22 @@ private:
 
     void stashActiveProviderEdits(HWND h) {
         if (!h || syncing_ai_ui_ || ai_manage_models_mode_) return;
-        int p = std::clamp(draft_.ai_provider, 0, 2);
+        int p = std::clamp(ui_shown_provider_, 0, 2);
         pending_keys_[p] = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        std::wstring m = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
-        if (!m.empty()) {
-            if (p == 0) draft_.gemini_model = m;
-            else if (p == 1) draft_.groq_model = AiModels::sanitizeGroqModel(m);
-            else draft_.nvidia_model = m;
+        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+        if (mCombo) {
+            int sel = (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) {
+                wchar_t buf[256]{};
+                if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                    std::wstring m = AppConfig::trim(buf);
+                    if (!m.empty() && AiModels::Registry::instance().containsModel(p, m)) {
+                        if (p == 0) draft_.gemini_model = m;
+                        else if (p == 1) draft_.groq_model = m;
+                        else draft_.nvidia_model = m;
+                    }
+                }
+            }
         }
     }
 
@@ -591,9 +615,11 @@ private:
             InvalidateRect(lb, nullptr, TRUE);
         }
 
-        std::wstring sub = L"Click any " + AiModels::providerDisplayName(p) +
-            L" model to toggle it in ? chat switcher & Auto Failover (" +
-            std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).";
+        std::wstring sub = manage_model_items_.empty()
+            ? (L"No fetched " + AiModels::providerDisplayName(p) + L" models yet. Save a " + AiModels::providerDisplayName(p) + L" API key and click Refresh Models.")
+            : (L"Click any fetched " + AiModels::providerDisplayName(p) +
+               L" model to enable/disable it (" +
+               std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).");
         SetWindowTextW(GetDlgItem(h, IDC_MGR_SUBTITLE), sub.c_str());
 
         std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
@@ -661,26 +687,29 @@ private:
         SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), keyLbl.c_str());
         SetWindowTextW(GetDlgItem(h, IDC_API_KEY), pending_keys_[p].c_str());
 
-        std::wstring modLbl = (p == 0) ? L"Gemini Model (Enabled):"
-                            : ((p == 1) ? L"Groq Model (Enabled):"
-                                        : L"NVIDIA NIM Model (Enabled — or Type Catalog ID):");
+        ui_shown_provider_ = p;
+        std::wstring modLbl = AiModels::providerDisplayName(p) + L" Model (Fetched Only):";
         SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), modLbl.c_str());
 
         HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
         if (mCombo) {
             SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
             std::vector<std::wstring> list = AiModels::getEnabledModelsForProvider(p, draft_);
-            std::wstring curM = (p == 1) ? AiModels::sanitizeGroqModel(draft_.groq_model)
-                              : ((p == 2) ? draft_.nvidia_model : draft_.gemini_model);
-            if (list.empty() && !curM.empty()) list.push_back(curM);
-            int matchIdx = -1;
-            for (int i = 0; i < (int)list.size(); ++i) {
-                SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
-                if (list[i] == curM) matchIdx = i;
+            if (list.empty()) {
+                std::wstring emptyMsg = hasSaved
+                    ? (L"(Click Refresh Models to fetch " + AiModels::providerDisplayName(p) + L" models)")
+                    : (L"(Save " + AiModels::providerDisplayName(p) + L" API key & Refresh Models)");
+                SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)emptyMsg.c_str());
+                SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
+            } else {
+                std::wstring curM = (p == 1) ? draft_.groq_model : ((p == 2) ? draft_.nvidia_model : draft_.gemini_model);
+                int matchIdx = 0;
+                for (int i = 0; i < (int)list.size(); ++i) {
+                    SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
+                    if (toLower(list[i]) == toLower(curM)) matchIdx = i;
+                }
+                SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
             }
-            if (matchIdx >= 0) SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
-            else if (!curM.empty()) SetWindowTextW(mCombo, curM.c_str());
-            else SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
         }
 
         refreshManageModelsList(h);
@@ -781,9 +810,7 @@ private:
         else SendMessageW(combo, CB_SETCURSEL, 0, 0);
     }
 
-    static std::wstring formatUsageSummary() {
-        return AiModels::RateLimitTracker::instance().formatAllQuotaSummary();
-    }
+
 
     void refreshUsageLabel(HWND h) {
         if (!h) return;
@@ -798,6 +825,12 @@ private:
         {
             std::lock_guard<std::mutex> lock(models_mtx_);
             status = fetched_model_status_;
+        }
+        AiModels::Registry::instance().syncToConfig(draft_);
+        if (ctx_ && ctx_->config) {
+            AiModels::Registry::instance().syncToConfig(*ctx_->config);
+            AiModels::ensureValidActiveProvider(*ctx_->config);
+            ctx_->config->save();
         }
         syncActiveProviderControls(h);
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
@@ -1164,6 +1197,7 @@ private:
         draft_ = *ctx_->config;
         pending_keys_[0].clear(); pending_keys_[1].clear(); pending_keys_[2].clear();
         ai_manage_models_mode_ = false;
+        ui_shown_provider_ = std::clamp(draft_.ai_provider, 0, 2);
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -1415,8 +1449,8 @@ private:
         // Row 3: Wide Model Selector (420px+) + Thinking Level
         int modelW = iw - 210;
         addCtrl(2, L"STATIC", L"Model:", 0, ix, 188, modelW, 18, IDC_AI_MODEL_LABEL);
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, ix, 209, modelW, 220, IDC_AI_MODEL,
-            L"Active model for this provider. You can select from fetched models or type any valid model ID.", true);
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 209, modelW, 220, IDC_AI_MODEL,
+            L"Strictly live-fetched enabled models for the selected provider.", true);
 
         addCtrl(2, L"STATIC", L"Thinking Level:", 0, ix + modelW + 14, 188, 196, 18, 0);
         addDrop(2, ix + modelW + 14, 209, 196,
@@ -1453,7 +1487,7 @@ private:
 
         addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       498, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
         addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 498, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Ctrl+M Model  \u00B7  Ctrl+T Thinking  \u00B7  Ctrl+V / Ctrl+O Attach Image", SS_RIGHT, ix + 244, 504, iw - 244, 18, 0);
+        addCtrl(2, L"STATIC", L"Shortcuts:  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+V Image", SS_RIGHT, ix + 244, 504, iw - 244, 18, 0);
 
         // ==================== TAB 3: CLIPBOARD & DOCK ====================
         // Card 1 (y=52, h=124): Clipboard History
@@ -1609,8 +1643,7 @@ private:
         else draft_.nvidia_api_key = cfg->nvidia_api_key;
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.groq_model = AiModels::sanitizeGroqModel(draft_.groq_model);
-        // Ensure each provider's selected primary model is enabled
+        AiModels::Registry::instance().syncToConfig(draft_);
         for (int p = 0; p < 3; ++p) AiModels::ensurePrimaryModelEnabled(draft_, p);
 
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
@@ -2211,11 +2244,11 @@ private:
             case IDC_CLEAR_KEY: {
                 int p = std::clamp(self->draft_.ai_provider, 0, 2);
                 self->pending_keys_[p].clear();
-                if (p == 0) { self->ctx_->config->gemini_api_key.clear(); self->draft_.gemini_api_key.clear(); }
-                else if (p == 1) { self->ctx_->config->groq_api_key.clear(); self->draft_.groq_api_key.clear(); }
-                else { self->ctx_->config->nvidia_api_key.clear(); self->draft_.nvidia_api_key.clear(); }
-                self->ctx_->config->save();
+                if (p == 0) { self->ctx_->config->gemini_api_key.clear(); self->draft_.gemini_api_key.clear(); self->ctx_->config->fetched_gemini_models.clear(); self->draft_.fetched_gemini_models.clear(); }
+                else if (p == 1) { self->ctx_->config->groq_api_key.clear(); self->draft_.groq_api_key.clear(); self->ctx_->config->fetched_groq_models.clear(); self->draft_.fetched_groq_models.clear(); }
+                else { self->ctx_->config->nvidia_api_key.clear(); self->draft_.nvidia_api_key.clear(); self->ctx_->config->fetched_nvidia_models.clear(); self->draft_.fetched_nvidia_models.clear(); }
                 AiModels::Registry::instance().clearProvider(p);
+                self->ctx_->config->save();
                 self->models_loaded_once_ = false;
                 self->syncActiveProviderControls(h);
                 self->setStatus(h, L"Saved " + AiModels::providerDisplayName(p) + L" API key cleared.");
