@@ -171,6 +171,28 @@ struct AppConfig {
     // [ModelUsage]
     std::map<std::wstring, ModelUsageEntry> model_usage;
 
+    // [DisabledModels]  (canonical lowercase keys: "gemini|<id>", "groq|<id>", "nvidia|<id>")
+    std::set<std::wstring> disabled_models;
+
+    static std::wstring modelDisableKey(int provider, const std::wstring& model) {
+        std::wstring m = trim(model);
+        for (auto& c : m) c = static_cast<wchar_t>(towlower(c));
+        const wchar_t* pref = (provider == 1) ? L"groq|" : ((provider == 2) ? L"nvidia|" : L"gemini|");
+        return std::wstring(pref) + m;
+    }
+
+    bool isModelDisabled(int provider, const std::wstring& model) const {
+        if (model.empty()) return false;
+        return disabled_models.count(modelDisableKey(provider, model)) > 0;
+    }
+
+    void setModelDisabled(int provider, const std::wstring& model, bool disabled) {
+        if (model.empty()) return;
+        std::wstring k = modelDisableKey(provider, model);
+        if (disabled) disabled_models.insert(std::move(k));
+        else disabled_models.erase(k);
+    }
+
     static const std::vector<ThemePreset>& getBuiltInThemes() {
         static const std::vector<ThemePreset> themes = {
             { L"Midnight Glass",   RGB(22, 22, 28),    RGB(99, 179, 237),  true,  242, 12, 1, 0 },
@@ -474,6 +496,7 @@ struct AppConfig {
 
         setDefaultDock();
         icon_presets.clear();
+        disabled_models.clear();
 
         search_folders.clear();
         wchar_t userProfile[MAX_PATH]{};
@@ -517,6 +540,7 @@ struct AppConfig {
         custom_commands.clear();
         dock_items.clear();
         icon_presets.clear();
+        disabled_models.clear();
         hidden_ids.clear();
         url_habits.clear();
         frecency.clear();
@@ -650,6 +674,12 @@ struct AppConfig {
                 if (!key.empty() && !val.empty()) custom_commands.push_back({key, val});
             } else if (section == L"Hidden") {
                 if (!val.empty()) hidden_ids.insert(val);
+            } else if (section == L"DisabledModels") {
+                if (!val.empty()) {
+                    std::wstring lowV = val;
+                    for (auto& c : lowV) c = static_cast<wchar_t>(towlower(c));
+                    disabled_models.insert(lowV);
+                }
             } else if (section == L"Habits") {
                 if (!key.empty()) url_habits[key] = _wtoi(val.c_str());
             } else if (section == L"Frecency") {
@@ -830,6 +860,12 @@ struct AppConfig {
         for (const auto& [k, u] : model_usage)
             f << toUtf8(k) << "=" << u.prompts << "," << u.responses << "," << u.last_used
               << "," << u.day_utc << "," << u.day_reqs << "\n";
+        if (!disabled_models.empty()) {
+            f << "\n[DisabledModels]\n";
+            int dIdx = 1;
+            for (const auto& dm : disabled_models)
+                f << "item" << dIdx++ << "=" << toUtf8(dm) << "\n";
+        }
     }
 
     bool parseHotkey(UINT& mods, UINT& vk) const {
@@ -968,12 +1004,17 @@ namespace AiModels {
     // 2 = chat_template_kwargs: {"thinking": true|false} (Kimi K2.5, Kimi K2.6, Kimi K2-thinking, DeepSeek V3/V4/R1)
     // 3 = reasoning_effort: "low"|"medium"|"high" (Kimi K3/K3.1, Nemotron 3.5, GPT-OSS, Inkling)
     // 4 = chat_template_kwargs: {"thinking_mode": "disabled"|"adaptive"|"enabled"} (MiniMax M3 / M3.1)
-    // 5 = chat_template_kwargs: {"enable_thinking": true, "clear_thinking": false} (GLM-5 / GLM-4.7)
+    // 5 = chat_template_kwargs: {"enable_thinking": true, "clear_thinking": false} (older GLM-5.2 / GLM-5 / GLM-4.7)
+    // 6 = reasoning_effort: "low"|"high"|"max" + chat_template_kwargs: {"clear_thinking": true} (GLM-5.3 / GLM-5.3-Flash)
     inline int nvidiaThinkingStyle(const std::wstring& model) {
         std::wstring low = lowerCopy(model);
         // Non-thinking Kimi K2 Instruct explicitly uses NO thinking kwargs (sending thinking causes 400/500)
         if (low.find(L"kimi-k2-instruct") != std::wstring::npos) {
             return 0;
+        }
+        // GLM-5.3 / GLM-5.3-Flash -> top-level reasoning_effort ("low"|"high"|"max") + clear_thinking:true
+        if (low.find(L"glm-5.3") != std::wstring::npos || low.find(L"glm-5-3") != std::wstring::npos) {
+            return 6;
         }
         // Kimi K3 / K3.1 Pro, Nemotron 3.5, GPT-OSS, Inkling -> OpenAI reasoning_effort
         if (low.find(L"kimi-k3") != std::wstring::npos ||
@@ -986,7 +1027,7 @@ namespace AiModels {
         if (low.find(L"minimax-m3") != std::wstring::npos) {
             return 4;
         }
-        // GLM-5 / GLM-4.7 -> chat_template_kwargs.enable_thinking + clear_thinking
+        // Older GLM-5.2 / GLM-5 / GLM-4.7 -> chat_template_kwargs.enable_thinking + clear_thinking
         if (low.find(L"glm-5") != std::wstring::npos || low.find(L"glm-4.7") != std::wstring::npos) {
             return 5;
         }
@@ -1039,6 +1080,9 @@ namespace AiModels {
             if (st == 4) {
                 return { L"minimal", L"medium", L"high" }; // disabled / adaptive / enabled
             }
+            if (st == 6) {
+                return { L"low", L"high", L"xhigh" }; // GLM-5.3: low / high / max
+            }
             if (st == 1 || st == 2 || st == 5) {
                 return { L"minimal", L"high" }; // Off vs Thinking On
             }
@@ -1069,6 +1113,10 @@ namespace AiModels {
         if (req == L"xhigh") return valid.back();
         if (valid.size() == 2 && valid[0] == L"minimal" && valid[1] == L"high") {
             return (req == L"minimal") ? L"minimal" : L"high";
+        }
+        // Map medium -> high for 3-tier models without medium (e.g. GLM-5.3: low / high / xhigh)
+        if (req == L"medium") {
+            for (const auto& v : valid) if (v == L"high") return v;
         }
         return valid.front();
     }
@@ -1601,6 +1649,64 @@ namespace AiModels {
             return gemini_;
         }
     };
+
+    // Complete deduplicated catalog of models for a provider (for Settings "Manage Models" view)
+    inline std::vector<std::wstring> getAllCatalogModelsForProvider(int provider, const AppConfig* cfg = nullptr) {
+        std::vector<std::wstring> out;
+        auto addUnique = [&](const std::wstring& m) {
+            std::wstring t = AppConfig::trim(m);
+            if (t.empty()) return;
+            std::wstring low = lowerCopy(t);
+            for (const auto& ex : out) {
+                if (lowerCopy(ex) == low) return;
+            }
+            out.push_back(t);
+        };
+
+        if (provider == 1) {
+            for (const auto& m : allowedGroqChatModels()) addUnique(m);
+            return out;
+        }
+        if (provider == 2) {
+            if (cfg && !cfg->nvidia_model.empty()) addUnique(cfg->nvidia_model);
+            for (const auto& m : Registry::instance().getModels(2)) addUnique(m);
+            for (const auto& m : defaultNvidiaModels()) addUnique(m);
+            return out;
+        }
+
+        for (const auto& m : Registry::instance().getModels(0)) addUnique(m);
+        if (cfg && !cfg->gemini_model.empty()) addUnique(cfg->gemini_model);
+        addUnique(L"gemini-4-hydrogen");
+        addUnique(L"gemini-3.8-flash");
+        addUnique(L"gemini-3.5-flash-lite");
+        addUnique(L"gemini-3.1-flash-lite");
+        addUnique(L"gemma-4-31b-it");
+        return out;
+    }
+
+    // Enabled-only models for a provider (used by ? chat switcher, Settings primary combo & Auto Failover)
+    inline std::vector<std::wstring> getEnabledModelsForProvider(int provider, const AppConfig& cfg) {
+        auto all = getAllCatalogModelsForProvider(provider, &cfg);
+        std::vector<std::wstring> enabled;
+        for (const auto& m : all) {
+            if (!cfg.isModelDisabled(provider, m)) enabled.push_back(m);
+        }
+        if (enabled.empty() && !all.empty()) {
+            enabled.push_back(all.front());
+        }
+        return enabled;
+    }
+
+    // Ensures a provider's active primary model is not disabled; promotes first enabled model if needed
+    inline void ensurePrimaryModelEnabled(AppConfig& cfg, int provider) {
+        std::wstring& primary = (provider == 1) ? cfg.groq_model
+                              : ((provider == 2) ? cfg.nvidia_model : cfg.gemini_model);
+        if (!primary.empty() && !cfg.isModelDisabled(provider, primary)) return;
+        auto enabled = getEnabledModelsForProvider(provider, cfg);
+        if (!enabled.empty()) {
+            primary = enabled.front();
+        }
+    }
 
     // Thread-safe active tracker for per-model prompts sent & responses generated
     class UsageTracker {

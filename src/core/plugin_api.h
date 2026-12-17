@@ -60,6 +60,8 @@ public:
     virtual void onConfigReload(AppContext& ctx) {}
     virtual void onPaletteHide() {}
     virtual void onClipboardUpdate(HWND hwnd) {}
+    virtual bool isGeneratingActiveChat() const { return false; }
+    virtual void stopActiveGeneration() {}
 
     // Returns a smart paste suggestion if a recent clipboard item exists within maxAgeSeconds
     virtual std::optional<SearchResult> getRecentClip(int maxAgeSeconds) {

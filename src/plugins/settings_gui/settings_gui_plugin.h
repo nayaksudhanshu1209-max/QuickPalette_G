@@ -55,6 +55,8 @@ class SettingsGuiPlugin : public IPlugin {
     int active_tab_ = 0;
     std::wstring pending_keys_[3];
     bool syncing_ai_ui_ = false;
+    bool ai_manage_models_mode_ = false;
+    std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
 
@@ -137,7 +139,13 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_PROV_GROQ,
         IDC_PROV_NVIDIA,
         IDC_AI_FAILOVER,
+        IDC_MANAGE_MODELS,
         IDC_REFRESH_MODELS,
+        IDC_MGR_SUBTITLE,
+        IDC_MGR_LIST,
+        IDC_MGR_ENABLE_ALL,
+        IDC_MGR_ONLY_PRIMARY,
+        IDC_MGR_BACK,
         IDC_AI_KEY_LABEL,
         IDC_API_KEY,
         IDC_CLEAR_KEY,
@@ -544,7 +552,7 @@ private:
     }
 
     void stashActiveProviderEdits(HWND h) {
-        if (!h || syncing_ai_ui_) return;
+        if (!h || syncing_ai_ui_ || ai_manage_models_mode_) return;
         int p = std::clamp(draft_.ai_provider, 0, 2);
         pending_keys_[p] = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         std::wstring m = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MODEL)));
@@ -563,10 +571,84 @@ private:
                std::to_wstring(st.prompts) + L" prompts  \u00B7  " + std::to_wstring(st.responses) + L" responses";
     }
 
+    void refreshManageModelsList(HWND h) {
+        if (!h) return;
+        int p = std::clamp(draft_.ai_provider, 0, 2);
+        AiModels::ensurePrimaryModelEnabled(draft_, p);
+        manage_model_items_ = AiModels::getAllCatalogModelsForProvider(p, &draft_);
+
+        int enabledCnt = 0;
+        HWND lb = GetDlgItem(h, IDC_MGR_LIST);
+        if (lb) {
+            SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            for (const auto& m : manage_model_items_) {
+                if (!draft_.isModelDisabled(p, m)) enabledCnt++;
+                SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)m.c_str());
+            }
+            SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+            SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(lb, nullptr, TRUE);
+        }
+
+        std::wstring sub = L"Click any " + AiModels::providerDisplayName(p) +
+            L" model to toggle it in ? chat switcher & Auto Failover (" +
+            std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).";
+        SetWindowTextW(GetDlgItem(h, IDC_MGR_SUBTITLE), sub.c_str());
+
+        std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
+            std::to_wstring(manage_model_items_.size()) + L")";
+        SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
+        repaintButtons(h, { IDC_MANAGE_MODELS });
+    }
+
+    void updateAiSubViewVisibility(HWND h) {
+        if (!h || active_tab_ != 2) return;
+        bool mgr = ai_manage_models_mode_;
+        int p = std::clamp(draft_.ai_provider, 0, 2);
+
+        static const int kNormalIds[] = {
+            IDC_AI_FAILOVER, IDC_MANAGE_MODELS, IDC_REFRESH_MODELS,
+            IDC_AI_KEY_LABEL, IDC_API_KEY, IDC_CLEAR_KEY,
+            IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_THINKING, IDC_MODEL_STATUS,
+            IDC_USAGE_STATUS, IDC_RESET_USAGE,
+            IDC_AI_INPUT_POS, IDC_CHAT_STYLE, IDC_CHAT_SPACING, IDC_CHAT_SCROLLBAR,
+            IDC_SLD_CHATH, IDC_VAL_CHATH, IDC_CHAT_SHOW_MODEL, IDC_OPEN_HISTORY, IDC_CLEAR_HISTORY
+        };
+        static const int kMgrIds[] = {
+            IDC_MGR_SUBTITLE, IDC_MGR_LIST, IDC_MGR_ENABLE_ALL, IDC_MGR_ONLY_PRIMARY, IDC_MGR_BACK
+        };
+
+        // Hide/show all Tab 2 static labels cleanly
+        for (const auto& tc : tab_controls_) {
+            if (tc.tab != 2) continue;
+            int cid = GetDlgCtrlID(tc.hwnd);
+            if (cid == IDC_PROV_GEMINI || cid == IDC_PROV_GROQ || cid == IDC_PROV_NVIDIA) {
+                ShowWindow(tc.hwnd, SW_SHOW);
+                continue;
+            }
+            bool isMgrCtrl = false;
+            for (int mid : kMgrIds) if (cid == mid) { isMgrCtrl = true; break; }
+            if (isMgrCtrl) {
+                ShowWindow(tc.hwnd, mgr ? SW_SHOW : SW_HIDE);
+            } else if (cid == IDC_GROQ_SEARCH || cid == IDC_GROQ_CODE) {
+                ShowWindow(tc.hwnd, (!mgr && p == 1) ? SW_SHOW : SW_HIDE);
+            } else if (cid == IDC_GROQ_SHOW_THINK) {
+                ShowWindow(tc.hwnd, (!mgr && (p == 1 || p == 2)) ? SW_SHOW : SW_HIDE);
+            } else {
+                bool isNorm = (cid == 0);
+                for (int nid : kNormalIds) if (cid == nid) { isNorm = true; break; }
+                ShowWindow(tc.hwnd, (!mgr && isNorm) ? SW_SHOW : SW_HIDE);
+            }
+        }
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
     void syncActiveProviderControls(HWND h) {
         if (!h) return;
         syncing_ai_ui_ = true;
         int p = std::clamp(draft_.ai_provider, 0, 2);
+        AiModels::ensurePrimaryModelEnabled(draft_, p);
 
         const std::wstring& savedKey = (p == 1) ? ctx_->config->groq_api_key
                                      : ((p == 2) ? ctx_->config->nvidia_api_key : ctx_->config->gemini_api_key);
@@ -579,15 +661,15 @@ private:
         SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), keyLbl.c_str());
         SetWindowTextW(GetDlgItem(h, IDC_API_KEY), pending_keys_[p].c_str());
 
-        std::wstring modLbl = (p == 0) ? L"Gemini Model:"
-                            : ((p == 1) ? L"Groq Model (Your 4 Active Chat Models):"
-                                        : L"NVIDIA NIM Model (Select or Type Catalog ID):");
+        std::wstring modLbl = (p == 0) ? L"Gemini Model (Enabled):"
+                            : ((p == 1) ? L"Groq Model (Enabled):"
+                                        : L"NVIDIA NIM Model (Enabled — or Type Catalog ID):");
         SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), modLbl.c_str());
 
         HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
         if (mCombo) {
             SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
-            std::vector<std::wstring> list = AiModels::Registry::instance().getModels(p);
+            std::vector<std::wstring> list = AiModels::getEnabledModelsForProvider(p, draft_);
             std::wstring curM = (p == 1) ? AiModels::sanitizeGroqModel(draft_.groq_model)
                               : ((p == 2) ? draft_.nvidia_model : draft_.gemini_model);
             if (list.empty() && !curM.empty()) list.push_back(curM);
@@ -601,13 +683,9 @@ private:
             else SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
         }
 
-        // Contextual provider tools — hide irrelevant checkboxes when not applicable!
-        bool showTab2 = (active_tab_ == 2);
-        ShowWindow(GetDlgItem(h, IDC_GROQ_SEARCH),     (showTab2 && p == 1) ? SW_SHOW : SW_HIDE);
-        ShowWindow(GetDlgItem(h, IDC_GROQ_CODE),       (showTab2 && p == 1) ? SW_SHOW : SW_HIDE);
-        ShowWindow(GetDlgItem(h, IDC_GROQ_SHOW_THINK), (showTab2 && (p == 1 || p == 2)) ? SW_SHOW : SW_HIDE);
-
+        refreshManageModelsList(h);
         SetWindowTextW(GetDlgItem(h, IDC_USAGE_STATUS), formatProviderQuotaLine(p).c_str());
+        if (active_tab_ == 2) updateAiSubViewVisibility(h);
         repaintButtons(h, { IDC_PROV_GEMINI, IDC_PROV_GROQ, IDC_PROV_NVIDIA });
         syncing_ai_ui_ = false;
     }
@@ -1085,6 +1163,7 @@ private:
 
         draft_ = *ctx_->config;
         pending_keys_[0].clear(); pending_keys_[1].clear(); pending_keys_[2].clear();
+        ai_manage_models_mode_ = false;
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -1119,6 +1198,7 @@ private:
 
     void switchTab(int tab) {
         active_tab_ = std::clamp(tab, 0, NUM_TABS - 1);
+        if (active_tab_ != 2) ai_manage_models_mode_ = false;
         SendMessageW(dlg_, WM_SETREDRAW, FALSE, 0);
         for (const auto& tc : tab_controls_) {
             ShowWindow(tc.hwnd, (tc.tab == active_tab_) ? SW_SHOW : SW_HIDE);
@@ -1306,14 +1386,24 @@ private:
 
         // ==================== TAB 2: AI (CLEAN 2-CARD PROVIDER-FOCUSED DESIGN) ====================
         // Card 1 (y=52, h=290): Provider, API Key, Model & Live Quota
-        addCtrl(2, L"BUTTON", L"Gemini",     BS_OWNERDRAW, ix,       82, 96,  28, IDC_PROV_GEMINI, L"Configure and use Google Gemini as primary provider.");
-        addCtrl(2, L"BUTTON", L"Groq",       BS_OWNERDRAW, ix + 104, 82, 84,  28, IDC_PROV_GROQ,   L"Configure and use Groq as primary provider.");
-        addCtrl(2, L"BUTTON", L"NVIDIA NIM", BS_OWNERDRAW, ix + 196, 82, 108, 28, IDC_PROV_NVIDIA, L"Configure and use NVIDIA NIM (40 RPM free) as primary provider.");
+        addCtrl(2, L"BUTTON", L"Gemini",     BS_OWNERDRAW, ix,       82, 80,  28, IDC_PROV_GEMINI, L"Configure and use Google Gemini as primary provider.");
+        addCtrl(2, L"BUTTON", L"Groq",       BS_OWNERDRAW, ix + 86,  82, 68,  28, IDC_PROV_GROQ,   L"Configure and use Groq as primary provider.");
+        addCtrl(2, L"BUTTON", L"NVIDIA NIM", BS_OWNERDRAW, ix + 160, 82, 98,  28, IDC_PROV_NVIDIA, L"Configure and use NVIDIA NIM (40 RPM free) as primary provider.");
 
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix + 324, 85, 118, 22, IDC_AI_FAILOVER,
-            L"Automatically switches across configured providers on 429/503/timeout."), draft_.ai_auto_failover);
-        addCtrl(2, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, ix + iw - 134, 82, 134, 28, IDC_REFRESH_MODELS,
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix + 270, 85, 106, 22, IDC_AI_FAILOVER,
+            L"Automatically switches across enabled models & configured providers on 429/503/timeout."), draft_.ai_auto_failover);
+        addCtrl(2, L"BUTTON", L"Models",         BS_OWNERDRAW, ix + iw - 246, 82, 116, 28, IDC_MANAGE_MODELS,
+            L"Enable or disable individual models for Gemini, Groq, and NVIDIA NIM.");
+        addCtrl(2, L"BUTTON", L"Refresh Models", BS_OWNERDRAW, ix + iw - 122, 82, 122, 28, IDC_REFRESH_MODELS,
             L"Fetches live models from all providers with saved API keys.");
+
+        // Dedicated "Manage Models" sub-view controls (shown when Manage Models is clicked)
+        addCtrl(2, L"BUTTON", L"Enable All",  BS_OWNERDRAW, ix + iw - 296, 82, 94,  28, IDC_MGR_ENABLE_ALL,   L"Enables all models for this provider.");
+        addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 82, 98,  28, IDC_MGR_ONLY_PRIMARY, L"Keeps only the current primary model enabled.");
+        addCtrl(2, L"BUTTON", L"\u2190 Back", BS_OWNERDRAW, ix + iw - 92,  82, 92,  28, IDC_MGR_BACK,         L"Returns to AI provider settings.");
+        addCtrl(2, L"STATIC", L"", 0, ix, 122, iw, 20, IDC_MGR_SUBTITLE);
+        addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
+            ix, 148, iw, 392, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
 
         // Row 2: Wide API Key field for active provider (encrypted locally via DPAPI)
         addCtrl(2, L"STATIC", L"API Key:", 0, ix, 126, iw, 18, IDC_AI_KEY_LABEL);
@@ -1520,6 +1610,8 @@ private:
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.groq_model = AiModels::sanitizeGroqModel(draft_.groq_model);
+        // Ensure each provider's selected primary model is enabled
+        for (int p = 0; p < 3; ++p) AiModels::ensurePrimaryModelEnabled(draft_, p);
 
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
         if (thinkSel >= 0) draft_.gemini_thinking_level = thinkingLevelFromIndex(thinkSel);
@@ -1719,8 +1811,12 @@ private:
                 drawSw(ix + 174, cAc);
                 drawSw(ix + 328, cTx);
             } else if (active_tab_ == 2) {
-                drawCard(52, 290, L"AI PROVIDER, API KEY & MODEL");
-                drawCard(356, 200, L"CHAT DISPLAY & HISTORY");
+                if (ai_manage_models_mode_) {
+                    drawCard(52, 504, L"MANAGE ENABLED MODELS (PER API PROVIDER)");
+                } else {
+                    drawCard(52, 290, L"AI PROVIDER, API KEY & MODEL");
+                    drawCard(356, 200, L"CHAT DISPLAY & HISTORY");
+                }
             } else if (active_tab_ == 3) {
                 drawCard(52, 124, L"CLIPBOARD HISTORY");
                 drawCard(188, 374, L"QUICK-DOCK BAR");
@@ -1753,6 +1849,94 @@ private:
         case IDC_PROV_NVIDIA:   return draft_.ai_provider == 2;
         default: return false;
         }
+    }
+
+    void drawManageModelItem(LPDRAWITEMSTRUCT dis) {
+        if ((int)dis->itemID < 0 || dis->itemID >= manage_model_items_.size()) return;
+        RECT r = dis->rcItem;
+        int bw = r.right - r.left;
+        int bh = r.bottom - r.top;
+        if (bw <= 0 || bh <= 0) return;
+
+        int p = std::clamp(draft_.ai_provider, 0, 2);
+        const std::wstring& modelId = manage_model_items_[dis->itemID];
+        bool enabled = !draft_.isModelDisabled(p, modelId);
+        std::wstring curPrim = (p == 1) ? draft_.groq_model : ((p == 2) ? draft_.nvidia_model : draft_.gemini_model);
+        bool isPrimary = (toLower(modelId) == toLower(curPrim));
+
+        HDC memDC = CreateCompatibleDC(dis->hDC);
+        HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
+        HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
+
+        {
+            Gdiplus::Graphics g(memDC);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            bool light = draft_.isLightTheme();
+            COLORREF inputBg = shadeColor(draft_.bg_color, light ? -12 : 18);
+            COLORREF rowBg = (dis->itemID % 2 == 1) ? shadeColor(inputBg, light ? -4 : 5) : inputBg;
+            COLORREF acc = draft_.accent_color;
+            COLORREF fg = draft_.effectiveTextColor();
+            COLORREF mut = draft_.effectiveMutedColor();
+
+            Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, GetRValue(rowBg), GetGValue(rowBg), GetBValue(rowBg)));
+            g.FillRectangle(&bgBr, 0, 0, bw, bh);
+
+            // Crisp custom rounded checkbox
+            float cbX = 12.0f, cbY = ((float)bh - 16.0f) * 0.5f;
+            Gdiplus::GraphicsPath cbPath;
+            addRoundedRect(cbPath, cbX, cbY, 16.0f, 16.0f, 4.0f);
+            if (enabled) {
+                Gdiplus::SolidBrush cbFill(Gdiplus::Color(235, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
+                g.FillPath(&cbFill, &cbPath);
+                Gdiplus::Pen chkPen(ShellUtils::isLightColor(acc) ? Gdiplus::Color(255, 18, 20, 26) : Gdiplus::Color(255, 250, 252, 255), 1.9f);
+                chkPen.SetStartCap(Gdiplus::LineCapRound);
+                chkPen.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawLine(&chkPen, cbX + 3.6f, cbY + 8.3f, cbX + 6.7f, cbY + 11.4f);
+                g.DrawLine(&chkPen, cbX + 6.7f, cbY + 11.4f, cbX + 12.6f, cbY + 5.0f);
+            } else {
+                Gdiplus::Pen cbBorder(Gdiplus::Color(135, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.3f);
+                g.DrawPath(&cbBorder, &cbPath);
+            }
+
+            // Full monospace model ID (dimmed when disabled)
+            Gdiplus::FontFamily monoFam(L"Consolas");
+            Gdiplus::Font mFont(&monoFam, 12.5f, enabled ? Gdiplus::FontStyleRegular : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush txtBr(enabled
+                ? Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg))
+                : Gdiplus::Color(150, GetRValue(mut), GetGValue(mut), GetBValue(mut)));
+            Gdiplus::StringFormat sf;
+            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            float rightReserve = isPrimary ? 82.0f : 16.0f;
+            g.DrawString(modelId.c_str(), -1, &mFont,
+                Gdiplus::RectF(38.0f, 0.0f, std::max(80.0f, (float)bw - 38.0f - rightReserve), (float)bh), &sf, &txtBr);
+
+            if (isPrimary) {
+                float px = (float)bw - 72.0f, py = ((float)bh - 18.0f) * 0.5f;
+                Gdiplus::GraphicsPath pPath;
+                addRoundedRect(pPath, px, py, 60.0f, 18.0f, 5.0f);
+                Gdiplus::SolidBrush pFill(Gdiplus::Color(48, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
+                Gdiplus::Pen pPen(Gdiplus::Color(130, GetRValue(acc), GetGValue(acc), GetBValue(acc)), 1.0f);
+                g.FillPath(&pFill, &pPath);
+                g.DrawPath(&pPen, &pPath);
+
+                Gdiplus::FontFamily uiFam(L"Segoe UI");
+                Gdiplus::Font bFont(&uiFam, 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush bBr(Gdiplus::Color(245, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
+                Gdiplus::StringFormat csf;
+                csf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                g.DrawString(L"PRIMARY", -1, &bFont, Gdiplus::RectF(px, py, 60.0f, 18.0f), &csf, &bBr);
+            }
+        }
+
+        BitBlt(dis->hDC, r.left, r.top, bw, bh, memDC, 0, 0, SRCCOPY);
+        SelectObject(memDC, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDC);
     }
 
     void drawOwnerButton(LPDRAWITEMSTRUCT dis) {
@@ -1932,9 +2116,24 @@ private:
             return (LRESULT)self->br_input_;
         }
 
-        case WM_DRAWITEM:
-            self->drawOwnerButton(reinterpret_cast<LPDRAWITEMSTRUCT>(lp));
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lp);
+            if (mis && mis->CtlID == IDC_MGR_LIST) {
+                mis->itemHeight = 30;
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lp);
+            if (dis && dis->CtlID == IDC_MGR_LIST) {
+                self->drawManageModelItem(dis);
+            } else if (dis) {
+                self->drawOwnerButton(dis);
+            }
             return TRUE;
+        }
 
         case WM_LBUTTONDOWN: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
@@ -2020,6 +2219,71 @@ private:
                 self->models_loaded_once_ = false;
                 self->syncActiveProviderControls(h);
                 self->setStatus(h, L"Saved " + AiModels::providerDisplayName(p) + L" API key cleared.");
+                break;
+            }
+
+            case IDC_MANAGE_MODELS:
+                self->stashActiveProviderEdits(h);
+                self->ai_manage_models_mode_ = true;
+                self->syncActiveProviderControls(h);
+                break;
+
+            case IDC_MGR_BACK:
+                self->ai_manage_models_mode_ = false;
+                self->syncActiveProviderControls(h);
+                break;
+
+            case IDC_MGR_ENABLE_ALL: {
+                int p = std::clamp(self->draft_.ai_provider, 0, 2);
+                for (const auto& m : self->manage_model_items_) {
+                    self->draft_.setModelDisabled(p, m, false);
+                }
+                self->refreshManageModelsList(h);
+                self->setStatus(h, L"Enabled all " + AiModels::providerDisplayName(p) + L" models. Click Save & Apply to persist.");
+                break;
+            }
+
+            case IDC_MGR_ONLY_PRIMARY: {
+                int p = std::clamp(self->draft_.ai_provider, 0, 2);
+                AiModels::ensurePrimaryModelEnabled(self->draft_, p);
+                std::wstring prim = (p == 1) ? self->draft_.groq_model : ((p == 2) ? self->draft_.nvidia_model : self->draft_.gemini_model);
+                for (const auto& m : self->manage_model_items_) {
+                    bool isP = (toLower(m) == toLower(prim));
+                    self->draft_.setModelDisabled(p, m, !isP);
+                }
+                self->refreshManageModelsList(h);
+                self->setStatus(h, L"Kept only primary model enabled. Click Save & Apply to persist.");
+                break;
+            }
+
+            case IDC_MGR_LIST: {
+                if (code == LBN_SELCHANGE) {
+                    HWND lb = GetDlgItem(h, IDC_MGR_LIST);
+                    int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
+                    if (sel >= 0 && sel < (int)self->manage_model_items_.size()) {
+                        int p = std::clamp(self->draft_.ai_provider, 0, 2);
+                        const std::wstring& m = self->manage_model_items_[sel];
+                        bool currentlyDisabled = self->draft_.isModelDisabled(p, m);
+                        if (!currentlyDisabled) {
+                            // Guard: keep at least 1 model enabled per provider
+                            int enabledCnt = 0;
+                            for (const auto& item : self->manage_model_items_) {
+                                if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
+                            }
+                            if (enabledCnt <= 1) {
+                                self->setStatus(h, L"At least 1 model must stay enabled for " + AiModels::providerDisplayName(p) + L".");
+                                SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+                                break;
+                            }
+                            self->draft_.setModelDisabled(p, m, true);
+                            AiModels::ensurePrimaryModelEnabled(self->draft_, p);
+                        } else {
+                            self->draft_.setModelDisabled(p, m, false);
+                        }
+                        self->refreshManageModelsList(h);
+                        self->setStatus(h, (currentlyDisabled ? L"Enabled " : L"Disabled ") + m + L". Click Save & Apply.");
+                    }
+                }
                 break;
             }
 

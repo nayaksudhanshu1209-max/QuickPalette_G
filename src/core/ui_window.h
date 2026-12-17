@@ -118,6 +118,7 @@ public:
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
     RECT attach_btn_rc_{};
+    RECT action_btn_rc_{};
     RECT model_pill_rc_{};
     bool ai_picker_menu_ = false;
 
@@ -996,6 +997,22 @@ private:
         return active_chip.has_value() && active_chip->trigger == L"?";
     }
 
+    bool isAiGenerating() const {
+        if (!plugins) return false;
+        for (const auto& p : *plugins) {
+            if (p && p->isGeneratingActiveChat()) return true;
+        }
+        return false;
+    }
+
+    void stopAiGeneration() {
+        if (!plugins) return;
+        for (auto& p : *plugins) {
+            if (p) p->stopActiveGeneration();
+        }
+        presentLayered();
+    }
+
     bool isInputAtBottom() const {
         if (!config) return false;
         if (isChatMode()) return config->ai_input_pos == 1;
@@ -1610,38 +1627,8 @@ private:
     }
 
     std::vector<std::wstring> getPickerModelsForProvider(int provider) const {
-        std::vector<std::wstring> out;
-        auto addUnique = [&](const std::wstring& m) {
-            if (m.empty()) return;
-            std::wstring low = toLower(m);
-            for (const auto& ex : out) {
-                if (toLower(ex) == low) return;
-            }
-            out.push_back(m);
-        };
-
-        if (provider == 1) {
-            for (const auto& m : AiModels::allowedGroqChatModels()) addUnique(m);
-            return out;
-        }
-        if (provider == 2) {
-            if (config && !config->nvidia_model.empty()) addUnique(config->nvidia_model);
-            for (const auto& m : AiModels::Registry::instance().getModels(2)) addUnique(m);
-            for (const auto& m : AiModels::defaultNvidiaModels()) addUnique(m);
-            return out;
-        }
-
-        auto live = AiModels::Registry::instance().getModels(0);
-        for (const auto& m : live) addUnique(m);
-        if (config && !config->gemini_model.empty()) addUnique(config->gemini_model);
-        if (out.empty()) {
-            addUnique(L"gemini-4-hydrogen");
-            addUnique(L"gemini-3.8-flash");
-            addUnique(L"gemini-3.5-flash-lite");
-            addUnique(L"gemini-3.1-flash-lite");
-            addUnique(L"gemma-4-31b-it");
-        }
-        return out;
+        if (!config) return {};
+        return AiModels::getEnabledModelsForProvider(provider, *config);
     }
 
     void refreshActiveAiTitle() {
@@ -2331,6 +2318,7 @@ private:
         }
 
         if (isChatMode()) {
+            if (isAiGenerating()) return;
             std::wstring trimmed = AppConfig::trim(input_text);
             if (!trimmed.empty() || !attached_ai_images_.empty()) {
                 if (!results.empty() && results[0].on_execute) {
@@ -2601,6 +2589,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
         gear_rect = { 0, 0, 0, 0 };
         attach_btn_rc_ = { 0, 0, 0, 0 };
+        action_btn_rc_ = { 0, 0, 0, 0 };
         model_pill_rc_ = { 0, 0, 0, 0 };
         input_box_rc_ = { 0, 0, 0, 0 };
 
@@ -2635,14 +2624,20 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
 
             float rightAnchor = (float)w - (float)(pad + 6);
-            if (config->show_settings_icon) {
-                gear_rect = { (int)(rightAnchor - 28.0f), (int)(toolbarCenterY - 13.0f),
-                              (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
-                rightAnchor = (float)gear_rect.left - 4.0f;
-            }
+            // Primary Send / Stop button anchored at far right of the composer toolbar
+            action_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
+                               (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
+            rightAnchor = (float)action_btn_rc_.left - 5.0f;
+
             attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
                                (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
-            rightAnchor = (float)attach_btn_rc_.left - 6.0f;
+            rightAnchor = (float)attach_btn_rc_.left - 4.0f;
+
+            if (config->show_settings_icon) {
+                gear_rect = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
+                              (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
+                rightAnchor = (float)gear_rect.left - 6.0f;
+            }
 
             if (drawModelTag) {
                 if (isAns && !tCopy.empty()) {
@@ -2890,6 +2885,49 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     float ix = (float)attach_btn_rc_.left + ((float)(attach_btn_rc_.right - attach_btn_rc_.left) - 15.0f) * 0.5f;
                     LineIcons::draw(g, LineIcons::IconKind::Image,
                         ix, toolbarCenterY - 7.5f, 15.0f, icCol, 1.45f);
+
+                    // Send button -> smoothly replaced by Stop button while AI is thinking/streaming
+                    bool generating = isAiGenerating();
+                    float abX = (float)action_btn_rc_.left;
+                    float abY = (float)action_btn_rc_.top + 1.0f;
+                    float abW = (float)(action_btn_rc_.right - action_btn_rc_.left);
+                    float abH = (float)(action_btn_rc_.bottom - action_btn_rc_.top) - 2.0f;
+                    float abCx = abX + abW * 0.5f;
+                    float abCy = abY + abH * 0.5f;
+                    Gdiplus::GraphicsPath abP;
+                    addRoundedRect(abP, abX, abY, abW, abH, 7.0f);
+
+                    if (generating) {
+                        Gdiplus::SolidBrush stopBg(Gdiplus::Color(235, 224, 62, 62));
+                        g.FillPath(&stopBg, &abP);
+                        Gdiplus::GraphicsPath sqP;
+                        addRoundedRect(sqP, abCx - 4.0f, abCy - 4.0f, 8.0f, 8.0f, 1.8f);
+                        Gdiplus::SolidBrush sqBr(Gdiplus::Color(255, 252, 253, 255));
+                        g.FillPath(&sqBr, &sqP);
+                    } else {
+                        bool canSend = !AppConfig::trim(input_text).empty() || !attached_ai_images_.empty();
+                        if (canSend) {
+                            Gdiplus::SolidBrush sendBg(Gdiplus::Color(235, acR, acG, acB));
+                            g.FillPath(&sendBg, &abP);
+                        } else {
+                            Gdiplus::SolidBrush sendBg(Gdiplus::Color(22, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                            Gdiplus::Pen sendPen(Gdiplus::Color(40, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                            g.FillPath(&sendBg, &abP);
+                            g.DrawPath(&sendPen, &abP);
+                        }
+                        Gdiplus::Color arrCol = canSend
+                            ? (ShellUtils::isLightColor(config->accent_color)
+                                ? Gdiplus::Color(255, 18, 20, 26)
+                                : Gdiplus::Color(255, 250, 252, 255))
+                            : QpMarkdown::toGdipColor(mutCol, 175);
+                        Gdiplus::Pen arrPen(arrCol, 1.8f);
+                        arrPen.SetStartCap(Gdiplus::LineCapRound);
+                        arrPen.SetEndCap(Gdiplus::LineCapRound);
+                        arrPen.SetLineJoin(Gdiplus::LineJoinRound);
+                        g.DrawLine(&arrPen, abCx, abCy + 4.5f, abCx, abCy - 4.5f);
+                        g.DrawLine(&arrPen, abCx - 4.0f, abCy - 0.5f, abCx, abCy - 4.5f);
+                        g.DrawLine(&arrPen, abCx + 4.0f, abCy - 0.5f, abCx, abCy - 4.5f);
+                    }
 
                     // Subtle scrollbar thumb inside the fixed 2-line typing box when prompt wraps beyond 2 lines
                     if (totalInputLines > AI_INPUT_VISIBLE_LINES) {
@@ -4227,6 +4265,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
             if (!self->attached_ai_images_.empty() && PtInRect(&self->attach_add_rc_, pt)) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->action_btn_rc_, pt)) {
+                if (self->isAiGenerating()) {
+                    self->stopAiGeneration();
+                } else {
+                    self->executeSelected();
+                }
                 return 0;
             }
             if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->attach_btn_rc_, pt)) {

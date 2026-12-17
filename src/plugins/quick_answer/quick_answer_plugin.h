@@ -47,16 +47,48 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring model;
     };
 
+    struct ActiveJob {
+        uint64_t chat_id = 0;
+        uint64_t req_id = 0;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::wstring model_label;   // e.g. "llama-3.3-70b · 1/40m"
+        std::wstring status_tag;    // e.g. "Thinking...", "Reasoning...", "Streaming...", "Switching..."
+        std::wstring status_note;   // info banner while no reply text yet
+        std::wstring partial_text;  // streamed text accumulated so far
+        std::vector<ChatTurn> base_turns; // full turn snapshot including the pending user prompt
+    };
+
     AppContext* ctx_ = nullptr;
     std::mutex history_mtx_;
-    std::mutex session_mtx_;
+    mutable std::mutex session_mtx_;
     std::mutex model_mtx_;
     std::vector<ChatTurn> turns_;
     uint64_t active_chat_id_ = 0;
     uint64_t active_chat_req_id_ = 0;
+    std::unordered_map<uint64_t, ActiveJob> active_jobs_;
     std::atomic<uint64_t> req_seq_{ 0 };
     std::atomic<bool> bg_fetching_models_{ false };
     std::vector<SavedSession> saved_sessions_;
+
+    static bool sleepInterruptible(int totalMs, const std::shared_ptr<std::atomic<bool>>& cancelFlag) {
+        int remaining = totalMs;
+        while (remaining > 0) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+            int chunk = std::min(remaining, 40);
+            std::this_thread::sleep_for(std::chrono::milliseconds(chunk));
+            remaining -= chunk;
+        }
+        return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
+    }
+
+    static std::wstring buildLiveJobTranscript(const ActiveJob& job) {
+        if (!job.partial_text.empty()) {
+            std::vector<ChatTurn> live = job.base_turns;
+            live.push_back({ false, job.partial_text, {} });
+            return formatTranscript(live);
+        }
+        return formatTranscript(job.base_turns, job.status_note.empty() ? L"Thinking..." : job.status_note);
+    }
 
     // Per-(provider|model) cooldown map so congested models are skipped immediately
     std::unordered_map<std::wstring, ULONGLONG> model_cooldown_until_;
@@ -828,7 +860,8 @@ class QuickAnswerPlugin : public IPlugin {
                                                    bool hasGroqKey,
                                                    bool hasNvidiaKey,
                                                    bool autoFailover,
-                                                   bool hasImages) {
+                                                   bool hasImages,
+                                                   const std::set<std::wstring>& disabledModels) {
         std::vector<ModelTarget> ordered;
         auto hasKeyFor = [&](int prov) {
             if (prov == 0) return hasGeminiKey;
@@ -836,8 +869,12 @@ class QuickAnswerPlugin : public IPlugin {
             if (prov == 2) return hasNvidiaKey;
             return false;
         };
+        auto isDisabled = [&](int prov, const std::wstring& m) {
+            return disabledModels.count(AppConfig::modelDisableKey(prov, m)) > 0;
+        };
         auto addUnique = [&](int prov, const std::wstring& m) {
             if (m.empty() || !hasKeyFor(prov)) return;
+            if (isDisabled(prov, m)) return;
             if (prov == 1 && hasImages && !AiModels::isGroqVisionModel(m)) return;
             if (prov == 2 && hasImages && !AiModels::isNvidiaVisionModel(m)) return;
 
@@ -898,6 +935,12 @@ class QuickAnswerPlugin : public IPlugin {
             for (int p : { 0, 1, 2 }) {
                 if (p != firstProv && hasKeyFor(p)) appendProviderPool(p);
             }
+        }
+
+        if (ordered.empty() && hasKeyFor(firstProv)) {
+            std::wstring fallbackM = (firstProv == 1) ? AiModels::sanitizeGroqModel(groqPrimary)
+                                   : ((firstProv == 2) ? nvidiaPrimary : geminiPrimary);
+            if (!fallbackM.empty()) ordered.push_back({ firstProv, fallbackM });
         }
 
         std::vector<ModelTarget> healthy;
@@ -1191,6 +1234,21 @@ class QuickAnswerPlugin : public IPlugin {
     void openSavedSession(uint64_t chatId) {
         if (!ctx_ || !ctx_->show_answer_card) return;
 
+        // First check if this chat is actively generating in the background — reconnect live!
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            auto jit = active_jobs_.find(chatId);
+            if (jit != active_jobs_.end()) {
+                active_chat_id_ = chatId;
+                active_chat_req_id_ = jit->second.req_id;
+                turns_ = jit->second.base_turns;
+                std::wstring title = jit->second.model_label + L" \u00B7 " + jit->second.status_tag;
+                std::wstring body = buildLiveJobTranscript(jit->second);
+                ctx_->show_answer_card(title, body);
+                return;
+            }
+        }
+
         SavedSession found;
         bool ok = false;
         {
@@ -1460,11 +1518,15 @@ class QuickAnswerPlugin : public IPlugin {
                 std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
                 body += ",\"temperature\":1.0,\"top_p\":0.95,\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
             } else if (thinkStyle == 5 && effThink != L"off") {
-                // GLM-5 / GLM-4.7 on NVIDIA NIM
+                // Older GLM-5.2 / GLM-5 / GLM-4.7 on NVIDIA NIM
                 bool enableT = (effThink != L"minimal");
                 body += enableT
                     ? ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"clear_thinking\":false}"
                     : ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+            } else if (thinkStyle == 6 && effThink != L"off") {
+                // GLM-5.3 / GLM-5.3-Flash on NVIDIA NIM: reasoning_effort ("low"|"high"|"max") + clear_thinking:true
+                std::string effApi = (effThink == L"xhigh") ? "max" : ((effThink == L"high") ? "high" : "low");
+                body += ",\"reasoning_effort\":\"" + effApi + "\",\"chat_template_kwargs\":{\"clear_thinking\":true}";
             }
         }
 
@@ -1540,6 +1602,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         const int primaryProvider = ctx_->config->ai_provider;
         const bool autoFailover = ctx_->config->ai_auto_failover;
+        const std::set<std::wstring> disabledModels = ctx_->config->disabled_models;
         const std::wstring geminiPrimary = ctx_->config->gemini_model.empty() ? L"gemini-4-hydrogen" : ctx_->config->gemini_model;
         const std::wstring groqPrimary   = AiModels::sanitizeGroqModel(ctx_->config->groq_model);
         const std::wstring nvidiaPrimary = ctx_->config->nvidia_model.empty() ? L"meta/llama-3.3-70b-instruct" : ctx_->config->nvidia_model;
@@ -1562,8 +1625,12 @@ class QuickAnswerPlugin : public IPlugin {
         uint64_t myReqId = ++req_seq_;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
+            // Don't start a duplicate overlapping request inside a chat that is already generating
+            if (active_chat_id_ != 0 && active_jobs_.count(active_chat_id_) > 0) {
+                return;
+            }
             if (active_chat_id_ == 0) {
-                active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ (GetTickCount64() & 0xFFFF);
+                active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ ((GetTickCount64() ^ myReqId) & 0xFFFF);
             }
             chatId = active_chat_id_;
             active_chat_req_id_ = myReqId;
@@ -1581,6 +1648,7 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         std::vector<ChatTurn> snapshot;
+        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             turns_.push_back({ true, storedText, savedImages });
@@ -1597,38 +1665,81 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::vector<ModelTarget> initialTargets = buildCandidateTargets(
             primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-            !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages
+            !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
         );
 
         std::wstring initialModel = initialTargets.empty()
             ? (primaryProvider == 1 ? groqPrimary : (primaryProvider == 2 ? nvidiaPrimary : geminiPrimary))
             : initialTargets.front().model;
         int initialProv = initialTargets.empty() ? primaryProvider : initialTargets.front().provider;
+        std::wstring initialLabel = AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel);
+
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            ActiveJob job;
+            job.chat_id = chatId;
+            job.req_id = myReqId;
+            job.cancel_flag = cancelFlag;
+            job.model_label = initialLabel;
+            job.status_tag = L"Thinking...";
+            job.status_note = L"Thinking...";
+            job.base_turns = snapshot;
+            active_jobs_[chatId] = std::move(job);
+        }
 
         upsertSavedSession(chatId, initialModel, snapshot);
 
         ctx_->show_answer_card(
-            AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel) + L" \u00B7 Thinking...",
+            initialLabel + L" \u00B7 Thinking...",
             formatTranscript(snapshot, L"Thinking...")
         );
 
         std::thread([this, storedText, savedImages, geminiKey, groqKey, nvidiaKey,
-                     primaryProvider, autoFailover, geminiPrimary, groqPrimary, nvidiaPrimary,
+                     primaryProvider, autoFailover, disabledModels, geminiPrimary, groqPrimary, nvidiaPrimary,
                      thinkingLevel, groqBrowserSearch, groqCodeExec, groqShowReasoning,
-                     hasImages, chatId, myReqId, snapshot]() {
+                     hasImages, chatId, myReqId, snapshot, cancelFlag]() {
             const std::string geminiContentsJson = !geminiKey.empty() ? buildGeminiContentsJson(snapshot) : "";
 
-            auto isUiActive = [&]() -> bool {
-                std::lock_guard<std::mutex> lock(session_mtx_);
-                return (active_chat_id_ == chatId && active_chat_req_id_ == myReqId);
+            auto isCancelled = [&]() -> bool {
+                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            };
+
+            // Updates background job buffer ALWAYS, and pushes live to UI whenever user is viewing this chatId
+            auto publishJobUpdate = [&](const std::wstring& modelLbl, const std::wstring& statusTag,
+                                        const std::wstring& statusNote, const std::wstring* partialOverride = nullptr) {
+                if (isCancelled()) return;
+                bool showNow = false;
+                std::wstring cardTitle, cardBody;
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    auto it = active_jobs_.find(chatId);
+                    if (it == active_jobs_.end() || it->second.req_id != myReqId) return;
+                    it->second.model_label = modelLbl;
+                    it->second.status_tag = statusTag;
+                    it->second.status_note = statusNote;
+                    if (partialOverride) it->second.partial_text = *partialOverride;
+                    if (active_chat_id_ == chatId) {
+                        showNow = true;
+                        cardTitle = modelLbl + L" \u00B7 " + statusTag;
+                        cardBody = buildLiveJobTranscript(it->second);
+                    }
+                }
+                if (showNow && ctx_ && ctx_->show_answer_card) {
+                    ctx_->show_answer_card(cardTitle, cardBody);
+                }
             };
 
             auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
+                if (isCancelled()) return;
                 bool stillActive = false;
                 std::vector<ChatTurn> cur;
                 {
                     std::lock_guard<std::mutex> lock(session_mtx_);
-                    if (active_chat_id_ == chatId && active_chat_req_id_ == myReqId) {
+                    auto jit = active_jobs_.find(chatId);
+                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
+                        active_jobs_.erase(jit);
+                    }
+                    if (active_chat_id_ == chatId) {
                         stillActive = true;
                         if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
                             turns_.pop_back();
@@ -1636,14 +1747,19 @@ class QuickAnswerPlugin : public IPlugin {
                         cur = turns_;
                     }
                 }
-                if (stillActive && ctx_ && ctx_->show_answer_card) {
+                // Persist an error turn if completed in background so reopening explains what happened
+                if (!stillActive) {
+                    std::vector<ChatTurn> bgErr = snapshot;
+                    bgErr.push_back({ false, L"**[" + errTitle + L"]** " + errMsg, {} });
+                    upsertSavedSession(chatId, (primaryProvider == 1 ? groqPrimary : (primaryProvider == 2 ? nvidiaPrimary : geminiPrimary)), bgErr);
+                } else if (ctx_ && ctx_->show_answer_card) {
                     ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
                 }
             };
 
             std::vector<ModelTarget> candidates = buildCandidateTargets(
                 primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages
+                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
             );
             std::vector<std::wstring> triedKeys;
             bool discoveredGeminiThisReq = false;
@@ -1660,7 +1776,7 @@ class QuickAnswerPlugin : public IPlugin {
             std::wstring lastNetErr;
             std::wstring lastFailReason;
 
-            for (size_t idx = 0; idx < candidates.size() && !succeeded; ++idx) {
+            for (size_t idx = 0; idx < candidates.size() && !succeeded && !isCancelled(); ++idx) {
                 const ModelTarget target = candidates[idx];
                 const std::wstring tKey = cooldownKey(target.provider, target.model);
                 if (std::find(triedKeys.begin(), triedKeys.end(), tKey) != triedKeys.end()) {
@@ -1716,15 +1832,12 @@ class QuickAnswerPlugin : public IPlugin {
                 bool useMinimalRetry = false;
                 bool useNonStreamFallback = false;
 
-                for (int attempt = 0; attempt < maxTries && !succeeded; ++attempt) {
-                    if (idx > 0 && attempt == 0 && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                for (int attempt = 0; attempt < maxTries && !succeeded && !isCancelled(); ++attempt) {
+                    if (idx > 0 && attempt == 0) {
                         std::wstring routeMsg = lastFailReason.empty()
                             ? (L"Routing to " + pillLabel + L"...")
                             : (lastFailReason + L" -> Routing to " + pillLabel + L"...");
-                        ctx_->show_answer_card(
-                            pillLabel + L" \u00B7 Switching...",
-                            formatTranscript(snapshot, routeMsg)
-                        );
+                        publishJobUpdate(pillLabel, L"Switching...", routeMsg);
                     }
 
                     const bool isOpenAiCompat = (target.provider == 1 || target.provider == 2);
@@ -1797,7 +1910,7 @@ class QuickAnswerPlugin : public IPlugin {
                             if (!delta.empty()) { repContent += delta; changed = true; }
                         }
 
-                        if (changed && isUiActive() && ctx_ && ctx_->show_answer_card) {
+                        if (changed) {
                             std::string disp = isOpenAiCompat
                                 ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning, false)
                                 : repContent;
@@ -1805,23 +1918,17 @@ class QuickAnswerPlugin : public IPlugin {
                                 ULONGLONG now = GetTickCount64();
                                 if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
                                     lastUiTick = now;
-                                    liveTurns.back().text = AppConfig::fromUtf8(disp);
-                                    ctx_->show_answer_card(
-                                        pillLabel + L" \u00B7 Streaming...",
-                                        formatTranscript(liveTurns)
-                                    );
+                                    std::wstring dispW = AppConfig::fromUtf8(disp);
+                                    publishJobUpdate(pillLabel, L"Streaming...", L"", &dispW);
                                 }
                             }
-                        } else if (reasonArrived && repContent.empty() && !groqShowReasoning &&
-                                   isUiActive() && ctx_ && ctx_->show_answer_card) {
-                            // Live progress indicator while Kimi/DeepSeek/Nemotron/MiniMax think before final answer arrives
+                        } else if (reasonArrived && repContent.empty() && !groqShowReasoning) {
+                            // Live progress indicator while Kimi/DeepSeek/GLM/Nemotron/MiniMax think before final answer arrives
                             ULONGLONG now = GetTickCount64();
                             if (lastThinkTick == 0 || (now - lastThinkTick) >= 350ULL) {
                                 lastThinkTick = now;
-                                ctx_->show_answer_card(
-                                    pillLabel + L" \u00B7 Reasoning...",
-                                    formatTranscript(snapshot, L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...")
-                                );
+                                publishJobUpdate(pillLabel, L"Reasoning...",
+                                    L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...");
                             }
                         }
                     };
@@ -1854,10 +1961,11 @@ class QuickAnswerPlugin : public IPlugin {
                                 }
                                 return true;
                             },
-                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, nullptr,
+                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
                             isOpenAiCompat ? &rlHeaders : nullptr
                         );
                     }
+                    if (isCancelled()) return;
 
                     if (target.provider == 1 && lastNetOk && (rlHeaders.any() || lastStatus == 429)) {
                         AiModels::RateLimitTracker::instance().updateFromServerHeaders(
@@ -1964,7 +2072,7 @@ class QuickAnswerPlugin : public IPlugin {
                         if (refreshed) {
                             auto fresh = buildCandidateTargets(
                                 primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-                                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages
+                                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
                             );
                             for (const auto& f : fresh) {
                                 std::wstring fk = cooldownKey(f.provider, f.model);
@@ -1980,7 +2088,7 @@ class QuickAnswerPlugin : public IPlugin {
                     // 429 or 404: cool down immediately and jump to next model / other provider
                     if (lastNetOk && (lastStatus == 429 || lastStatus == 404)) {
                         markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100 + (GetTickCount64() % 120)));
+                        if (!sleepInterruptible(100 + static_cast<int>(GetTickCount64() % 120), cancelFlag)) return;
                         break;
                     }
 
@@ -1999,9 +2107,11 @@ class QuickAnswerPlugin : public IPlugin {
                     if (retryAfterSec > 0 && retryAfterSec <= 2) {
                         waitMs = retryAfterSec * 1000;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+                    if (!sleepInterruptible(waitMs, cancelFlag)) return;
                 }
             }
+
+            if (isCancelled()) return;
 
             if (!succeeded) {
                 if (!lastNetOk) {
@@ -2025,27 +2135,27 @@ class QuickAnswerPlugin : public IPlugin {
             appendChatHistoryTxt(usedModel, storedText, savedImages.size(), finalAnswerUtf8);
             std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
 
+            std::vector<ChatTurn> completed = snapshot;
+            completed.push_back({ false, ansW, {} });
+
             bool stillActive = false;
-            std::vector<ChatTurn> updated;
             {
                 std::lock_guard<std::mutex> lock(session_mtx_);
+                auto jit = active_jobs_.find(chatId);
+                if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
+                    active_jobs_.erase(jit);
+                }
                 if (active_chat_id_ == chatId) {
                     stillActive = true;
-                    turns_.push_back({ false, ansW, {} });
-                    updated = turns_;
+                    turns_ = completed;
                 }
             }
 
+            upsertSavedSession(chatId, usedModel, completed);
+
             std::wstring finalTag = AiModels::formatModelPillLabel(usedProvider, usedModel, thinkingLevel);
-            if (stillActive) {
-                upsertSavedSession(chatId, usedModel, updated);
-                if (ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(finalTag, formatTranscript(updated));
-                }
-            } else {
-                std::vector<ChatTurn> bgCompleted = snapshot;
-                bgCompleted.push_back({ false, ansW, {} });
-                upsertSavedSession(chatId, usedModel, bgCompleted);
+            if (stillActive && ctx_ && ctx_->show_answer_card) {
+                ctx_->show_answer_card(finalTag, formatTranscript(completed));
             }
         }).detach();
     }
@@ -2084,10 +2194,64 @@ public:
     }
 
     void onPaletteHide() override {
+        // Detach UI view ONLY — active background jobs keep running until finished or explicitly stopped!
         std::lock_guard<std::mutex> lock(session_mtx_);
         turns_.clear();
         active_chat_id_ = 0;
         active_chat_req_id_ = 0;
+    }
+
+    bool isGeneratingActiveChat() const override {
+        std::lock_guard<std::mutex> lock(session_mtx_);
+        return (active_chat_id_ != 0 && active_jobs_.count(active_chat_id_) > 0);
+    }
+
+    void stopActiveGeneration() override {
+        uint64_t chatId = 0;
+        ActiveJob stoppedJob;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            if (active_chat_id_ == 0) return;
+            auto it = active_jobs_.find(active_chat_id_);
+            if (it == active_jobs_.end()) return;
+            chatId = active_chat_id_;
+            if (it->second.cancel_flag) {
+                it->second.cancel_flag->store(true, std::memory_order_relaxed);
+            }
+            stoppedJob = std::move(it->second);
+            active_jobs_.erase(it);
+            found = true;
+        }
+        if (!found) return;
+
+        int prov = (ctx_ && ctx_->config) ? ctx_->config->ai_provider : 0;
+        std::wstring activeModel = (ctx_ && ctx_->config)
+            ? (prov == 1 ? ctx_->config->groq_model : (prov == 2 ? ctx_->config->nvidia_model : ctx_->config->gemini_model))
+            : L"";
+        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->gemini_thinking_level : L"low";
+        std::wstring cleanTitle = AiModels::formatModelPillLabel(prov, activeModel, activeThink);
+
+        std::vector<ChatTurn> finalTurns = stoppedJob.base_turns;
+        if (!stoppedJob.partial_text.empty()) {
+            finalTurns.push_back({ false, stoppedJob.partial_text + L"\n\n*(Stopped)*", {} });
+            {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                if (active_chat_id_ == chatId) turns_ = finalTurns;
+            }
+            upsertSavedSession(chatId, activeModel, finalTurns);
+            if (ctx_ && ctx_->show_answer_card) {
+                ctx_->show_answer_card(cleanTitle, formatTranscript(finalTurns));
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                if (active_chat_id_ == chatId) turns_ = finalTurns;
+            }
+            if (ctx_ && ctx_->show_answer_card) {
+                ctx_->show_answer_card(cleanTitle, formatTranscript(finalTurns, L"Stopped."));
+            }
+        }
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -2166,9 +2330,19 @@ public:
                 }
             }
 
+            std::wstring liveStatus;
+            {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                auto jit = active_jobs_.find(sess.id);
+                if (jit != active_jobs_.end()) {
+                    liveStatus = jit->second.status_tag;
+                }
+            }
             size_t msgCount = sess.turns.size();
-            std::wstring meta = formatRelativeTime(sess.updated_at) + L" \u00B7 " +
-                std::to_wstring(msgCount) + (msgCount == 1 ? L" msg" : L" msgs");
+            std::wstring meta = !liveStatus.empty()
+                ? (L"\u25CF " + liveStatus)
+                : (formatRelativeTime(sess.updated_at) + L" \u00B7 " +
+                   std::to_wstring(msgCount) + (msgCount == 1 ? L" msg" : L" msgs"));
 
             SearchResult r;
             r.id = L"qa:hist:" + std::to_wstring(sess.id);
