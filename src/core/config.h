@@ -1688,6 +1688,14 @@ namespace AiModels {
         }
     };
 
+    inline std::wstring formatCompactModelLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
+        if (model.empty()) return L"Select Model";
+        std::wstring name = shortModelName(provider, model);
+        if (name.size() > 22) name = name.substr(0, 20) + L"..";
+        std::wstring eff = clampThinkingLevel(provider, model, requestedLevel);
+        return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
+    }
+
     inline std::wstring formatModelPillLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
         if (model.empty()) return L"Select Model";
         std::wstring name = shortModelName(provider, model);
@@ -1709,16 +1717,13 @@ namespace AiModels {
         return Registry::instance().getModels(provider);
     }
 
-    // Strictly enabled fetched models for a single provider
+    // Strictly enabled fetched models for a single provider (returns empty if user disabled all models for this provider)
     inline std::vector<std::wstring> getEnabledModelsForProvider(int provider, const AppConfig& cfg) {
         auto all = getAllCatalogModelsForProvider(provider, &cfg);
         if (all.empty()) return {};
         std::vector<std::wstring> enabled;
         for (const auto& m : all) {
             if (!cfg.isModelDisabled(provider, m)) enabled.push_back(m);
-        }
-        if (enabled.empty()) {
-            enabled.push_back(all.front());
         }
         return enabled;
     }

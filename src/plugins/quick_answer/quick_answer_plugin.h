@@ -954,13 +954,12 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
+        // Only fall back to saved primary if NO fetched list exists yet (never override explicit user disables!)
         if (ordered.empty() && hasKeyFor(firstProv)) {
             auto fetched = AiModels::Registry::instance().getModels(firstProv);
-            if (!fetched.empty()) {
-                ordered.push_back({ firstProv, fetched.front() });
-            } else {
+            if (fetched.empty()) {
                 const std::wstring& prim = (firstProv == 1) ? groqPrimary : ((firstProv == 2) ? nvidiaPrimary : geminiPrimary);
-                if (!prim.empty()) ordered.push_back({ firstProv, prim });
+                if (!prim.empty() && !isDisabled(firstProv, prim)) ordered.push_back({ firstProv, prim });
             }
         }
 
@@ -1810,7 +1809,7 @@ class QuickAnswerPlugin : public IPlugin {
                 !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
             );
             if (candidates.empty()) {
-                showError(L"No Models Fetched", L"Open Settings -> AI -> click Refresh Models to load available models for your saved API key(s).");
+                showError(L"No Enabled Models", L"Open Settings -> AI -> Models to enable at least one model (or click Refresh Models).");
                 return;
             }
             std::vector<std::wstring> triedKeys;
@@ -2441,7 +2440,7 @@ public:
             }
             size_t msgCount = sess.turns.size();
             std::wstring meta = !liveStatus.empty()
-                ? (L"\u25CF " + liveStatus)
+                ? (L"\u2022 " + liveStatus)
                 : (formatRelativeTime(sess.updated_at) + L" \u00B7 " +
                    std::to_wstring(msgCount) + (msgCount == 1 ? L" msg" : L" msgs"));
 

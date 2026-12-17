@@ -595,25 +595,40 @@ private:
                std::to_wstring(st.prompts) + L" prompts  \u00B7  " + std::to_wstring(st.responses) + L" responses";
     }
 
-    void refreshManageModelsList(HWND h) {
+    void refreshManageModelsList(HWND h, bool rebuildItems = true) {
         if (!h) return;
         int p = std::clamp(draft_.ai_provider, 0, 2);
         AiModels::ensurePrimaryModelEnabled(draft_, p);
-        manage_model_items_ = AiModels::getAllCatalogModelsForProvider(p, &draft_);
+
+        HWND lb = GetDlgItem(h, IDC_MGR_LIST);
+        if (rebuildItems) {
+            manage_model_items_ = AiModels::getAllCatalogModelsForProvider(p, &draft_);
+            if (lb) {
+                SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+                SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                for (const auto& m : manage_model_items_) {
+                    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)m.c_str());
+                }
+                SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+                SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+                InvalidateRect(lb, nullptr, FALSE);
+            }
+        } else if (lb) {
+            // Preserve exact scroll offset & repaint in-place with ZERO blink and ZERO reallocation!
+            int topIdx = (int)SendMessageW(lb, LB_GETTOPINDEX, 0, 0);
+            SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+            if (topIdx >= 0) SendMessageW(lb, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+            InvalidateRect(lb, nullptr, FALSE);
+        }
 
         int enabledCnt = 0;
-        HWND lb = GetDlgItem(h, IDC_MGR_LIST);
-        if (lb) {
-            SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
-            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
-            for (const auto& m : manage_model_items_) {
-                if (!draft_.isModelDisabled(p, m)) enabledCnt++;
-                SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)m.c_str());
-            }
-            SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
-            SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
-            InvalidateRect(lb, nullptr, TRUE);
+        for (const auto& m : manage_model_items_) {
+            if (!draft_.isModelDisabled(p, m)) enabledCnt++;
         }
+
+        // Dynamic toggle button: "Disable All" when all are enabled, otherwise "Enable All"
+        bool allEnabled = (!manage_model_items_.empty() && enabledCnt == (int)manage_model_items_.size());
+        SetWindowTextW(GetDlgItem(h, IDC_MGR_ENABLE_ALL), allEnabled ? L"Disable All" : L"Enable All");
 
         std::wstring sub = manage_model_items_.empty()
             ? (L"No fetched " + AiModels::providerDisplayName(p) + L" models yet. Save a " + AiModels::providerDisplayName(p) + L" API key and click Refresh Models.")
@@ -625,7 +640,7 @@ private:
         std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
             std::to_wstring(manage_model_items_.size()) + L")";
         SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
-        repaintButtons(h, { IDC_MANAGE_MODELS });
+        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL });
     }
 
     void updateAiSubViewVisibility(HWND h) {
@@ -696,9 +711,12 @@ private:
             SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
             std::vector<std::wstring> list = AiModels::getEnabledModelsForProvider(p, draft_);
             if (list.empty()) {
-                std::wstring emptyMsg = hasSaved
-                    ? (L"(Click Refresh Models to fetch " + AiModels::providerDisplayName(p) + L" models)")
-                    : (L"(Save " + AiModels::providerDisplayName(p) + L" API key & Refresh Models)");
+                bool hasFetched = !AiModels::getAllCatalogModelsForProvider(p, &draft_).empty();
+                std::wstring emptyMsg = hasFetched
+                    ? (L"(All " + AiModels::providerDisplayName(p) + L" models disabled - open Models to enable)")
+                    : (hasSaved
+                        ? (L"(Click Refresh Models to fetch " + AiModels::providerDisplayName(p) + L" models)")
+                        : (L"(Save " + AiModels::providerDisplayName(p) + L" API key & Refresh Models)"));
                 SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)emptyMsg.c_str());
                 SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
             } else {
@@ -1432,9 +1450,9 @@ private:
             L"Fetches live models from all providers with saved API keys.");
 
         // Dedicated "Manage Models" sub-view controls (shown when Manage Models is clicked)
-        addCtrl(2, L"BUTTON", L"Enable All",  BS_OWNERDRAW, ix + iw - 296, 82, 94,  28, IDC_MGR_ENABLE_ALL,   L"Enables all models for this provider.");
+        addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 82, 94,  28, IDC_MGR_ENABLE_ALL,   L"Toggles all models for this provider off or on.");
         addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 82, 98,  28, IDC_MGR_ONLY_PRIMARY, L"Keeps only the current primary model enabled.");
-        addCtrl(2, L"BUTTON", L"\u2190 Back", BS_OWNERDRAW, ix + iw - 92,  82, 92,  28, IDC_MGR_BACK,         L"Returns to AI provider settings.");
+        addCtrl(2, L"BUTTON", L"< Back",      BS_OWNERDRAW, ix + iw - 92,  82, 92,  28, IDC_MGR_BACK,         L"Returns to AI provider settings.");
         addCtrl(2, L"STATIC", L"", 0, ix, 122, iw, 20, IDC_MGR_SUBTITLE);
         addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
             ix, 148, iw, 392, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
@@ -1644,7 +1662,7 @@ private:
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
         AiModels::Registry::instance().syncToConfig(draft_);
-        for (int p = 0; p < 3; ++p) AiModels::ensurePrimaryModelEnabled(draft_, p);
+        AiModels::ensureValidActiveProvider(draft_);
 
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
         if (thinkSel >= 0) draft_.gemini_thinking_level = thinkingLevelFromIndex(thinkSel);
@@ -1895,7 +1913,7 @@ private:
         const std::wstring& modelId = manage_model_items_[dis->itemID];
         bool enabled = !draft_.isModelDisabled(p, modelId);
         std::wstring curPrim = (p == 1) ? draft_.groq_model : ((p == 2) ? draft_.nvidia_model : draft_.gemini_model);
-        bool isPrimary = (toLower(modelId) == toLower(curPrim));
+        bool isPrimary = enabled && (toLower(modelId) == toLower(curPrim));
 
         HDC memDC = CreateCompatibleDC(dis->hDC);
         HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
@@ -2268,23 +2286,36 @@ private:
 
             case IDC_MGR_ENABLE_ALL: {
                 int p = std::clamp(self->draft_.ai_provider, 0, 2);
-                for (const auto& m : self->manage_model_items_) {
-                    self->draft_.setModelDisabled(p, m, false);
+                int enabledCnt = 0;
+                for (const auto& item : self->manage_model_items_) {
+                    if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
                 }
-                self->refreshManageModelsList(h);
-                self->setStatus(h, L"Enabled all " + AiModels::providerDisplayName(p) + L" models. Click Save & Apply to persist.");
+                bool disableAll = (!self->manage_model_items_.empty() && enabledCnt == (int)self->manage_model_items_.size());
+                for (const auto& item : self->manage_model_items_) {
+                    self->draft_.setModelDisabled(p, item, disableAll);
+                }
+                self->refreshManageModelsList(h, false);
+                self->setStatus(h, (disableAll ? L"Disabled all " : L"Enabled all ") +
+                    AiModels::providerDisplayName(p) + L" models. Click Save & Apply to persist.");
                 break;
             }
 
             case IDC_MGR_ONLY_PRIMARY: {
                 int p = std::clamp(self->draft_.ai_provider, 0, 2);
-                AiModels::ensurePrimaryModelEnabled(self->draft_, p);
-                std::wstring prim = (p == 1) ? self->draft_.groq_model : ((p == 2) ? self->draft_.nvidia_model : self->draft_.gemini_model);
-                for (const auto& m : self->manage_model_items_) {
-                    bool isP = (toLower(m) == toLower(prim));
-                    self->draft_.setModelDisabled(p, m, !isP);
+                if (!self->manage_model_items_.empty()) {
+                    AiModels::ensurePrimaryModelEnabled(self->draft_, p);
+                    std::wstring prim = (p == 1) ? self->draft_.groq_model : ((p == 2) ? self->draft_.nvidia_model : self->draft_.gemini_model);
+                    bool foundPrim = false;
+                    for (const auto& item : self->manage_model_items_) {
+                        if (toLower(item) == toLower(prim)) { foundPrim = true; break; }
+                    }
+                    if (!foundPrim) prim = self->manage_model_items_.front();
+                    for (const auto& item : self->manage_model_items_) {
+                        bool isP = (toLower(item) == toLower(prim));
+                        self->draft_.setModelDisabled(p, item, !isP);
+                    }
                 }
-                self->refreshManageModelsList(h);
+                self->refreshManageModelsList(h, false);
                 self->setStatus(h, L"Kept only primary model enabled. Click Save & Apply to persist.");
                 break;
             }
@@ -2295,25 +2326,11 @@ private:
                     int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
                     if (sel >= 0 && sel < (int)self->manage_model_items_.size()) {
                         int p = std::clamp(self->draft_.ai_provider, 0, 2);
-                        const std::wstring& m = self->manage_model_items_[sel];
+                        std::wstring m = self->manage_model_items_[sel]; // By value — never a dangling reference!
                         bool currentlyDisabled = self->draft_.isModelDisabled(p, m);
-                        if (!currentlyDisabled) {
-                            // Guard: keep at least 1 model enabled per provider
-                            int enabledCnt = 0;
-                            for (const auto& item : self->manage_model_items_) {
-                                if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
-                            }
-                            if (enabledCnt <= 1) {
-                                self->setStatus(h, L"At least 1 model must stay enabled for " + AiModels::providerDisplayName(p) + L".");
-                                SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
-                                break;
-                            }
-                            self->draft_.setModelDisabled(p, m, true);
-                            AiModels::ensurePrimaryModelEnabled(self->draft_, p);
-                        } else {
-                            self->draft_.setModelDisabled(p, m, false);
-                        }
-                        self->refreshManageModelsList(h);
+                        self->draft_.setModelDisabled(p, m, !currentlyDisabled);
+                        AiModels::ensurePrimaryModelEnabled(self->draft_, p);
+                        self->refreshManageModelsList(h, false);
                         self->setStatus(h, (currentlyDisabled ? L"Enabled " : L"Disabled ") + m + L". Click Save & Apply.");
                     }
                 }

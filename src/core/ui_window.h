@@ -66,6 +66,7 @@ public:
     struct MenuAction {
         std::wstring label;
         std::function<void()> fn;
+        bool checked = false;
     };
     bool menu_open = false;
     int menu_idx = 0;
@@ -1350,6 +1351,61 @@ private:
         sel_anchor = caret_pos;
     }
 
+    static bool isWordChar(wchar_t c) {
+        return iswalnum(c) || c == L'_';
+    }
+
+    size_t findPrevWordBoundary(size_t pos) const {
+        size_t p = std::min(pos, input_text.size());
+        while (p > 0 && iswspace(input_text[p - 1])) p--;
+        if (p > 0) {
+            if (isWordChar(input_text[p - 1])) {
+                while (p > 0 && isWordChar(input_text[p - 1])) p--;
+            } else {
+                while (p > 0 && !iswspace(input_text[p - 1]) && !isWordChar(input_text[p - 1])) p--;
+            }
+        }
+        return p;
+    }
+
+    size_t findNextWordBoundary(size_t pos) const {
+        size_t n = input_text.size();
+        size_t p = std::min(pos, n);
+        if (p < n) {
+            if (isWordChar(input_text[p])) {
+                while (p < n && isWordChar(input_text[p])) p++;
+            } else if (!iswspace(input_text[p])) {
+                while (p < n && !iswspace(input_text[p]) && !isWordChar(input_text[p])) p++;
+            }
+        }
+        while (p < n && iswspace(input_text[p])) p++;
+        return p;
+    }
+
+    bool deletePreviousWord() {
+        if (hasSelection()) { deleteSelection(); return true; }
+        if (caret_pos == 0) return false;
+        size_t p = findPrevWordBoundary(caret_pos);
+        if (p < caret_pos) {
+            input_text.erase(p, caret_pos - p);
+            caret_pos = sel_anchor = p;
+            return true;
+        }
+        return false;
+    }
+
+    bool deleteNextWord() {
+        if (hasSelection()) { deleteSelection(); return true; }
+        if (caret_pos >= input_text.size()) return false;
+        size_t p = findNextWordBoundary(caret_pos);
+        if (p > caret_pos) {
+            input_text.erase(caret_pos, p - caret_pos);
+            sel_anchor = caret_pos;
+            return true;
+        }
+        return false;
+    }
+
     static std::wstring extractLatestReply(const std::wstring& transcript) {
         std::wstring marker;
         marker.push_back(QpMarkdown::kTurnMark);
@@ -1776,7 +1832,7 @@ private:
             refreshActiveAiTitle();
             openAiModelPickerMenu();
         } });
-        menu_items.push_back({ L"\u2190 Back", [this]() { openAiModelPickerMenu(); } });
+        menu_items.push_back({ L"< Back", [this]() { openAiModelPickerMenu(); } });
         menu_open = !menu_items.empty();
         recalcTargetHeight();
         presentLayered();
@@ -1807,8 +1863,8 @@ private:
             }
             for (const auto& e : ordered) {
                 bool isCur = (e.provider == curProv && toLower(e.model) == curModelLow);
-                std::wstring lbl = std::wstring(L"\u21BB ") + mixedModelDisplayName(e, mixed) +
-                    (isCur ? L" (same)" : L"");
+                std::wstring lbl = L"Retry: " + mixedModelDisplayName(e, mixed) +
+                    (isCur ? L" (current)" : L"");
                 int p = e.provider;
                 std::wstring m = e.model;
                 menu_items.push_back({ lbl, [this, p, m]() {
@@ -1841,7 +1897,7 @@ private:
         if (!validThink.empty()) {
             std::wstring curLvl = AiModels::clampThinkingLevel(prov, curModel, config->gemini_thinking_level);
             menu_items.push_back({
-                L"\u2726 Think: " + AiModels::friendlyThinkingLabel(prov, curLvl) + L"  \u21BB",
+                L"Think: " + AiModels::friendlyThinkingLabel(prov, curLvl) + L"  [cycle]",
                 [this]() {
                     cycleAiThinkingLevel();
                     openAiModelPickerMenu();
@@ -1852,7 +1908,7 @@ private:
         // 2. Quick Retry-with-other-model entry when a chat turn is open
         if (canRetryAiChat() && !mixed.empty()) {
             menu_items.push_back({
-                L"\u21BB Retry last prompt with... \u25B8",
+                L"Retry last prompt with...  >",
                 [this]() { openAiRetryModelMenu(); }
             });
         }
@@ -1860,26 +1916,26 @@ private:
         // 3. Flat mixed list of ALL enabled fetched models across all configured providers (no provider separation!)
         if (mixed.empty()) {
             menu_items.push_back({
-                L"  No models fetched — Open Settings",
+                L"No enabled models - Open Settings",
                 [this]() { openSettingsDirectly(); }
             });
         } else {
             for (const auto& e : mixed) {
                 bool active = (e.provider == prov && toLower(e.model) == curModelLow);
                 if (active) menu_idx = static_cast<int>(menu_items.size());
-                std::wstring lbl = (active ? L"\u2713 " : L"  ") + mixedModelDisplayName(e, mixed);
+                std::wstring lbl = mixedModelDisplayName(e, mixed);
                 int p = e.provider;
                 std::wstring m = e.model;
                 menu_items.push_back({ lbl, [this, p, m]() {
                     applyAiSelection(p, m, config->gemini_thinking_level);
-                } });
+                }, active });
             }
         }
 
         // 4. Compact Groq GPT-OSS tool toggles (only shown when active model supports them)
         if (prov == 1 && AiModels::isGroqToolModel(curModel)) {
             menu_items.push_back({
-                std::wstring(L"  Web Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
+                std::wstring(L"Web Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
                 [this]() {
                     config->groq_browser_search = !config->groq_browser_search;
                     config->save();
@@ -1887,7 +1943,7 @@ private:
                 }
             });
             menu_items.push_back({
-                std::wstring(L"  Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
+                std::wstring(L"Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
                 [this]() {
                     config->groq_code_exec = !config->groq_code_exec;
                     config->save();
@@ -1898,7 +1954,7 @@ private:
 
         // 5. Compact Quota / Stats row
         menu_items.push_back({
-            L"  Quota & Stats \u25B8",
+            L"Quota & Stats  >",
             [this]() { openAiUsageStatsMenu(); }
         });
 
@@ -1979,6 +2035,21 @@ private:
                 g.FillPath(&hBg, &hPath);
             }
 
+            // Crisp vector checkmark for active selected model (zero font glyph fallback issues!)
+            for (int vi = 0; vi < visM; ++vi) {
+                int i = topM + vi;
+                if (menu_items[i].checked) {
+                    float cy = (float)(mY + 5 + vi * itemH) + (float)(itemH - 2) * 0.5f;
+                    float cx = (float)(mX + 12);
+                    Gdiplus::Pen chkPen(Gdiplus::Color(255, acR, acG, acB), 1.85f);
+                    chkPen.SetStartCap(Gdiplus::LineCapRound);
+                    chkPen.SetEndCap(Gdiplus::LineCapRound);
+                    chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                    g.DrawLine(&chkPen, cx, cy + 0.5f, cx + 3.0f, cy + 3.5f);
+                    g.DrawLine(&chkPen, cx + 3.0f, cy + 3.5f, cx + 8.5f, cy - 3.0f);
+                }
+            }
+
             if (hasScroll) {
                 float trX = (float)(mX + mW - 7);
                 float trY = (float)(mY + 6);
@@ -2021,12 +2092,15 @@ private:
             int totalM = static_cast<int>(menu_items.size());
             int visM = std::min(totalM, MENU_MAX_VISIBLE);
             int topM = std::clamp(menu_scroll_top_, 0, std::max(0, totalM - visM));
-            float textW = (float)(mW - (totalM > visM ? 26 : 20));
+            bool anyChecked = false;
+            for (const auto& mi : menu_items) if (mi.checked) { anyChecked = true; break; }
+            float leftInset = anyChecked ? 25.0f : 11.0f;
+            float textW = (float)mW - leftInset - (totalM > visM ? 15.0f : 9.0f);
             for (int vi = 0; vi < visM; ++vi) {
                 int i = topM + vi;
                 float iy = (float)(mY + 5 + vi * itemH);
                 drawGdiTextBox(win_buf_dc, mFont, fgCol, menu_items[i].label,
-                    (float)(mX + 11), iy, textW, (float)(itemH - 2), 0, true, true);
+                    (float)mX + leftInset, iy, textW, (float)(itemH - 2), 0, true, true);
             }
             RestoreDC(win_buf_dc, savedDC);
         }
@@ -2639,7 +2713,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
         float tagX = 0.0f, tagY = 0.0f, tagW = 0.0f, tagH = 22.0f;
         std::wstring pillText;
-        bool drawModelTag = (!hideHdr && config->chat_show_model && (isChatMode() || (isAns && !tCopy.empty())));
+        bool drawModelTag = (!hideHdr && (isChatMode() || (config->chat_show_model && isAns && !tCopy.empty())));
 
         float availW = 100.0f;
         int aiTextAreaH = computeAiTextAreaHeight();
@@ -2690,16 +2764,28 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
 
             if (drawModelTag) {
-                if (isAns && !tCopy.empty()) {
-                    pillText = tCopy + L" \u25BE";
-                } else {
+                bool isLiveStatus = (isAns && !tCopy.empty() &&
+                    (tCopy.find(L"Thinking") != std::wstring::npos ||
+                     tCopy.find(L"Reasoning") != std::wstring::npos ||
+                     tCopy.find(L"Streaming") != std::wstring::npos ||
+                     tCopy.find(L"Switching") != std::wstring::npos ||
+                     tCopy.find(L"Error") != std::wstring::npos ||
+                     tCopy.find(L"Limit") != std::wstring::npos));
+                if (isLiveStatus) {
+                    pillText = tCopy;
+                } else if (config->chat_show_model) {
                     pillText = AiModels::formatModelPillLabel(
                         activeAiProviderResolved(), activeAiModel(), config->gemini_thinking_level
-                    ) + L" \u25BE";
+                    );
+                } else {
+                    pillText = AiModels::formatCompactModelLabel(
+                        activeAiProviderResolved(), activeAiModel(), config->gemini_thinking_level
+                    );
                 }
-                float maxPillW = std::max(90.0f, rightAnchor - (chipX + chipW + 10.0f));
+                float maxPillW = std::max(84.0f, rightAnchor - (chipX + chipW + 10.0f));
                 float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, pillText);
-                tagW = std::min(std::min(300.0f, maxPillW), std::round(mw) + 18.0f);
+                // Reserve 16px on right for crisp GDI+ down-chevron
+                tagW = std::min(std::min(280.0f, maxPillW), std::round(mw) + 26.0f);
                 tagX = rightAnchor - tagW;
                 tagY = toolbarCenterY - tagH * 0.5f;
                 model_pill_rc_ = { (LONG)tagX, (LONG)tagY, (LONG)(tagX + tagW), (LONG)(tagY + tagH) };
@@ -3014,6 +3100,17 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     g.FillPath(&tagBg, &tagPath);
                     Gdiplus::Pen tagPen(Gdiplus::Color(35, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
                     g.DrawPath(&tagPen, &tagPath);
+                    if (chatComposer) {
+                        // Crisp small vector down-chevron on right of model pill
+                        float cx = tagX + tagW - 10.5f;
+                        float cy = tagY + tagH * 0.5f - 1.5f;
+                        Gdiplus::Pen chevPen(QpMarkdown::toGdipColor(softMutCol, 220), 1.35f);
+                        chevPen.SetStartCap(Gdiplus::LineCapRound);
+                        chevPen.SetEndCap(Gdiplus::LineCapRound);
+                        chevPen.SetLineJoin(Gdiplus::LineJoinRound);
+                        g.DrawLine(&chevPen, cx - 3.0f, cy, cx, cy + 3.2f);
+                        g.DrawLine(&chevPen, cx, cy + 3.2f, cx + 3.0f, cy);
+                    }
                 }
 
                 if (hasChip) {
@@ -3373,8 +3470,9 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             if (!hideHdr) {
                 if (drawModelTag) {
+                    float rightChv = chatComposer ? 16.0f : 4.0f;
                     drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, pillText,
-                        tagX + 4.0f, tagY, tagW - 8.0f, tagH, 1, true, true);
+                        tagX + 7.0f, tagY, std::max(24.0f, tagW - 7.0f - rightChv), tagH, 0, true, true);
                 }
 
                 if (hasChip) {
@@ -3472,7 +3570,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
                 std::wstring previewQ = quoted_ref_text_;
                 for (auto& c : previewQ) if (c == L'\r' || c == L'\n') c = L' ';
-                previewQ = L"\u21B3  \"" + previewQ + L"\"";
+                previewQ = L"> \"" + previewQ + L"\"";
                 drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, previewQ,
                     qx + 15.0f, qy, qw - 44.0f, qh, 0, true, true);
             }
@@ -3490,7 +3588,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // In-palette Clipboard Full-Text Viewer header labels
             if (isAns && clip_viewer_open_) {
-                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, fgCol, L"← Back",
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, fgCol, L"< Back",
                     (float)clip_back_rc_.left, (float)clip_back_rc_.top,
                     (float)(clip_back_rc_.right - clip_back_rc_.left), (float)(clip_back_rc_.bottom - clip_back_rc_.top), 1, true, false);
                 drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol,
@@ -4117,14 +4215,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 if (!shift && self->hasSelection()) {
                     self->caret_pos = self->sel_anchor = self->selStart();
                 } else if (self->caret_pos > 0) {
-                    self->caret_pos--;
+                    self->caret_pos = ctrl ? self->findPrevWordBoundary(self->caret_pos) : (self->caret_pos - 1);
                     if (!shift) self->sel_anchor = self->caret_pos;
                 }
                 self->presentLayered();
                 return 0;
             }
             if (wp == VK_RIGHT) {
-                if (!shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
+                if (!ctrl && !shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
                     && !self->rename_mode && !ansOpen) {
                     self->flushPendingQuery();
                     if (!self->results.empty()) {
@@ -4135,7 +4233,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 if (!shift && self->hasSelection()) {
                     self->caret_pos = self->sel_anchor = self->selEnd();
                 } else if (self->caret_pos < self->input_text.size()) {
-                    self->caret_pos++;
+                    self->caret_pos = ctrl ? self->findNextWordBoundary(self->caret_pos) : (self->caret_pos + 1);
                     if (!shift) self->sel_anchor = self->caret_pos;
                 }
                 self->presentLayered();
@@ -4156,6 +4254,8 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             if (wp == VK_DELETE) {
                 if (self->hasSelection()) {
                     self->deleteSelection();
+                    self->onInputEdited();
+                } else if (ctrl && self->deleteNextWord()) {
                     self->onInputEdited();
                 } else if (self->caret_pos < self->input_text.size()) {
                     self->input_text.erase(self->caret_pos, 1);
@@ -4235,14 +4335,20 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         case WM_CHAR:
             if (self->menu_open || self->no_focus_cb_mode_) return 0;
             self->caret_visible = true;
+            // Windows translates Ctrl+Backspace into WM_CHAR 0x7F (ASCII DEL) — delete previous word cleanly!
+            if (wp == 0x7F) {
+                if (self->deletePreviousWord()) {
+                    self->onInputEdited();
+                }
+                return 0;
+            }
             if (wp == VK_BACK) {
                 if (self->hasSelection()) {
                     self->deleteSelection();
                     self->onInputEdited();
                 } else if (self->caret_pos > 0) {
                     if (GetKeyState(VK_CONTROL) & 0x8000) {
-                        self->input_text.erase(0, self->caret_pos);
-                        self->caret_pos = self->sel_anchor = 0;
+                        self->deletePreviousWord();
                     } else {
                         self->input_text.erase(self->caret_pos - 1, 1);
                         self->caret_pos--;
@@ -4289,7 +4395,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     }
                 }
             }
-            if (wp >= 32) {
+            if (wp >= 32 && wp != 127) {
                 self->insertTextAtCaret(std::wstring(1, (wchar_t)wp));
                 self->onInputEdited();
             }
@@ -4362,7 +4468,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 self->openAiRetryModelMenu();
                 return 0;
             }
-            if (self->isChatMode() && !self->isHeaderHidden() && self->config->chat_show_model &&
+            if (self->isChatMode() && !self->isHeaderHidden() &&
                 PtInRect(&self->model_pill_rc_, pt)) {
                 self->openAiModelPickerMenu();
                 return 0;
