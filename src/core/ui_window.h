@@ -22,6 +22,24 @@
 
 class PaletteWindow {
 public:
+    enum class WindowRole {
+        Palette,
+        Ai,
+        Clipboard
+    };
+
+    enum class ResizeCorner {
+        None = 0,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight
+    };
+
+    static constexpr int DRAG_BAR_STRIP_H = 14;
+    static constexpr int RESIZE_CORNER_SZ = 15;
+    static constexpr int AI_MIN_W = 420;
+    static constexpr int AI_MIN_H = 180;
     static constexpr int RECENT_HDR_H = 24;
     static constexpr int DOCK_H = 44;
     static constexpr int QUOTE_BAR_H = 34;
@@ -43,6 +61,15 @@ public:
     static constexpr UINT WM_ICON_READY         = WM_APP + 11;
 
     HWND hwnd = nullptr;
+    WindowRole role_ = WindowRole::Palette;
+    bool owns_plugins_ = true;
+    std::vector<HWND> sibling_hwnds_;
+    std::function<void()> on_open_ai_window;
+    std::function<void()> on_open_cb_window;
+    std::function<void(const std::wstring&)> on_send_image_to_ai;
+    std::function<void()> on_open_settings;
+    std::function<void()> on_reload_all;
+    std::function<void()> on_refresh_all;
     AppConfig* config = nullptr;
     std::vector<std::unique_ptr<IPlugin>>* plugins = nullptr;
     AppContext ctx;
@@ -62,6 +89,7 @@ public:
     HWND prev_fg_hwnd_ = nullptr;
     bool prev_had_text_cursor_ = false;
     bool no_focus_cb_mode_ = false;
+    bool direct_chip_mode_ = false; // True when opened directly via shortcut (e.g. Win+F) rather than Palette bang
 
     struct MenuAction {
         std::wstring label;
@@ -240,6 +268,24 @@ public:
     std::vector<RowRect> row_rects;
     RECT gear_rect{};
 
+    // Floating drag bar (AI + Clipboard) & 4-corner resize state (AI only)
+    RECT drag_bar_rc_{};
+    bool drag_bar_hover_ = false;
+    bool drag_win_active_ = false;
+    bool user_dragged_ = false;
+    bool has_custom_pos_ = false;
+    int custom_pos_x_ = 0;
+    int custom_pos_y_ = 0;
+    POINT drag_win_start_cursor_{};
+    RECT drag_win_start_rect_{};
+
+    ResizeCorner hover_corner_ = ResizeCorner::None;
+    ResizeCorner resize_corner_ = ResizeCorner::None;
+    POINT resize_start_cursor_{};
+    RECT resize_start_rect_{};
+    int ai_custom_w_ = 0;
+    int ai_custom_h_ = 0;
+
     ~PaletteWindow() {
         destroyBackbuffer();
         destroyCharMeasure();
@@ -250,7 +296,108 @@ public:
         return is_visible && no_focus_cb_mode_;
     }
 
-    bool create(HINSTANCE hInst, AppConfig* cfg, std::vector<std::unique_ptr<IPlugin>>* plugList) {
+    bool isUserDragged() const {
+        return user_dragged_;
+    }
+
+    bool hasDragBar() const {
+        return role_ == WindowRole::Ai || role_ == WindowRole::Clipboard;
+    }
+
+    bool hasResizeCorners() const {
+        return role_ == WindowRole::Ai;
+    }
+
+    int topBarH() const {
+        return hasDragBar() ? DRAG_BAR_STRIP_H : 0;
+    }
+
+    bool isOwnWindow(HWND cand) const {
+        if (!cand) return false;
+        if (cand == hwnd) return true;
+        for (HWND s : sibling_hwnds_) {
+            if (s == cand) return true;
+        }
+        return false;
+    }
+
+    bool isOwnOrSettingsWindow(HWND cand) const {
+        if (isOwnWindow(cand)) return true;
+        if (!cand) return false;
+        wchar_t cls[64]{};
+        GetClassNameW(cand, cls, 64);
+        if (wcscmp(cls, L"QuickPaletteModernSettingsClass") == 0) return true;
+        // Also ignore our own modal dialogs (e.g. Open File image picker #32770)
+        DWORD pid = 0;
+        GetWindowThreadProcessId(cand, &pid);
+        if (pid == GetCurrentProcessId() && wcscmp(cls, L"#32770") == 0) return true;
+        return false;
+    }
+
+    static RECT getWorkAreaForPoint(POINT pt) {
+        HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (hMon) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hMon, &mi) && (mi.rcWork.bottom - mi.rcWork.top) > 120) {
+                return mi.rcWork;
+            }
+        }
+        return getWorkAreaRect();
+    }
+
+    RECT getActiveWorkArea() const {
+        if (has_custom_pos_) {
+            POINT p{ custom_pos_x_ + 20, custom_pos_y_ + 20 };
+            return getWorkAreaForPoint(p);
+        }
+        return getWorkAreaRect();
+    }
+
+    int activeWinW() const {
+        int baseW = config ? config->win_width : 680;
+        if (role_ == WindowRole::Ai && ai_custom_w_ > 0) {
+            baseW = ai_custom_w_;
+        }
+        RECT wa = getActiveWorkArea();
+        int maxW = std::max(360, static_cast<int>(wa.right - wa.left) - 16);
+        return std::clamp(baseW, 360, maxW);
+    }
+
+    void ensureTopmost() const {
+        if (!hwnd || !is_visible) return;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+    void receiveAnswerCard(const std::wstring& title, const std::wstring& body) {
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            bool wasOpen = answer_open;
+            bool isStreaming = (title.find(L"Streaming") != std::wstring::npos);
+            bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos);
+            bool wasBusy = (answer_title.find(L"Streaming") != std::wstring::npos ||
+                            answer_title.find(L"Thinking") != std::wstring::npos ||
+                            answer_title.find(L"Switching") != std::wstring::npos);
+            bool isOpenedChat = (!isStreaming && !wasBusy);
+            clip_viewer_open_ = false;
+            answer_title = title;
+            answer_body = body;
+            answer_open = true;
+            if (!wasOpen || isNewPrompt || isOpenedChat) {
+                user_scrolled_chat_ = false;
+                answer_auto_scroll = true;
+            } else {
+                answer_auto_scroll = !user_scrolled_chat_;
+            }
+        }
+        if (hwnd) PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+    }
+
+    bool create(HINSTANCE hInst, AppConfig* cfg, std::vector<std::unique_ptr<IPlugin>>* plugList,
+                WindowRole role = WindowRole::Palette, bool initPlugins = true) {
+        role_ = role;
+        owns_plugins_ = initPlugins;
         config = cfg;
         plugins = plugList;
         current_header_h = config->header_height;
@@ -271,23 +418,29 @@ public:
         int x = 0, y = 0;
         computeAnchoredTopLeft(initialH, x, y);
 
+        const wchar_t* winTitle = (role_ == WindowRole::Ai) ? L"QuickPalette AI"
+                                : ((role_ == WindowRole::Clipboard) ? L"QuickPalette Clipboard" : L"QuickPalette");
+
         hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            wc.lpszClassName, L"QuickPalette",
+            wc.lpszClassName, winTitle,
             WS_POPUP,
-            x, y, config->win_width, initialH,
+            x, y, activeWinW(), initialH,
             nullptr, nullptr, hInst, this
         );
         if (!hwnd) return false;
 
         ShellUtils::preparePerPixelLayeredWindow(hwnd);
-        LineIcons::AppIconCache::instance().setNotifyWindow(hwnd, WM_ICON_READY);
+        if (initPlugins) {
+            LineIcons::AppIconCache::instance().setNotifyWindow(hwnd, WM_ICON_READY);
+        }
 
         ctx.config = config;
         ctx.main_hwnd = hwnd;
         ctx.plugins = plugins;
         ctx.hide_palette = [this]() { hide(false); };
         ctx.reload_config = [this]() {
+            if (on_reload_all) { on_reload_all(); return; }
             config->load();
             ShellUtils::setRunAtStartup(config->run_at_startup);
             rebuildDockActions();
@@ -295,40 +448,233 @@ public:
             for (auto& p : *plugins) p->onConfigReload(ctx);
             updateQuery();
         };
-        ctx.refresh_results = [this]() { updateQuery(); };
+        ctx.refresh_results = [this]() {
+            if (on_refresh_all) { on_refresh_all(); return; }
+            updateQuery();
+        };
         ctx.activate_chip = [this](const std::wstring& trig) {
+            if (role_ == WindowRole::Palette && trig == L"?" && on_open_ai_window) {
+                hide(false);
+                on_open_ai_window();
+                return;
+            }
+            if (role_ == WindowRole::Palette && trig == L"cb" && on_open_cb_window) {
+                hide(false);
+                on_open_cb_window();
+                return;
+            }
             activateChipInternal(trig);
         };
         ctx.attach_ai_image = [this](const std::wstring& imgPath) {
+            if (on_send_image_to_ai) { on_send_image_to_ai(imgPath); return; }
             attachImageToAiFromExternal(imgPath);
         };
         ctx.show_answer_card = [this](const std::wstring& title, const std::wstring& body) {
-            {
-                std::lock_guard<std::mutex> lock(answer_mtx);
-                bool wasOpen = answer_open;
-                bool isStreaming = (title.find(L"Streaming") != std::wstring::npos);
-                bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos);
-                bool wasBusy = (answer_title.find(L"Streaming") != std::wstring::npos ||
-                                answer_title.find(L"Thinking") != std::wstring::npos ||
-                                answer_title.find(L"Switching") != std::wstring::npos);
-                bool isOpenedChat = (!isStreaming && !wasBusy);
-                clip_viewer_open_ = false;
-                answer_title = title;
-                answer_body = body;
-                answer_open = true;
-                if (!wasOpen || isNewPrompt || isOpenedChat) {
-                    user_scrolled_chat_ = false;
-                    answer_auto_scroll = true;
-                } else {
-                    answer_auto_scroll = !user_scrolled_chat_;
-                }
-            }
-            PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+            receiveAnswerCard(title, body);
         };
 
-        for (auto& p : *plugins) p->init(ctx);
+        if (initPlugins) {
+            for (auto& p : *plugins) p->init(ctx);
+        }
         applyAppearance();
         return true;
+    }
+
+    // Determines smart spawn point for Win+V Clipboard (valid text caret if available, else mouse cursor)
+    POINT getClipboardSpawnPoint() const {
+        HWND fg = prev_fg_hwnd_ ? prev_fg_hwnd_ : GetForegroundWindow();
+        if (fg && !isOwnOrSettingsWindow(fg)) {
+            DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+            if (tid != 0) {
+                GUITHREADINFO gui{};
+                gui.cbSize = sizeof(gui);
+                if (GetGUIThreadInfo(tid, &gui) && gui.hwndCaret && !IsRectEmpty(&gui.rcCaret)) {
+                    POINT cp{ gui.rcCaret.left, gui.rcCaret.bottom };
+                    if (ClientToScreen(gui.hwndCaret, &cp)) {
+                        RECT fgRc{};
+                        if (GetWindowRect(fg, &fgRc) && PtInRect(&fgRc, cp)) {
+                            return cp;
+                        }
+                    }
+                }
+            }
+        }
+        POINT mp{};
+        GetCursorPos(&mp);
+        return mp;
+    }
+
+    // Clamps Clipboard popup strictly inside the monitor work area so it is never cut off on any edge
+    static void clampPopupAtCursor(POINT cursorPt, int winW, int winH, int& outX, int& outY) {
+        RECT wa = getWorkAreaForPoint(cursorPt);
+        int desiredX = cursorPt.x + 8;
+        int desiredY = cursorPt.y + 12;
+
+        if (desiredX + winW > wa.right - 6) {
+            desiredX = cursorPt.x - winW - 6;
+        }
+        if (desiredY + winH > wa.bottom - 6) {
+            desiredY = cursorPt.y - winH - 8;
+        }
+        int maxX = std::max<int>(wa.left + 4, wa.right - winW - 4);
+        int maxY = std::max<int>(wa.top + 4, wa.bottom - winH - 4);
+        if (winW >= wa.right - wa.left) outX = wa.left;
+        else outX = std::clamp(desiredX, static_cast<int>(wa.left + 4), maxX);
+
+        if (winH >= wa.bottom - wa.top) outY = wa.top;
+        else outY = std::clamp(desiredY, static_cast<int>(wa.top + 4), maxY);
+    }
+
+    // Re-clamps any custom/dragged window position so the window (or its top grab bar) stays reachable on screen
+    static void clampRectInsideMonitor(int& x, int& y, int w, int h, bool keepEntireWindowInside) {
+        POINT ref{ x + std::min(w, 80) / 2, y + 8 };
+        RECT wa = getWorkAreaForPoint(ref);
+        if (keepEntireWindowInside) {
+            int maxX = std::max<int>(wa.left + 4, wa.right - w - 4);
+            int maxY = std::max<int>(wa.top + 4, wa.bottom - h - 4);
+            x = (w >= wa.right - wa.left) ? wa.left : std::clamp(x, static_cast<int>(wa.left + 4), maxX);
+            y = (h >= wa.bottom - wa.top) ? wa.top  : std::clamp(y, static_cast<int>(wa.top + 4), maxY);
+        } else {
+            // Allow dragging across multi-monitor virtual desktop while keeping top drag strip on-screen
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = std::max(640, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            int vh = std::max(480, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            x = std::clamp(x, vx - w + 120, vx + vw - 120);
+            y = std::clamp(y, vy, vy + vh - 48);
+        }
+    }
+
+    void toggleFromShortcut() {
+        if (is_visible) {
+            hide(role_ == WindowRole::Ai && isAnswerOpen());
+        } else {
+            show();
+        }
+    }
+
+    bool isDirectChipActive(const std::wstring& trig) const {
+        return is_visible && active_chip.has_value() && active_chip->trigger == trig;
+    }
+
+    void showDirectChip(const std::wstring& trig) {
+        // Record previous foreground window BEFORE taking focus
+        HWND fg = GetForegroundWindow();
+        if (fg && !isOwnOrSettingsWindow(fg)) {
+            wchar_t cls[64]{};
+            GetClassNameW(fg, cls, 64);
+            if (wcscmp(cls, L"QuickPaletteHostClass") != 0) {
+                prev_fg_hwnd_ = fg;
+            }
+        }
+
+        std::optional<ChipInfo> foundChip;
+        if (plugins) {
+            for (auto& p : *plugins) {
+                if (auto ch = p->matchChip(trig)) {
+                    foundChip = ch;
+                    break;
+                }
+            }
+        }
+        if (!foundChip.has_value()) {
+            if (trig == L"f") {
+                foundChip = ChipInfo{ L"f", L"Files", config ? config->accent_color : RGB(96, 165, 250) };
+            } else {
+                show();
+                return;
+            }
+        }
+
+        exitNoFocusClipboardMode(false);
+        cancelPendingQuery();
+        menu_open = false;
+        ai_picker_menu_ = false;
+        rename_mode = false;
+        rename_target_path.clear();
+        dragging_scrollbar = false;
+        dragging_list_scrollbar_ = false;
+        drag_win_active_ = false;
+        drag_bar_hover_ = false;
+        hover_corner_ = ResizeCorner::None;
+        resize_corner_ = ResizeCorner::None;
+        user_dragged_ = false;
+        has_custom_pos_ = false;
+        clip_viewer_open_ = false;
+        clip_viewer_text_.clear();
+        clip_viewer_paste_fn_ = nullptr;
+        list_scroll_top_ = 0;
+        dock_hover_idx = -1;
+        prev_had_text_cursor_ = false;
+        preserved_chat_ = false;
+
+        input_text.clear();
+        caret_pos = 0;
+        sel_anchor = 0;
+        input_scroll_line_ = 0;
+        input_scroll_x_ = 0.0f;
+        active_chip = foundChip;
+        direct_chip_mode_ = true;
+        results.clear();
+        selected_idx = 0;
+        dock_selected_idx = 0;
+        sel_pill_init = false;
+        current_ghost.clear();
+        copied_code_snippet.clear();
+        clearChatSelection();
+        quoted_ref_text_.clear();
+        attached_ai_images_.clear();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            answer_auto_scroll = true;
+            user_scrolled_chat_ = false;
+        }
+
+        // Load chip results BEFORE showing so the window opens directly in File Search (never flashes empty Palette)
+        updateQueryNoPresent();
+        current_header_h = computeHeaderHeight();
+        recalcTargetHeight();
+        current_height = target_height;
+
+        bool useFade = config->animations && config->anim_fade;
+        current_alpha = useFade ? 18.0f : (float)config->opacity;
+        ShellUtils::preparePerPixelLayeredWindow(hwnd);
+
+        is_visible = true;
+        caret_visible = true;
+        presentLayered();
+
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        ensureTopmost();
+
+        if (useFade && current_alpha < (float)config->opacity) {
+            ensureAnimTimer();
+        } else {
+            stopAnimTimer();
+        }
+
+        if (config->caret_blink) {
+            SetTimer(hwnd, TIMER_CARET, 530, nullptr);
+        } else {
+            KillTimer(hwnd, TIMER_CARET);
+        }
+        notifyHostSyncHooks();
+    }
+
+    void toggleDirectChip(const std::wstring& trig) {
+        if (isDirectChipActive(trig)) {
+            hide(false);
+        } else {
+            showDirectChip(trig);
+        }
     }
 
     void applyAppearance() {
@@ -351,15 +697,14 @@ public:
     void show() {
         // Record previous foreground window BEFORE taking focus (used for <1m paste suggestion & no-focus cb)
         HWND fg = GetForegroundWindow();
-        if (fg && fg != hwnd) {
+        if (fg && !isOwnOrSettingsWindow(fg)) {
             wchar_t cls[64]{};
             GetClassNameW(fg, cls, 64);
-            if (wcscmp(cls, L"QuickPaletteHostClass") != 0 && wcscmp(cls, L"QuickPaletteWindowClass") != 0) {
+            if (wcscmp(cls, L"QuickPaletteHostClass") != 0) {
                 prev_fg_hwnd_ = fg;
             }
         }
 
-        exitNoFocusClipboardMode(false);
         cancelPendingQuery();
         menu_open = false;
         ai_picker_menu_ = false;
@@ -367,71 +712,167 @@ public:
         rename_target_path.clear();
         dragging_scrollbar = false;
         dragging_list_scrollbar_ = false;
+        drag_win_active_ = false;
+        drag_bar_hover_ = false;
+        hover_corner_ = ResizeCorner::None;
+        resize_corner_ = ResizeCorner::None;
+        user_dragged_ = false;
+        has_custom_pos_ = false;
         clip_viewer_open_ = false;
         clip_viewer_text_.clear();
         clip_viewer_paste_fn_ = nullptr;
         list_scroll_top_ = 0;
         dock_hover_idx = -1;
         prev_had_text_cursor_ = false;
+        direct_chip_mode_ = false;
 
-        bool resumeChat = preserved_chat_ && isChatMode() && isAnswerOpen();
-        preserved_chat_ = false;
-
-        if (resumeChat) {
-            md_layout.invalidate();
-            chat_cache.invalidate();
-            recalcTargetHeight();
-            current_height = target_height;
-            if (!input_text.empty() || !attached_ai_images_.empty()) {
-                query_pending_ = true;
-            }
-        } else {
+        if (role_ == WindowRole::Clipboard) {
+            // Standalone Clipboard: locked to 'cb' chip, no-focus overlay, spawns at cursor clamped to monitor
             input_text.clear();
-            caret_pos = 0;
-            sel_anchor = 0;
+            caret_pos = sel_anchor = 0;
             input_scroll_line_ = 0;
             input_scroll_x_ = 0.0f;
-            active_chip.reset();
-            results.clear();
-            selected_idx = 0;
-            dock_selected_idx = 0;
-            sel_pill_init = false;
             current_ghost.clear();
             copied_code_snippet.clear();
             clearChatSelection();
             quoted_ref_text_.clear();
             attached_ai_images_.clear();
-            md_layout.invalidate();
-            chat_cache.invalidate();
+            sel_pill_init = false;
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
                 answer_open = false;
-                answer_scroll = 0.0f;
-                target_scroll = 0.0f;
-                answer_max_scroll = 0.0f;
-                answer_auto_scroll = true;
-                user_scrolled_chat_ = false;
+                answer_scroll = target_scroll = answer_max_scroll = 0.0f;
+            }
+            active_chip = ChipInfo{ L"cb", L"Clipboard", RGB(52, 211, 153) };
+            enterNoFocusClipboardMode();
+            // Load clips BEFORE computing cursor-clamped position so full height is known upfront
+            updateQueryNoPresent();
+            POINT spawnPt = getClipboardSpawnPoint();
+            int winW = activeWinW();
+            int winH = std::max(60, static_cast<int>(std::round(target_height)));
+            current_height = target_height;
+            clampPopupAtCursor(spawnPt, winW, winH, custom_pos_x_, custom_pos_y_);
+            has_custom_pos_ = true;
+
+            bool useFade = config->animations && config->anim_fade;
+            current_alpha = useFade ? 18.0f : (float)config->opacity;
+            ShellUtils::preparePerPixelLayeredWindow(hwnd);
+            is_visible = true;
+            caret_visible = false;
+            presentLayered();
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ensureTopmost();
+            if (useFade && current_alpha < (float)config->opacity) ensureAnimTimer();
+            else stopAnimTimer();
+            KillTimer(hwnd, TIMER_CARET);
+            notifyHostSyncHooks();
+            return;
+        }
+
+        exitNoFocusClipboardMode(false);
+
+        if (role_ == WindowRole::Ai) {
+            // Standalone AI: locked to '?' chip, always opens in default position (unless dragged after opening)
+            active_chip = ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
+            bool resumeChat = preserved_chat_ && isAnswerOpen();
+            preserved_chat_ = false;
+            if (resumeChat) {
+                md_layout.invalidate();
+                chat_cache.invalidate();
+                recalcTargetHeight();
+                current_height = target_height;
+                if (!input_text.empty() || !attached_ai_images_.empty()) query_pending_ = true;
+            } else {
+                input_text.clear();
+                caret_pos = sel_anchor = 0;
+                input_scroll_line_ = 0;
+                input_scroll_x_ = 0.0f;
+                results.clear();
+                selected_idx = 0;
+                sel_pill_init = false;
+                current_ghost.clear();
+                copied_code_snippet.clear();
+                clearChatSelection();
+                quoted_ref_text_.clear();
+                attached_ai_images_.clear();
+                md_layout.invalidate();
+                chat_cache.invalidate();
+                {
+                    std::lock_guard<std::mutex> lock(answer_mtx);
+                    answer_open = false;
+                    answer_scroll = target_scroll = answer_max_scroll = 0.0f;
+                    answer_auto_scroll = true;
+                    user_scrolled_chat_ = false;
+                }
+                updateQueryNoPresent();
+                current_height = target_height;
             }
 
-            // Smart recent-paste suggestion (< 60 seconds) ONLY if a recent clip exists & target has a text cursor
-            std::optional<SearchResult> recentPaste;
-            if (plugins) {
-                for (auto& p : *plugins) {
-                    if (auto rc = p->getRecentClip(60)) {
-                        recentPaste = std::move(rc);
-                        break;
-                    }
+            bool useFade = config->animations && config->anim_fade;
+            current_alpha = useFade ? 18.0f : (float)config->opacity;
+            ShellUtils::preparePerPixelLayeredWindow(hwnd);
+            is_visible = true;
+            caret_visible = true;
+            presentLayered();
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            ensureTopmost();
+            if (useFade && current_alpha < (float)config->opacity) ensureAnimTimer();
+            else stopAnimTimer();
+            if (config->caret_blink) SetTimer(hwnd, TIMER_CARET, 530, nullptr);
+            else KillTimer(hwnd, TIMER_CARET);
+            notifyHostSyncHooks();
+            return;
+        }
+
+        // Default: Main Palette window
+        preserved_chat_ = false;
+        input_text.clear();
+        caret_pos = 0;
+        sel_anchor = 0;
+        input_scroll_line_ = 0;
+        input_scroll_x_ = 0.0f;
+        active_chip.reset();
+        results.clear();
+        selected_idx = 0;
+        dock_selected_idx = 0;
+        sel_pill_init = false;
+        current_ghost.clear();
+        copied_code_snippet.clear();
+        clearChatSelection();
+        quoted_ref_text_.clear();
+        attached_ai_images_.clear();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            answer_auto_scroll = true;
+            user_scrolled_chat_ = false;
+        }
+
+        // Smart recent-paste suggestion (< 60 seconds) ONLY if a recent clip exists & target has a text cursor
+        std::optional<SearchResult> recentPaste;
+        if (plugins) {
+            for (auto& p : *plugins) {
+                if (auto rc = p->getRecentClip(60)) {
+                    recentPaste = std::move(rc);
+                    break;
                 }
             }
-            if (recentPaste.has_value() && ShellUtils::isTextInputFocused(prev_fg_hwnd_)) {
-                prev_had_text_cursor_ = true;
-                results.push_back(std::move(*recentPaste));
-            }
-
-            current_header_h = config->header_height;
-            recalcTargetHeight();
-            current_height = target_height;
         }
+        if (recentPaste.has_value() && ShellUtils::isTextInputFocused(prev_fg_hwnd_)) {
+            prev_had_text_cursor_ = true;
+            results.push_back(std::move(*recentPaste));
+        }
+
+        current_header_h = config->header_height;
+        recalcTargetHeight();
+        current_height = target_height;
 
         bool useFade = config->animations && config->anim_fade;
         current_alpha = useFade ? 18.0f : (float)config->opacity;
@@ -445,6 +886,7 @@ public:
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        ensureTopmost();
 
         if (useFade && current_alpha < (float)config->opacity) {
             ensureAnimTimer();
@@ -457,13 +899,19 @@ public:
         } else {
             KillTimer(hwnd, TIMER_CARET);
         }
+        notifyHostSyncHooks();
     }
 
     void hide(bool preserveChat = false) {
-        bool keepChat = preserveChat && isChatMode() && isAnswerOpen();
+        bool keepChat = preserveChat && (role_ == WindowRole::Ai) && isAnswerOpen();
 
         if (no_focus_cb_mode_) {
             exitNoFocusClipboardMode(false);
+        }
+        if (drag_win_active_ || resize_corner_ != ResizeCorner::None) {
+            drag_win_active_ = false;
+            resize_corner_ = ResizeCorner::None;
+            ReleaseCapture();
         }
 
         is_visible = false;
@@ -472,6 +920,10 @@ public:
         rename_mode = false;
         dragging_scrollbar = false;
         dragging_list_scrollbar_ = false;
+        drag_bar_hover_ = false;
+        hover_corner_ = ResizeCorner::None;
+        user_dragged_ = false;
+        has_custom_pos_ = false;
         clip_viewer_open_ = false;
         clip_viewer_text_.clear();
         clip_viewer_paste_fn_ = nullptr;
@@ -479,6 +931,7 @@ public:
         selecting_chat_ = false;
         sel_pill_init = false;
         prev_had_text_cursor_ = false;
+        direct_chip_mode_ = false;
         cancelPendingQuery();
         stopAnimTimer();
         KillTimer(hwnd, TIMER_CARET);
@@ -501,7 +954,8 @@ public:
                 target_scroll = 0.0f;
                 answer_max_scroll = 0.0f;
             }
-            if (plugins) {
+            // Only the standalone AI window owns QuickAnswerPlugin's active chat state
+            if (plugins && role_ == WindowRole::Ai) {
                 for (auto& p : *plugins) p->onPaletteHide();
             }
         }
@@ -620,8 +1074,18 @@ public:
     }
 
     void updateQuery() {
+        updateQueryImpl(true);
+    }
+
+    void updateQueryNoPresent() {
+        updateQueryImpl(false);
+    }
+
+    void updateQueryImpl(bool doPresent) {
         cancelPendingQuery();
-        bool keepChatActive = (active_chip.has_value() && active_chip->trigger == L"?");
+        if (role_ == WindowRole::Ai && !active_chip.has_value()) active_chip = ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
+        if (role_ == WindowRole::Clipboard && !active_chip.has_value()) active_chip = ChipInfo{ L"cb", L"Clipboard", RGB(52, 211, 153) };
+        bool keepChatActive = (role_ == WindowRole::Ai) || (active_chip.has_value() && active_chip->trigger == L"?");
         clip_viewer_open_ = false;
         clip_viewer_text_.clear();
         clip_viewer_paste_fn_ = nullptr;
@@ -648,7 +1112,7 @@ public:
             } else if (std::abs(current_height - target_height) > 0.6f) {
                 ensureAnimTimer();
             }
-            presentLayered();
+            if (doPresent) presentLayered();
             return;
         }
 
@@ -761,7 +1225,7 @@ public:
         selected_idx = 0;
         list_scroll_top_ = 0;
         recalcTargetHeight();
-        presentLayered();
+        if (doPresent) presentLayered();
     }
 
 private:
@@ -802,10 +1266,12 @@ private:
         notifyHostSyncHooks();
     }
 
+public:
     void activateChipInternal(const std::wstring& trig) {
         for (auto& p : *plugins) {
             if (auto ch = p->matchChip(trig)) {
                 active_chip = ch;
+                direct_chip_mode_ = false;
                 input_text.clear();
                 caret_pos = sel_anchor = 0;
                 clearChatSelection();
@@ -823,26 +1289,33 @@ private:
         }
     }
 
+    public:
     void attachImageToAiFromExternal(const std::wstring& imgPath) {
         if (imgPath.empty() || !ShellUtils::isRealFilePath(imgPath)) return;
+        if (role_ != WindowRole::Ai && on_send_image_to_ai) {
+            on_send_image_to_ai(imgPath);
+            return;
+        }
+        if (!is_visible) {
+            show();
+        }
         exitNoFocusClipboardMode(true);
         if (!isChatMode()) {
-            for (auto& p : *plugins) {
-                if (auto ch = p->matchChip(L"?")) {
-                    active_chip = ch;
-                    input_text.clear();
-                    caret_pos = sel_anchor = 0;
-                    clearChatSelection();
-                    quoted_ref_text_.clear();
-                    break;
-                }
-            }
+            active_chip = ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
+            input_text.clear();
+            caret_pos = sel_anchor = 0;
+            clearChatSelection();
+            quoted_ref_text_.clear();
         }
         if ((int)attached_ai_images_.size() < MAX_AI_IMAGES) {
             attached_ai_images_.push_back(imgPath);
         }
         updateQuery();
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        ensureTopmost();
     }
+    private:
 
     void attachClipboardImageToAi() {
         if ((int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
@@ -1064,8 +1537,9 @@ private:
     }
 
     int computeCollapsedHeight() const {
-        int h = effectiveHeaderH();
+        int h = topBarH() + effectiveHeaderH();
         if (isQuickDockVisible()) h += DOCK_H + 8;
+        if (role_ == WindowRole::Ai && ai_custom_h_ > 0) return std::max(AI_MIN_H, ai_custom_h_);
         return std::max(40, h);
     }
 
@@ -1078,10 +1552,18 @@ private:
     }
 
     void computeAnchoredTopLeft(int winH, int& outX, int& outY) const {
+        if (has_custom_pos_) {
+            outX = custom_pos_x_;
+            outY = custom_pos_y_;
+            clampRectInsideMonitor(outX, outY, activeWinW(), winH,
+                role_ == WindowRole::Clipboard && !user_dragged_);
+            return;
+        }
         RECT wa = getWorkAreaRect();
         int sw = wa.right - wa.left;
         int sh = wa.bottom - wa.top;
-        outX = wa.left + std::max(0, (sw - config->win_width) / 2);
+        int ww = activeWinW();
+        outX = wa.left + std::max(0, (sw - ww) / 2);
         int pct = std::clamp(config->y_offset_percent, 0, 45);
         int offsetPx = (sh * pct) / 100;
         if (isInputAtBottom()) {
@@ -1250,7 +1732,7 @@ private:
     void presentLayered() {
         if (!hwnd || !is_visible) return;
 
-        int w = config->win_width;
+        int w = activeWinW();
         int minH = isHeaderHidden() ? 48 : config->header_height;
         int h = std::max(minH, (int)std::round(current_height));
         if (w <= 0 || h <= 0) return;
@@ -1281,11 +1763,21 @@ private:
     void executeDockAction(const std::wstring& actionStr) {
         std::wstring low = toLower(AppConfig::trim(actionStr));
         if (low == L"internal:ask") {
-            if (ctx.activate_chip) ctx.activate_chip(L"?");
+            if (on_open_ai_window) {
+                if (role_ == WindowRole::Palette) hide(false);
+                on_open_ai_window();
+            } else if (ctx.activate_chip) {
+                ctx.activate_chip(L"?");
+            }
             return;
         }
         if (low == L"internal:clipboard") {
-            if (ctx.activate_chip) ctx.activate_chip(L"cb");
+            if (on_open_cb_window) {
+                if (role_ == WindowRole::Palette) hide(false);
+                on_open_cb_window();
+            } else if (ctx.activate_chip) {
+                ctx.activate_chip(L"cb");
+            }
             return;
         }
         if (low == L"internal:settings") {
@@ -1318,6 +1810,7 @@ private:
         ShellUtils::launchActionString(actionStr);
     }
 
+public:
     void rebuildDockActions() {
         dock_actions.clear();
         if (!config) return;
@@ -1332,6 +1825,7 @@ private:
         }
         if (dock_selected_idx >= (int)dock_actions.size()) dock_selected_idx = 0;
     }
+private:
 
     bool hasSelection() const { return sel_anchor != caret_pos; }
     size_t selStart() const { return std::min(sel_anchor, caret_pos); }
@@ -1437,7 +1931,15 @@ private:
 
     int maxVisibleListRows() const {
         if (!config) return 8;
-        return std::clamp(config->max_results, 5, 15);
+        int base = std::clamp(config->max_results, 5, 15);
+        if (role_ == WindowRole::Clipboard) {
+            RECT wa = getActiveWorkArea();
+            int availH = std::max(160, static_cast<int>(wa.bottom - wa.top) - topBarH() - 36);
+            int step = std::max(30, effectiveRowStep());
+            int fit = std::max(3, availH / step);
+            return std::min(base, fit);
+        }
+        return base;
     }
 
     int visibleListCount() const {
@@ -2168,10 +2670,11 @@ private:
         int endIdx = std::min(n, topIdx + vis);
         outRowYs.assign(n, -10000.0f);
 
+        int tBarH = topBarH();
         if (no_focus_cb_mode_) {
-            outHdrTopY = 0;
+            outHdrTopY = tBarH;
             outDockY = 0.0f;
-            float y = 10.0f;
+            float y = (float)tBarH + 6.0f;
             if (bottomBox) {
                 float bottomCursor = (float)winH - 10.0f;
                 for (int i = topIdx; i < endIdx; ++i) {
@@ -2188,14 +2691,14 @@ private:
         }
 
         if (bottomBox) {
-            outHdrTopY = std::max(0, winH - hdrH);
+            outHdrTopY = std::max(tBarH, winH - hdrH);
             float bottomCursor = (float)(outHdrTopY - auxH) - 8.0f;
 
             if (dockVis && !dockAbove) {
                 outDockY = bottomCursor - 34.0f;
                 bottomCursor = outDockY - 8.0f;
             } else {
-                outDockY = 10.0f;
+                outDockY = (float)tBarH + 10.0f;
             }
 
             for (int i = topIdx; i < endIdx; ++i) {
@@ -2207,11 +2710,11 @@ private:
                 }
             }
             if (dockVis && dockAbove) {
-                outDockY = std::max(10.0f, bottomCursor - (float)DOCK_H + 6.0f);
+                outDockY = std::max((float)tBarH + 10.0f, bottomCursor - (float)DOCK_H + 6.0f);
             }
         } else {
-            outHdrTopY = 0;
-            float y = (float)(hdrH + auxH) + 8.0f;
+            outHdrTopY = tBarH;
+            float y = (float)(tBarH + hdrH + auxH) + 8.0f;
             if (dockVis && dockAbove) {
                 outDockY = y;
                 y += (float)(DOCK_H + 4);
@@ -2238,6 +2741,7 @@ private:
 
     void recalcTargetHeight() {
         current_header_h = computeHeaderHeight();
+        int tBarH = topBarH();
         int hdrH = effectiveHeaderH();
         int auxH = attachBarHeight() + quoteBarHeight();
 
@@ -2253,14 +2757,17 @@ private:
             }
         }
         if (isAns) {
-            RECT wa = getWorkAreaRect();
+            RECT wa = getActiveWorkArea();
             int workH = wa.bottom - wa.top;
             int clipBarH = clip_viewer_open_ ? 38 : 0;
-            int maxWindowH = std::clamp((workH * std::clamp(config->chat_max_height_pct, 35, 80)) / 100 + hdrH + 22,
-                                        260, std::max(280, workH - 24));
-            int maxBodyH = std::max(120, maxWindowH - hdrH - auxH - clipBarH - 22);
+            bool useCustomAiH = (role_ == WindowRole::Ai && ai_custom_h_ > 0);
+            int maxWindowH = useCustomAiH
+                ? std::clamp(ai_custom_h_, std::max(AI_MIN_H, tBarH + hdrH + auxH + 72), std::max(280, workH - 16))
+                : std::clamp((workH * std::clamp(config->chat_max_height_pct, 35, 80)) / 100 + tBarH + hdrH + 22,
+                             260, std::max(280, workH - 24));
+            int maxBodyH = std::max(64, maxWindowH - tBarH - hdrH - auxH - clipBarH - 22);
 
-            float contentW = std::max(160.0f, (float)config->win_width - (float)(padOuter() * 2 + 24));
+            float contentW = std::max(160.0f, (float)activeWinW() - (float)(padOuter() * 2 + 24));
             float baseFontPx = std::max(12.0f, (float)config->font_size - 2.0f);
 
             HDC hdc = GetDC(hwnd);
@@ -2271,7 +2778,7 @@ private:
             }
 
             float contentH = std::max(44.0f, md_layout.total_height);
-            int viewH = std::clamp((int)std::ceil(contentH), 64, maxBodyH);
+            int viewH = useCustomAiH ? maxBodyH : std::clamp((int)std::ceil(contentH), 64, maxBodyH);
 
             answer_content_h = contentH;
             answer_max_scroll = std::max(0.0f, contentH - (float)viewH);
@@ -2291,14 +2798,14 @@ private:
                 if (!config->animations || !config->anim_scroll) answer_scroll = target_scroll;
             }
 
-            int desiredH = hdrH + auxH + clipBarH + viewH + 22;
+            int desiredH = tBarH + hdrH + auxH + clipBarH + viewH + 22;
             if (menu_open && !menu_items.empty()) {
                 int menuH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * curMenuItemH() + 10;
-                desiredH = std::max(desiredH, hdrH + menuH + 14);
+                desiredH = std::max(desiredH, tBarH + hdrH + menuH + 14);
             }
-            desiredH = std::min(desiredH, std::max(280, workH - 24));
+            desiredH = std::min(desiredH, std::max(280, workH - 16));
             target_height = (float)desiredH;
-            if (!config->animations || !config->anim_height) {
+            if (!config->animations || !config->anim_height || resize_corner_ != ResizeCorner::None) {
                 current_height = target_height;
             } else if (std::abs(current_height - target_height) > 0.6f) {
                 ensureAnimTimer();
@@ -2306,7 +2813,7 @@ private:
             return;
         }
 
-        int h = hdrH + auxH;
+        int h = tBarH + hdrH + auxH;
         bool dockVis = isQuickDockVisible();
         if (dockVis) h += DOCK_H + 8;
 
@@ -2314,7 +2821,7 @@ private:
             clampListScroll();
             int vis = visibleListCount();
             int endIdx = std::min<int>((int)results.size(), list_scroll_top_ + vis);
-            h += no_focus_cb_mode_ ? 20 : (dockVis ? 6 : 14);
+            h += no_focus_cb_mode_ ? 16 : (dockVis ? 6 : 14);
             bool grouped = !no_focus_cb_mode_ && (config->categorize_results || isRecentChatsMode());
             int step = effectiveRowStep();
             std::wstring lastCat;
@@ -2327,13 +2834,19 @@ private:
             }
             if (!no_focus_cb_mode_) h += 10;
         } else if (no_focus_cb_mode_) {
-            h = 60;
+            h = tBarH + 54;
         }
 
         if (menu_open && !menu_items.empty()) {
             int menuH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * curMenuItemH() + 10;
-            int minH = hdrH + menuH + 14;
+            int minH = tBarH + hdrH + menuH + 14;
             if (h < minH) h = minH;
+        }
+
+        if (role_ == WindowRole::Ai && ai_custom_h_ > 0) {
+            RECT wa = getActiveWorkArea();
+            int workH = wa.bottom - wa.top;
+            h = std::clamp(ai_custom_h_, std::max(AI_MIN_H, tBarH + hdrH + auxH + 40), std::max(280, workH - 16));
         }
 
         target_height = (float)std::max(48, h);
@@ -2460,7 +2973,7 @@ private:
 
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
             auto fn = results[selected_idx].on_execute;
-            bool keepOpen = results[selected_idx].keep_open;
+            bool keepOpen = results[selected_idx].keep_open || (role_ == WindowRole::Clipboard && user_dragged_);
             if (!active_chip.has_value() && !results[selected_idx].id.empty()) {
                 config->recordUsage(input_text, results[selected_idx].id);
                 config->save();
@@ -2470,7 +2983,12 @@ private:
         }
     }
 
+public:
     void openSettingsDirectly() {
+        if (role_ != WindowRole::Palette && on_open_settings) {
+            on_open_settings();
+            return;
+        }
         exitNoFocusClipboardMode(true);
         cancelPendingQuery();
         preserved_chat_ = false;
@@ -2488,6 +3006,7 @@ private:
         input_text = L"settings";
         caret_pos = sel_anchor = input_text.size();
         active_chip.reset();
+        direct_chip_mode_ = false;
         updateQuery();
         for (size_t i = 0; i < results.size(); ++i) {
             if (results[i].id == L"internal:settings_gui") {
@@ -2497,7 +3016,8 @@ private:
             }
         }
     }
-static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+private:
+    static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
         QpMarkdown::addRoundedPath(path, x, y, w, h, r);
     }
 
@@ -2634,6 +3154,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
 
         int pad = padOuter();
+        int tBarH = topBarH();
         int hdrH = effectiveHeaderH();
         int aBarH = attachBarHeight();
         int qBarH = quoteBarHeight();
@@ -2644,6 +3165,13 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         std::vector<CatHeader> catHeaders;
         computeLayoutMetrics(h, hdrTopY, dockY, rowYs, catHeaders);
 
+        drag_bar_rc_ = { 0, 0, 0, 0 };
+        if (hasDragBar()) {
+            int dHitW = std::min(w - 48, 96);
+            int dHitX = (w - dHitW) / 2;
+            drag_bar_rc_ = { dHitX, 0, dHitX + dHitW, DRAG_BAR_STRIP_H + 2 };
+        }
+
         clip_back_rc_ = { 0, 0, 0, 0 };
         clip_copy_rc_ = { 0, 0, 0, 0 };
         clip_paste_rc_ = { 0, 0, 0, 0 };
@@ -2651,9 +3179,9 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         RECT chatClipRc{ 0, 0, 0, 0 };
         if (isAns) {
             int clipX = pad + 8;
-            int clipY = (isInputAtBottom() ? 12 : (hdrH + auxH + 10)) + clipBarH;
+            int clipY = (isInputAtBottom() ? (tBarH + 10) : (tBarH + hdrH + auxH + 10)) + clipBarH;
             int clipW = std::max(140, w - (pad * 2 + 24));
-            int clipH = std::max(24, h - hdrH - auxH - clipBarH - 22);
+            int clipH = std::max(24, h - tBarH - hdrH - auxH - clipBarH - 22);
             chatClipRc = { clipX, clipY, clipX + clipW, clipY + clipH };
             last_chat_clip_rc = chatClipRc;
 
@@ -2736,12 +3264,12 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             toolbarCenterY = (float)hdrTopY + (float)aiTextAreaH + (float)AI_TOOLBAR_H * 0.5f + 2.0f;
             if (hasChip) {
-                chipX = (float)(pad + 8);
+                chipX = (float)std::max(pad + 8, role_ == WindowRole::Ai ? 16 : 8);
                 chipW = std::round(measureGdiTextW(win_buf_dc, gdi_fonts_.chip, active_chip->label)) + 18.0f;
                 chipY = toolbarCenterY - chipH * 0.5f;
             }
 
-            float rightAnchor = (float)w - (float)(pad + 6);
+            float rightAnchor = (float)w - (float)std::max(pad + 6, role_ == WindowRole::Ai ? 18 : 6);
             // Primary Send / Stop button anchored at far right of the composer toolbar
             action_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
                                (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
@@ -2965,15 +3493,15 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             mH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * mItemH + 10;
             if (ai_picker_menu_ && model_pill_rc_.right > model_pill_rc_.left) {
                 mX = std::clamp((int)model_pill_rc_.right - mW, pad, std::max(pad, w - mW - pad));
-                mY = isInputAtBottom() ? (hdrTopY - mH - 6) : (hdrH + 6);
+                mY = isInputAtBottom() ? (hdrTopY - mH - 6) : (tBarH + hdrH + 6);
             } else {
                 mX = w - mW - pad - 4;
-                mY = isInputAtBottom() ? std::max(8, hdrTopY - mH - 8) : (hdrH + 8);
+                mY = isInputAtBottom() ? std::max(tBarH + 4, hdrTopY - mH - 8) : (tBarH + hdrH + 8);
                 for (const auto& rr : row_rects) {
                     if (rr.result_idx == selected_idx) { mY = rr.rc.top; break; }
                 }
             }
-            mY = std::clamp(mY, 8, std::max(8, h - mH - 8));
+            mY = std::clamp(mY, tBarH + 4, std::max(tBarH + 4, h - mH - 8));
             menu_box = { mX, mY, mX + mW, mY + mH };
         }
 
@@ -3186,7 +3714,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // Attached Images Strip (up to 5 thumbnails in ? mode)
             if (aBarH > 0) {
-                float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(hdrH + 4);
+                float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(tBarH + hdrH + 4);
                 float ax = (float)(pad + 8);
                 constexpr float kThumb = 42.0f;
                 constexpr float kGap = 8.0f;
@@ -3230,7 +3758,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // Dismissible Quoted Reference Bar background
             if (qBarH > 0) {
-                float qy = isInputAtBottom() ? (float)(hdrTopY - aBarH - qBarH + 2) : (float)(hdrH + aBarH + 2);
+                float qy = isInputAtBottom() ? (float)(hdrTopY - aBarH - qBarH + 2) : (float)(tBarH + hdrH + aBarH + 2);
                 float qx = (float)(pad + 6);
                 float qw = std::max(100.0f, (float)(w - (pad + 6) * 2));
                 float qh = (float)(qBarH - 6);
@@ -3255,7 +3783,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             // Divider between search box and body
             bool hasBody = isAns || dockVis || !results.empty();
             if (!hideHdr && hasBody && config->header_divider > 0) {
-                float divY = isInputAtBottom() ? (float)(hdrTopY - auxH) : (float)(hdrH + auxH);
+                float divY = isInputAtBottom() ? (float)(hdrTopY - auxH) : (float)(tBarH + hdrH + auxH);
                 float inset = (config->header_divider == 2) ? 0.0f : (float)(pad + 4);
                 Gdiplus::Pen divPen(Gdiplus::Color(isLight ? 26 : 24,
                     isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
@@ -3307,7 +3835,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // In-palette Clipboard Full-Text Viewer top action bar
             if (isAns && clip_viewer_open_) {
-                float barY = (float)(isInputAtBottom() ? 8 : (hdrH + auxH + 6));
+                float barY = (float)(isInputAtBottom() ? (tBarH + 6) : (tBarH + hdrH + auxH + 6));
                 float btnH = 26.0f;
                 clip_back_rc_  = { pad + 4, (LONG)barY, pad + 78, (LONG)(barY + btnH) };
                 clip_paste_rc_ = { w - pad - 68, (LONG)barY, w - pad - 4, (LONG)(barY + btnH) };
@@ -3555,7 +4083,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // Attachment count badge on the right of the attachment strip
             if (aBarH > 0) {
-                float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(hdrH + 4);
+                float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(tBarH + hdrH + 4);
                 std::wstring badgeTxt = std::to_wstring(attached_ai_images_.size()) + L"/" + std::to_wstring(MAX_AI_IMAGES) + L" images";
                 drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, mutCol, badgeTxt,
                     (float)(w - pad - 96), ay, 88.0f, 42.0f, 2, true, false);
@@ -3563,7 +4091,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
             // Quote bar text
             if (qBarH > 0) {
-                float qy = isInputAtBottom() ? (float)(hdrTopY - aBarH - qBarH + 2) : (float)(hdrH + aBarH + 2);
+                float qy = isInputAtBottom() ? (float)(hdrTopY - aBarH - qBarH + 2) : (float)(tBarH + hdrH + aBarH + 2);
                 float qx = (float)(pad + 6);
                 float qw = std::max(100.0f, (float)(w - (pad + 6) * 2));
                 float qh = (float)(qBarH - 6);
@@ -3664,6 +4192,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             drawOuterBorder(g, w, h, rad, isLight, acR, acG, acB);
+            drawDragAndResizeChrome(g, w, h, isLight, mutCol, acR, acG, acB);
             return;
         }
 
@@ -3766,7 +4295,64 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             drawOuterBorder(g, w, h, rad, isLight, acR, acG, acB);
+            drawDragAndResizeChrome(g, w, h, isLight, mutCol, acR, acG, acB);
         }
+    }
+
+    void drawDragAndResizeChrome(Gdiplus::Graphics& g, int w, int h, bool isLight, COLORREF mutCol, BYTE acR, BYTE acG, BYTE acB) const {
+        if (hasDragBar()) {
+            bool active = drag_bar_hover_ || drag_win_active_;
+            float barW = active ? 60.0f : 44.0f;
+            float barH = 4.0f;
+            float bx = ((float)w - barW) * 0.5f;
+            float by = 5.0f;
+            Gdiplus::GraphicsPath gp;
+            addRoundedRect(gp, bx, by, barW, barH, 2.0f);
+            Gdiplus::Color col = active
+                ? Gdiplus::Color(235, acR, acG, acB)
+                : (user_dragged_
+                    ? Gdiplus::Color(155, acR, acG, acB)
+                    : Gdiplus::Color(isLight ? 90 : 105, GetRValue(mutCol), GetGValue(mutCol), GetBValue(mutCol)));
+            Gdiplus::SolidBrush br(col);
+            g.FillPath(&br, &gp);
+        }
+        if (hasResizeCorners()) {
+            auto drawGrip = [&](bool isRight, bool isBottom, bool hot) {
+                Gdiplus::Color col = hot
+                    ? Gdiplus::Color(235, acR, acG, acB)
+                    : Gdiplus::Color(isLight ? 65 : 75, GetRValue(mutCol), GetGValue(mutCol), GetBValue(mutCol));
+                Gdiplus::Pen pen(col, hot ? 1.6f : 1.2f);
+                pen.SetStartCap(Gdiplus::LineCapRound);
+                pen.SetEndCap(Gdiplus::LineCapRound);
+                float sx = isRight ? (float)(w - 5) : 5.0f;
+                float sy = isBottom ? (float)(h - 5) : 5.0f;
+                float dirX = isRight ? -1.0f : 1.0f;
+                float dirY = isBottom ? -1.0f : 1.0f;
+                g.DrawLine(&pen, sx + dirX * 1.0f, sy + dirY * 6.0f, sx + dirX * 6.0f, sy + dirY * 1.0f);
+                g.DrawLine(&pen, sx + dirX * 5.0f, sy + dirY * 8.0f, sx + dirX * 8.0f, sy + dirY * 5.0f);
+            };
+            bool tlHot = (hover_corner_ == ResizeCorner::TopLeft     || resize_corner_ == ResizeCorner::TopLeft);
+            bool trHot = (hover_corner_ == ResizeCorner::TopRight    || resize_corner_ == ResizeCorner::TopRight);
+            bool blHot = (hover_corner_ == ResizeCorner::BottomLeft  || resize_corner_ == ResizeCorner::BottomLeft);
+            bool brHot = (hover_corner_ == ResizeCorner::BottomRight || resize_corner_ == ResizeCorner::BottomRight);
+            // Always show subtle bottom corner grips; show top corner grips on hover/drag
+            if (tlHot) drawGrip(false, false, true);
+            if (trHot) drawGrip(true,  false, true);
+            drawGrip(false, true, blHot);
+            drawGrip(true,  true, brHot);
+        }
+    }
+
+    ResizeCorner hitTestResizeCorner(POINT pt) const {
+        if (!hasResizeCorners() || !hwnd) return ResizeCorner::None;
+        int w = activeWinW();
+        int h = std::max(48, (int)std::round(current_height));
+        const int cs = RESIZE_CORNER_SZ;
+        if (pt.x >= 0 && pt.x < cs && pt.y >= 0 && pt.y < cs) return ResizeCorner::TopLeft;
+        if (pt.x >= w - cs && pt.x <= w && pt.y >= 0 && pt.y < cs) return ResizeCorner::TopRight;
+        if (pt.x >= 0 && pt.x < cs && pt.y >= h - cs && pt.y <= h) return ResizeCorner::BottomLeft;
+        if (pt.x >= w - cs && pt.x <= w && pt.y >= h - cs && pt.y <= h) return ResizeCorner::BottomRight;
+        return ResizeCorner::None;
     }
 
     int hitTestRow(POINT pt) const {
@@ -3849,6 +4435,60 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
             }
             break;
 
+        case WM_WINDOWPOSCHANGING: {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+            if (pos && self->is_visible && !(pos->flags & SWP_NOZORDER)) {
+                if (pos->hwndInsertAfter != HWND_TOPMOST && !self->isOwnWindow(pos->hwndInsertAfter)) {
+                    pos->hwndInsertAfter = HWND_TOPMOST;
+                }
+            }
+            break;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            if (self->is_visible && self->has_custom_pos_) {
+                int w = self->activeWinW();
+                int ch = std::max(48, (int)std::round(self->current_height));
+                clampRectInsideMonitor(self->custom_pos_x_, self->custom_pos_y_, w, ch,
+                    self->role_ == WindowRole::Clipboard && !self->user_dragged_);
+                self->presentLayered();
+                self->ensureTopmost();
+            }
+            return 0;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                ResizeCorner rc = (self->resize_corner_ != ResizeCorner::None)
+                    ? self->resize_corner_ : self->hitTestResizeCorner(pt);
+                if (rc == ResizeCorner::TopLeft || rc == ResizeCorner::BottomRight) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+                    return TRUE;
+                }
+                if (rc == ResizeCorner::TopRight || rc == ResizeCorner::BottomLeft) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZENESW));
+                    return TRUE;
+                }
+                if (self->drag_win_active_ || (self->hasDragBar() && PtInRect(&self->drag_bar_rc_, pt))) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (self->drag_win_active_ || self->resize_corner_ != ResizeCorner::None) {
+                self->drag_win_active_ = false;
+                self->resize_corner_ = ResizeCorner::None;
+                self->presentLayered();
+            }
+            return 0;
+        }
+
         case WM_REBIND_HOTKEY:
             if (HWND host = FindWindowW(L"QuickPaletteHostClass", nullptr)) {
                 PostMessageW(host, WM_REBIND_HOTKEY, wp, lp);
@@ -3891,7 +4531,7 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 GetCursorPos(&pt);
                 ScreenToClient(h, &pt);
                 if (PtInRect(&self->input_box_rc_, pt)) {
-                    float availW = std::max(140.0f, (float)self->config->win_width - (float)(self->padOuter() * 2 + 24));
+                    float availW = std::max(140.0f, (float)self->activeWinW() - (float)(self->padOuter() * 2 + 24));
                     int totalLines = (int)self->wrapInputLines(self->input_text, availW).size();
                     int maxSc = std::max(0, totalLines - AI_INPUT_VISIBLE_LINES);
                     if (maxSc > 0) {
@@ -4363,8 +5003,16 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                     self->attached_ai_images_.pop_back();
                     self->recalcTargetHeight();
                     self->updateQuery();
+                } else if (self->role_ == WindowRole::Ai) {
+                    // Standalone AI window: Backspace on empty box does nothing (never goes back to Palette)
+                    return 0;
+                } else if (self->direct_chip_mode_ && self->active_chip.has_value() && !self->rename_mode) {
+                    // Opened directly via shortcut (e.g. Win+F): Backspace on empty box hides window
+                    self->hide(false);
                 } else if (self->active_chip.has_value() && !self->rename_mode) {
+                    // Opened via Palette bang (e.g. f + Space): Backspace returns to normal Palette
                     self->active_chip.reset();
+                    self->direct_chip_mode_ = false;
                     self->preserved_chat_ = false;
                     self->copied_code_snippet.clear();
                     self->clearChatSelection();
@@ -4377,7 +5025,8 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                         self->target_scroll = 0.0f;
                         self->answer_max_scroll = 0.0f;
                     }
-                    if (self->plugins) {
+                    // Guard so backing out of a Palette chip never wipes an active chat inside g_aiWin
+                    if (self->plugins && self->role_ == WindowRole::Ai) {
                         for (auto& p : *self->plugins) p->onPaletteHide();
                     }
                     self->updateQuery();
@@ -4403,6 +5052,25 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
 
         case WM_LBUTTONDOWN: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (!self->menu_open && self->hasResizeCorners()) {
+                ResizeCorner corner = self->hitTestResizeCorner(pt);
+                if (corner != ResizeCorner::None) {
+                    self->resize_corner_ = corner;
+                    GetCursorPos(&self->resize_start_cursor_);
+                    GetWindowRect(h, &self->resize_start_rect_);
+                    SetCapture(h);
+                    self->presentLayered();
+                    return 0;
+                }
+            }
+            if (!self->menu_open && self->hasDragBar() && PtInRect(&self->drag_bar_rc_, pt)) {
+                self->drag_win_active_ = true;
+                GetCursorPos(&self->drag_win_start_cursor_);
+                GetWindowRect(h, &self->drag_win_start_rect_);
+                SetCapture(h);
+                self->presentLayered();
+                return 0;
+            }
             if (self->menu_open) {
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0) {
@@ -4529,7 +5197,11 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
                 }
                 if (PtInRect(&self->clip_paste_rc_, pt)) {
                     auto fn = self->clip_viewer_paste_fn_;
-                    self->hide(false);
+                    if (self->role_ == WindowRole::Clipboard && self->user_dragged_) {
+                        self->closeClipViewer();
+                    } else {
+                        self->hide(false);
+                    }
                     if (fn) fn();
                     return 0;
                 }
@@ -4595,6 +5267,75 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
         case WM_MOUSEMOVE: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (self->drag_win_active_) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                int dx = cur.x - self->drag_win_start_cursor_.x;
+                int dy = cur.y - self->drag_win_start_cursor_.y;
+                if (std::abs(dx) >= 2 || std::abs(dy) >= 2) {
+                    self->user_dragged_ = true;
+                    self->has_custom_pos_ = true;
+                }
+                int nx = self->drag_win_start_rect_.left + dx;
+                int ny = self->drag_win_start_rect_.top + dy;
+                int ww = self->drag_win_start_rect_.right - self->drag_win_start_rect_.left;
+                int wh = self->drag_win_start_rect_.bottom - self->drag_win_start_rect_.top;
+                clampRectInsideMonitor(nx, ny, ww, wh, false);
+                self->custom_pos_x_ = nx;
+                self->custom_pos_y_ = ny;
+                SetWindowPos(h, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                return 0;
+            }
+            if (self->resize_corner_ != ResizeCorner::None) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                int dx = cur.x - self->resize_start_cursor_.x;
+                int dy = cur.y - self->resize_start_cursor_.y;
+                RECT wa = getWorkAreaForPoint(cur);
+                int maxW = std::max(AI_MIN_W, static_cast<int>(wa.right - wa.left) - 16);
+                int minH = std::max(AI_MIN_H, self->topBarH() + self->effectiveHeaderH() + self->attachBarHeight() + self->quoteBarHeight() + 64);
+                int maxH = std::max(minH, static_cast<int>(wa.bottom - wa.top) - 16);
+
+                int l = self->resize_start_rect_.left;
+                int t = self->resize_start_rect_.top;
+                int r = self->resize_start_rect_.right;
+                int b = self->resize_start_rect_.bottom;
+
+                if (self->resize_corner_ == ResizeCorner::TopLeft || self->resize_corner_ == ResizeCorner::BottomLeft) {
+                    l = std::clamp(l + dx, r - maxW, r - AI_MIN_W);
+                } else {
+                    r = std::clamp(r + dx, l + AI_MIN_W, l + maxW);
+                }
+                if (self->resize_corner_ == ResizeCorner::TopLeft || self->resize_corner_ == ResizeCorner::TopRight) {
+                    t = std::clamp(t + dy, b - maxH, b - minH);
+                } else {
+                    b = std::clamp(b + dy, t + minH, t + maxH);
+                }
+
+                int newW = r - l;
+                int newH = b - t;
+                if (newW != self->ai_custom_w_ || newH != self->ai_custom_h_ || l != self->custom_pos_x_ || t != self->custom_pos_y_) {
+                    self->user_dragged_ = true;
+                    self->has_custom_pos_ = true;
+                    self->custom_pos_x_ = l;
+                    self->custom_pos_y_ = t;
+                    self->ai_custom_w_ = newW;
+                    self->ai_custom_h_ = newH;
+                    self->current_height = self->target_height = static_cast<float>(newH);
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                }
+                return 0;
+            }
+            if (self->hasDragBar() || self->hasResizeCorners()) {
+                bool newDragHover = self->hasDragBar() && !self->menu_open && PtInRect(&self->drag_bar_rc_, pt);
+                ResizeCorner newCornerHover = self->hasResizeCorners() && !self->menu_open ? self->hitTestResizeCorner(pt) : ResizeCorner::None;
+                if (newDragHover != self->drag_bar_hover_ || newCornerHover != self->hover_corner_) {
+                    self->drag_bar_hover_ = newDragHover;
+                    self->hover_corner_ = newCornerHover;
+                    self->presentLayered();
+                }
+            }
             if (self->dragging_list_scrollbar_) {
                 self->scrollListFromTrackY(pt.y);
                 return 0;
@@ -4639,6 +5380,22 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
         case WM_LBUTTONUP: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (self->drag_win_active_) {
+                self->drag_win_active_ = false;
+                ReleaseCapture();
+                self->presentLayered();
+                self->ensureTopmost();
+                self->notifyHostSyncHooks();
+                return 0;
+            }
+            if (self->resize_corner_ != ResizeCorner::None) {
+                self->resize_corner_ = ResizeCorner::None;
+                ReleaseCapture();
+                self->presentLayered();
+                self->ensureTopmost();
+                self->notifyHostSyncHooks();
+                return 0;
+            }
             if (self->dragging_list_scrollbar_) {
                 self->dragging_list_scrollbar_ = false;
                 if (!self->no_focus_cb_mode_) ReleaseCapture();
@@ -4685,7 +5442,14 @@ static void addRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float 
         }
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && self->is_visible && !self->no_focus_cb_mode_) {
-                self->hide(self->isChatMode() && self->isAnswerOpen());
+                HWND newFg = reinterpret_cast<HWND>(lp);
+                bool toOwnOrSettings = self->isOwnOrSettingsWindow(newFg);
+                if (!toOwnOrSettings && !self->user_dragged_ && !self->drag_win_active_ &&
+                    self->resize_corner_ == ResizeCorner::None) {
+                    self->hide(self->role_ == WindowRole::Ai && self->isAnswerOpen());
+                }
+            } else if (LOWORD(wp) != WA_INACTIVE && self->is_visible) {
+                self->ensureTopmost();
             }
             return 0;
         }
