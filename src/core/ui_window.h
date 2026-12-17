@@ -148,6 +148,7 @@ public:
     std::vector<std::wstring> attached_ai_images_;
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
+    RECT ai_back_btn_rc_{};
     RECT attach_btn_rc_{};
     RECT retry_btn_rc_{};
     RECT action_btn_rc_{};
@@ -1052,7 +1053,7 @@ public:
             if (!results.empty()) {
                 int stepAmt = (vk == VK_PRIOR || vk == VK_NEXT) ? std::max(1, maxVisibleListRows() - 1) : 1;
                 int dir = (vk == VK_UP || vk == VK_PRIOR) ? -stepAmt : stepAmt;
-                if (isInputAtBottom() && vk != VK_TAB) dir = -dir;
+                if (isListBottomUp() && vk != VK_TAB) dir = -dir;
                 int n = (int)results.size();
                 if (stepAmt == 1) {
                     selected_idx = (selected_idx + dir + n) % n;
@@ -1207,8 +1208,8 @@ public:
                 return a.score > b.score;
             });
 
-            bool isCbList = (active_chip.has_value() && active_chip->trigger == L"cb") || no_focus_cb_mode_;
-            if (!isCbList && (int)results.size() > config->max_results)
+            bool isScrollableList = (active_chip.has_value() && (active_chip->trigger == L"cb" || active_chip->trigger == L"?")) || no_focus_cb_mode_;
+            if (!isScrollableList && (int)results.size() > config->max_results)
                 results.resize(config->max_results);
 
             if (!input_text.empty() && !results.empty()) {
@@ -1525,6 +1526,40 @@ public:
         if (!config) return false;
         if (isChatMode()) return config->ai_input_pos == 1;
         return config->search_box_pos == 1;
+    }
+
+    // Clipboard always lists newest at the top and older items downward
+    bool isListBottomUp() const {
+        if (no_focus_cb_mode_ || role_ == WindowRole::Clipboard) return false;
+        return isInputAtBottom();
+    }
+
+    void returnToRecentChats() {
+        if (!isChatMode() || !isAnswerOpen()) return;
+        menu_open = false;
+        ai_picker_menu_ = false;
+        preserved_chat_ = false;
+        copied_code_snippet.clear();
+        clearChatSelection();
+        quoted_ref_text_.clear();
+        attached_ai_images_.clear();
+        input_text.clear();
+        caret_pos = sel_anchor = 0;
+        input_scroll_line_ = 0;
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            user_scrolled_chat_ = false;
+        }
+        if (plugins && role_ == WindowRole::Ai) {
+            for (auto& p : *plugins) p->onPaletteHide();
+        }
+        updateQuery();
     }
 
     bool isQuickDockVisible() const {
@@ -1939,6 +1974,18 @@ private:
             int fit = std::max(3, availH / step);
             return std::min(base, fit);
         }
+        if (role_ == WindowRole::Ai && !isAnswerOpen()) {
+            RECT wa = getActiveWorkArea();
+            int workH = static_cast<int>(wa.bottom - wa.top);
+            int maxWinH = (ai_custom_h_ > 0)
+                ? std::clamp(ai_custom_h_, AI_MIN_H, std::max(280, workH - 16))
+                : std::min(workH - 36, std::max(280, (workH * std::clamp(config->chat_max_height_pct, 35, 80)) / 100));
+            int overhead = topBarH() + effectiveHeaderH() + attachBarHeight() + quoteBarHeight() + RECENT_HDR_H + 28;
+            int availH = std::max(60, maxWinH - overhead);
+            int step = std::max(30, effectiveRowStep());
+            int fit = std::max(2, availH / step);
+            return std::min(base, fit);
+        }
         return base;
     }
 
@@ -1974,7 +2021,7 @@ private:
         int maxTop = std::max(0, (int)results.size() - vis);
         int linesPerNotch = 2;
         int steps = (delta > 0) ? -linesPerNotch : linesPerNotch;
-        if (isInputAtBottom()) steps = -steps;
+        if (isListBottomUp()) steps = -steps;
         int newTop = std::clamp(list_scroll_top_ + steps, 0, maxTop);
         if (newTop != list_scroll_top_) {
             list_scroll_top_ = newTop;
@@ -1994,6 +2041,7 @@ private:
         int maxTop = std::max(0, (int)results.size() - vis);
         if (trackH <= 1 || maxTop <= 0) return;
         float ratio = std::clamp((float)(ptY - list_scroll_track_.top) / (float)trackH, 0.0f, 1.0f);
+        if (isListBottomUp()) ratio = 1.0f - ratio;
         int newTop = std::clamp((int)std::round(ratio * (float)maxTop), 0, maxTop);
         if (newTop != list_scroll_top_) {
             list_scroll_top_ = newTop;
@@ -2675,17 +2723,9 @@ private:
             outHdrTopY = tBarH;
             outDockY = 0.0f;
             float y = (float)tBarH + 6.0f;
-            if (bottomBox) {
-                float bottomCursor = (float)winH - 10.0f;
-                for (int i = topIdx; i < endIdx; ++i) {
-                    bottomCursor -= (float)step;
-                    outRowYs[i] = bottomCursor;
-                }
-            } else {
-                for (int i = topIdx; i < endIdx; ++i) {
-                    outRowYs[i] = y;
-                    y += (float)step;
-                }
+            for (int i = topIdx; i < endIdx; ++i) {
+                outRowYs[i] = y;
+                y += (float)step;
             }
             return;
         }
@@ -3233,6 +3273,7 @@ private:
         float chipX = cursorX, chipY = 0.0f, chipW = 0.0f, chipH = chatComposer ? 22.0f : 26.0f;
 
         gear_rect = { 0, 0, 0, 0 };
+        ai_back_btn_rc_ = { 0, 0, 0, 0 };
         attach_btn_rc_ = { 0, 0, 0, 0 };
         retry_btn_rc_ = { 0, 0, 0, 0 };
         action_btn_rc_ = { 0, 0, 0, 0 };
@@ -3263,8 +3304,20 @@ private:
             };
 
             toolbarCenterY = (float)hdrTopY + (float)aiTextAreaH + (float)AI_TOOLBAR_H * 0.5f + 2.0f;
+            float leftAnchor = (float)std::max(pad + 8, role_ == WindowRole::Ai ? 16 : 8);
+            if (isAns) {
+                float bkW = 24.0f;
+                float bkH = chipH;
+                ai_back_btn_rc_ = {
+                    static_cast<LONG>(leftAnchor),
+                    static_cast<LONG>(toolbarCenterY - bkH * 0.5f),
+                    static_cast<LONG>(leftAnchor + bkW),
+                    static_cast<LONG>(toolbarCenterY + bkH * 0.5f)
+                };
+                leftAnchor += bkW + 6.0f;
+            }
             if (hasChip) {
-                chipX = (float)std::max(pad + 8, role_ == WindowRole::Ai ? 16 : 8);
+                chipX = leftAnchor;
                 chipW = std::round(measureGdiTextW(win_buf_dc, gdi_fonts_.chip, active_chip->label)) + 18.0f;
                 chipY = toolbarCenterY - chipH * 0.5f;
             }
@@ -3541,6 +3594,28 @@ private:
                 }
 
                 if (chatComposer) {
+                    if (ai_back_btn_rc_.right > ai_back_btn_rc_.left) {
+                        float bx = (float)ai_back_btn_rc_.left;
+                        float by = (float)ai_back_btn_rc_.top;
+                        float bw = (float)(ai_back_btn_rc_.right - ai_back_btn_rc_.left);
+                        float bh = (float)(ai_back_btn_rc_.bottom - ai_back_btn_rc_.top);
+                        Gdiplus::GraphicsPath bkP;
+                        addRoundedRect(bkP, bx, by, bw, bh, 6.0f);
+                        Gdiplus::SolidBrush bkBg(Gdiplus::Color(22, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen bkBorder(Gdiplus::Color(40, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&bkBg, &bkP);
+                        g.DrawPath(&bkBorder, &bkP);
+
+                        float bCx = bx + bw * 0.5f;
+                        float bCy = by + bh * 0.5f;
+                        Gdiplus::Pen bkPen(QpMarkdown::toGdipColor(fgCol, 220), 1.65f);
+                        bkPen.SetStartCap(Gdiplus::LineCapRound);
+                        bkPen.SetEndCap(Gdiplus::LineCapRound);
+                        bkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                        g.DrawLine(&bkPen, bCx + 4.0f, bCy, bCx - 4.0f, bCy);
+                        g.DrawLine(&bkPen, bCx - 0.5f, bCy - 3.5f, bCx - 4.0f, bCy);
+                        g.DrawLine(&bkPen, bCx - 0.5f, bCy + 3.5f, bCx - 4.0f, bCy);
+                    }
                     bool full = ((int)attached_ai_images_.size() >= MAX_AI_IMAGES);
                     bool hasImgs = !attached_ai_images_.empty();
                     Gdiplus::Color icCol = full
@@ -3967,7 +4042,7 @@ private:
                     float maxTopF = std::max(1.0f, totalCnt - visCnt);
                     float thumbH = std::max(24.0f, trackH * (visCnt / totalCnt));
                     float ratio = std::clamp(static_cast<float>(visListStart) / maxTopF, 0.0f, 1.0f);
-                    if (isInputAtBottom()) ratio = 1.0f - ratio;
+                    if (isListBottomUp()) ratio = 1.0f - ratio;
                     float thumbY = trackY + ratio * (trackH - thumbH);
 
                     Gdiplus::SolidBrush thumbBr(Gdiplus::Color(dragging_list_scrollbar_ ? 225 : 135, pr, pg, pb));
@@ -4602,7 +4677,7 @@ private:
                     changed = true;
                 }
 
-                if (self->sel_pill_init && self->isInputAtBottom() && self->current_height != prevH) {
+                if (self->sel_pill_init && self->isListBottomUp() && self->current_height != prevH) {
                     self->sel_pill_y += (self->current_height - prevH);
                 }
 
@@ -4852,6 +4927,10 @@ private:
             }
 
             if (wp == VK_LEFT) {
+                if (alt && self->isChatMode() && ansOpen) {
+                    self->returnToRecentChats();
+                    return 0;
+                }
                 if (!shift && self->hasSelection()) {
                     self->caret_pos = self->sel_anchor = self->selStart();
                 } else if (self->caret_pos > 0) {
@@ -4931,7 +5010,7 @@ private:
                     if (!self->results.empty()) {
                         int stepAmt = (wp == VK_NEXT || wp == VK_PRIOR) ? std::max(1, self->maxVisibleListRows() - 1) : 1;
                         int dir = isDown ? stepAmt : -stepAmt;
-                        if (self->isInputAtBottom()) dir = -dir;
+                        if (self->isListBottomUp()) dir = -dir;
                         int n = (int)self->results.size();
                         if (stepAmt == 1) self->selected_idx = (self->selected_idx + dir + n) % n;
                         else self->selected_idx = std::clamp(self->selected_idx + dir, 0, n - 1);
@@ -5030,6 +5109,11 @@ private:
                         for (auto& p : *self->plugins) p->onPaletteHide();
                     }
                     self->updateQuery();
+                } else if (self->role_ == WindowRole::Palette && !self->rename_mode) {
+                    // Empty Palette search box: fresh Backspace tap closes the Palette
+                    if ((lp & (1 << 30)) == 0) {
+                        self->hide(false);
+                    }
                 }
                 return 0;
             }
@@ -5117,6 +5201,11 @@ private:
             }
             if (!self->attached_ai_images_.empty() && PtInRect(&self->attach_add_rc_, pt)) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && self->ai_back_btn_rc_.right > self->ai_back_btn_rc_.left &&
+                PtInRect(&self->ai_back_btn_rc_, pt)) {
+                self->returnToRecentChats();
                 return 0;
             }
             if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->action_btn_rc_, pt)) {

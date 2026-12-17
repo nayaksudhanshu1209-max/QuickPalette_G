@@ -2419,7 +2419,7 @@ public:
             return;
         }
 
-        size_t limit = std::min<size_t>(snap.size(), 8);
+        size_t limit = std::min<size_t>(snap.size(), kMaxSavedSessions);
         for (size_t i = 0; i < limit; ++i) {
             const auto& sess = snap[i];
             std::wstring firstPrompt = L"Untitled Chat";
