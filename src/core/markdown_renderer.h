@@ -2597,7 +2597,7 @@ namespace QpMarkdown {
             if (txt.empty()) return;
             if (!segs.empty() && segs.back().syntax_role == role) {
                 segs.back().text += txt;
-                segs.back().w = measureFastW(hdc, fonts.code, segs.back(, &fonts).text);
+                segs.back().w = measureFastW(hdc, fonts.code, segs.back().text, &fonts);
                 curX = segs.back().x + segs.back().w;
                 return;
             }
@@ -4211,7 +4211,7 @@ struct DocumentLayout {
                                                 size_t ws = wi;
                                                 while (wi < visTxt.size() && visTxt[wi] != L' ') wi++;
                                                 if (wi > ws) {
-                                                    maxWordW = std::max(maxWordW, measureFastW(hdc, fonts.bold, visTxt.substr(ws, wi - ws, &fonts)));
+                                                    maxWordW = std::max(maxWordW, measureFastW(hdc, fonts.bold, visTxt.substr(ws, wi - ws), &fonts));
                                                 }
                                             }
                                             minCols[c] = std::clamp(maxWordW + 20.0f, 58.0f, std::min(108.0f, width / static_cast<float>(numCols) * 1.15f));
