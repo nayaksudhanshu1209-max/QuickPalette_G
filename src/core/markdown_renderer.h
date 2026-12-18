@@ -1652,20 +1652,70 @@ namespace QpMarkdown {
         }
     }
 
-    inline bool looksLikeInlineMath(const std::wstring& content) {
-        if (content.empty()) return false;
-        if (content.front() == L' ' || content.back() == L' ') return false;
-        bool allMoney = true;
-        for (wchar_t c : content) {
-            if (!iswdigit(c) && c != L'.' && c != L',' && c != L'k' && c != L'K' && c != L'M' && c != L'B') {
-                allMoney = false;
-                break;
+    inline bool looksLikeInlineMath(const std::wstring& full, size_t openPos, size_t closePos) {
+        if (closePos <= openPos + 1 || closePos >= full.size()) return false;
+        // Reject currency pairs like "$5 and $10", "$5-$10", "$10/$20", "$5, $10" where closing '$' starts another price
+        if (closePos + 1 < full.size() && iswdigit(full[closePos + 1])) return false;
+        // Reject suffix currency like "5$ or 10$" where opening '$' immediately follows a digit
+        if (openPos > 0 && iswdigit(full[openPos - 1])) return false;
+
+        std::wstring raw = full.substr(openPos + 1, closePos - openPos - 1);
+        if (raw.empty()) return false;
+
+        bool leadSp  = (raw.front() == L' ' || raw.front() == L'\t');
+        bool trailSp = (raw.back()  == L' ' || raw.back()  == L'\t');
+        // Asymmetric trailing space (e.g. "$5 and $foo" or "$10, while $B$") is prose between unrelated '$' signs
+        if (trailSp && !leadSp) return false;
+        if (trailSp && closePos + 1 < full.size()) {
+            size_t k = closePos + 1;
+            while (k < full.size() && (full[k] == L' ' || full[k] == L'\t')) k++;
+            if (k < full.size() && iswdigit(full[k])) return false;
+        }
+
+        std::wstring trimmed = AppConfig::trim(raw);
+        if (trimmed.empty()) return false;
+
+        // Single token (no internal spaces): always math — covers $0$, $100$, $3.14$, $B$, $K$, $M$, $k$, $A$, $x$, $+20$, $-80$
+        if (trimmed.find(L' ') == std::wstring::npos && trimmed.find(L'\t') == std::wstring::npos) {
+            return true;
+        }
+
+        bool hasLatexCmd = (trimmed.find(L'\\') != std::wstring::npos);
+        if (!hasLatexCmd) {
+            // Sentence boundary inside $...$ without LaTeX commands indicates accidental pairing across prose
+            if (trimmed.find(L". ") != std::wstring::npos ||
+                trimmed.find(L"? ") != std::wstring::npos ||
+                trimmed.find(L"! ") != std::wstring::npos) {
+                return false;
             }
         }
-        if (allMoney) return false;
-        if (content.find_first_of(L"\\_^={}+*/()<>~") != std::wstring::npos) return true;
-        if (content.find(L' ') == std::wstring::npos) return true;
-        return false;
+
+        // Any math operator, delimiter, command, or non-ASCII math/Greek symbol
+        if (trimmed.find_first_of(L"\\_^={}+-*/()[]<>~|,;:'") != std::wstring::npos) return true;
+        for (wchar_t c : trimmed) {
+            if (c >= 0x00B0) return true; // Greek letters, arrows, ±, ×, ÷, °, ≤, ≥, −, etc.
+        }
+
+        // Short spaced expressions without operators (e.g. "$100 kJ$", "$2 mol$", "$A B$"):
+        // reject if it contains plain English prose connectors (e.g. "$ 5 and $ foo")
+        static const std::unordered_map<std::wstring, int> proseWords = {
+            {L"and",1},{L"or",1},{L"to",1},{L"for",1},{L"of",1},{L"the",1},{L"is",1},
+            {L"are",1},{L"was",1},{L"with",1},{L"from",1},{L"but",1},{L"than",1},{L"per",1},{L"each",1}
+        };
+        int wordCount = 0;
+        size_t pos = 0;
+        while (pos < trimmed.size()) {
+            while (pos < trimmed.size() && iswspace(trimmed[pos])) pos++;
+            size_t st = pos;
+            while (pos < trimmed.size() && !iswspace(trimmed[pos])) pos++;
+            if (pos > st) {
+                wordCount++;
+                std::wstring w = trimmed.substr(st, pos - st);
+                for (auto& ch : w) ch = static_cast<wchar_t>(towlower(ch));
+                if (proseWords.find(w) != proseWords.end()) return false;
+            }
+        }
+        return wordCount <= 4;
     }
 
     inline std::wstring decodeBasicHtmlEntities(const std::wstring& s) {
@@ -1801,8 +1851,8 @@ namespace QpMarkdown {
                         end++;
                     }
                     if (end < n && end > i + 1) {
-                        std::wstring mathBody = s.substr(i + 1, end - i - 1);
-                        if (looksLikeInlineMath(mathBody)) {
+                        if (looksLikeInlineMath(s, i, end)) {
+                            std::wstring mathBody = AppConfig::trim(s.substr(i + 1, end - i - 1));
                             parseLatexSpans(mathBody, bold, italic, script, out);
                             i = end + 1;
                             continue;
