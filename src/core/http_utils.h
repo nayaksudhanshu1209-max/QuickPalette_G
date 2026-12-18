@@ -9,9 +9,15 @@
 #include <unordered_map>
 #include <thread>
 #include <cmath>
+#include <cwctype>
 #include "config.h"
 
 namespace HttpUtils {
+
+    struct HttpsUrlParts {
+        std::wstring host;
+        std::wstring base_path; // Normalized path without trailing slash (e.g. "/api/v1", "/v1beta", or "")
+    };
 
     inline std::wstring sanitizeApiKey(const std::wstring& raw) {
         std::wstring clean;
@@ -24,6 +30,90 @@ namespace HttpUtils {
         return clean;
     }
 
+    // Parses and validates a cloud HTTPS Base URL (strictly HTTPS; rejects local http:// & loopback hosts)
+    inline bool parseHttpsUrl(const std::wstring& rawUrl, HttpsUrlParts& out, std::wstring* outErr = nullptr) {
+        out = HttpsUrlParts{};
+        std::wstring u = AppConfig::trim(rawUrl);
+        if (u.empty()) {
+            if (outErr) *outErr = L"Base URL is empty.";
+            return false;
+        }
+
+        std::wstring low = u;
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
+
+        if (low.rfind(L"http://", 0) == 0) {
+            if (outErr) *outErr = L"Only cloud HTTPS endpoints are supported (use https://...).";
+            return false;
+        }
+        if (low.rfind(L"https://", 0) == 0) {
+            u = u.substr(8);
+        } else if (u.find(L"://") != std::wstring::npos) {
+            if (outErr) *outErr = L"Unsupported URL scheme (use https://...).";
+            return false;
+        }
+
+        // Strip query/fragment if pasted accidentally
+        size_t qPos = u.find_first_of(L"?#");
+        if (qPos != std::wstring::npos) u = u.substr(0, qPos);
+
+        size_t slash = u.find(L'/');
+        std::wstring hostPart = (slash == std::wstring::npos) ? u : u.substr(0, slash);
+        std::wstring pathPart = (slash == std::wstring::npos) ? L"" : u.substr(slash);
+
+        // Strip optional :443 port suffix; reject non-standard custom/local ports
+        size_t colon = hostPart.find(L':');
+        if (colon != std::wstring::npos) {
+            std::wstring portStr = hostPart.substr(colon + 1);
+            if (portStr != L"443") {
+                if (outErr) *outErr = L"Only standard HTTPS port 443 cloud endpoints are supported.";
+                return false;
+            }
+            hostPart = hostPart.substr(0, colon);
+        }
+
+        hostPart = AppConfig::trim(hostPart);
+        if (hostPart.empty() || hostPart.find(L' ') != std::wstring::npos) {
+            if (outErr) *outErr = L"Invalid hostname in Base URL.";
+            return false;
+        }
+
+        std::wstring hostLow = hostPart;
+        for (auto& c : hostLow) c = static_cast<wchar_t>(towlower(c));
+        if (hostLow == L"localhost" || hostLow == L"127.0.0.1" || hostLow == L"0.0.0.0" ||
+            hostLow == L"::1" || hostLow == L"[::1]" || hostLow.rfind(L"127.", 0) == 0) {
+            if (outErr) *outErr = L"Localhost endpoints are not supported; enter a cloud HTTPS provider URL.";
+            return false;
+        }
+
+        while (!pathPart.empty() && pathPart.back() == L'/') pathPart.pop_back();
+
+        // Gracefully strip accidentally pasted endpoint suffixes so both base URLs and full URLs work
+        std::wstring pathLow = pathPart;
+        for (auto& c : pathLow) c = static_cast<wchar_t>(towlower(c));
+        static const wchar_t* kTrailingSuffixes[] = { L"/chat/completions", L"/models" };
+        for (const wchar_t* suf : kTrailingSuffixes) {
+            size_t slen = wcslen(suf);
+            if (pathLow.size() >= slen && pathLow.compare(pathLow.size() - slen, slen, suf) == 0) {
+                pathPart.erase(pathPart.size() - slen);
+                while (!pathPart.empty() && pathPart.back() == L'/') pathPart.pop_back();
+                break;
+            }
+        }
+
+        out.host = hostPart;
+        out.base_path = pathPart;
+        return true;
+    }
+
+    inline std::wstring joinPath(const std::wstring& basePath, const std::wstring& suffix) {
+        std::wstring b = basePath;
+        while (!b.empty() && b.back() == L'/') b.pop_back();
+        if (suffix.empty()) return b.empty() ? L"/" : b;
+        if (suffix.front() == L'/') return b + suffix;
+        return b + L"/" + suffix;
+    }
+
     inline std::wstring describeWinHttpError(DWORD err, const wchar_t* stage) {
         if (err == 12007) return L"DNS failed (12007) - cannot resolve API host.";
         if (err == 12002) return L"Connection timed out (12002) at " + std::wstring(stage) + L".";
@@ -32,24 +122,7 @@ namespace HttpUtils {
         return L"Network error " + std::to_wstring(err) + L" at " + std::wstring(stage) + L".";
     }
 
-    // Live server-returned rate-limit headers (Groq sends these on every 200 and 429 response)
-    struct RateLimitHeaders {
-        int limit_requests = -1;     // x-ratelimit-limit-requests (RPD)
-        int remaining_requests = -1; // x-ratelimit-remaining-requests (RPD remaining)
-        int reset_requests_sec = -1; // x-ratelimit-reset-requests
-        int limit_tokens = -1;       // x-ratelimit-limit-tokens (TPM)
-        int remaining_tokens = -1;   // x-ratelimit-remaining-tokens (TPM remaining)
-        int reset_tokens_sec = -1;   // x-ratelimit-reset-tokens
-        int retry_after_sec = 0;     // retry-after (on 429)
-
-        bool any() const {
-            return limit_requests >= 0 || remaining_requests >= 0 ||
-                   limit_tokens >= 0 || remaining_tokens >= 0 || retry_after_sec > 0;
-        }
-    };
-
     namespace detail {
-        // Explicit WinHTTP option constants for compatibility across all Windows SDK / MinGW versions
         static constexpr DWORD kOptionRedirectPolicy      = 88;         // WINHTTP_OPTION_REDIRECT_POLICY
         static constexpr DWORD kRedirectPolicyNever       = 0;          // WINHTTP_OPTION_REDIRECT_POLICY_NEVER
         static constexpr DWORD kOptionDecompression       = 118;        // WINHTTP_OPTION_DECOMPRESSION
@@ -63,7 +136,6 @@ namespace HttpUtils {
         static constexpr DWORD kTls13                     = 0x00002000;
 
         inline void enableFastestHttpProtocol(HINTERNET handle) {
-            // Try HTTP/3 (QUIC) + HTTP/2 first; fall back to HTTP/2 on older Windows 10 builds
             DWORD proto = kProtoHttp2 | kProtoHttp3;
             if (!WinHttpSetOption(handle, kOptionEnableHttpProtocol, &proto, sizeof(proto))) {
                 proto = kProtoHttp2;
@@ -76,7 +148,7 @@ namespace HttpUtils {
             std::mutex mtx_;
             HINTERNET sessions_[2] = { nullptr, nullptr };
             std::unordered_map<std::wstring, HINTERNET> connects_[2];
-            std::atomic<int> preferredMode_{ 0 }; // 0 = direct (fast, avoids WPAD hangs), 1 = system auto-proxy
+            std::atomic<int> preferredMode_{ 0 };
 
             HINTERNET getSessionLocked(int mode) {
                 if (sessions_[mode]) return sessions_[mode];
@@ -89,25 +161,22 @@ namespace HttpUtils {
                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) return nullptr;
 
-                // Happy Eyeballs IPv4 fallback so broken IPv6 routes don't cause 12002 timeouts
                 BOOL fastFallback = TRUE;
                 WinHttpSetOption(hSession, kOptionIpv6FastFallback, &fastFallback, sizeof(fastFallback));
 
-                // Enforce TLS 1.3 + TLS 1.2 only (no legacy TLS 1.0/1.1)
-                DWORD prot = kTls12 | kTls13;
-                if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot))) {
-                    prot = kTls12;
-                    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+                DWORD secProtocols = kTls12 | kTls13;
+                if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProtocols, sizeof(secProtocols))) {
+                    secProtocols = kTls12;
+                    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProtocols, sizeof(secProtocols));
                 }
 
-                // Negotiate HTTP/3 (QUIC) + HTTP/2 with 15s keep-alive pings to preserve warm sockets
                 enableFastestHttpProtocol(hSession);
-                DWORD keepAliveMs = 15000;
-                WinHttpSetOption(hSession, kOptionHttp2KeepAlive, &keepAliveMs, sizeof(keepAliveMs));
 
-                // Never follow redirects automatically so API keys / Bearer tokens cannot leak or downgrade
-                DWORD redirectPolicy = kRedirectPolicyNever;
-                WinHttpSetOption(hSession, kOptionRedirectPolicy, &redirectPolicy, sizeof(redirectPolicy));
+                DWORD maxConns = 6;
+                WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
+
+                DWORD keepAliveMs = 30000;
+                WinHttpSetOption(hSession, kOptionHttp2KeepAlive, &keepAliveMs, sizeof(keepAliveMs));
 
                 sessions_[mode] = hSession;
                 return hSession;
@@ -115,31 +184,12 @@ namespace HttpUtils {
 
         public:
             static SessionPool& instance() {
-                static SessionPool pool;
-                return pool;
+                static SessionPool* inst = new SessionPool();
+                return *inst;
             }
 
-            ~SessionPool() {
-                std::lock_guard<std::mutex> lock(mtx_);
-                for (int m = 0; m < 2; ++m) {
-                    for (auto& kv : connects_[m]) {
-                        if (kv.second) WinHttpCloseHandle(kv.second);
-                    }
-                    connects_[m].clear();
-                    if (sessions_[m]) {
-                        WinHttpCloseHandle(sessions_[m]);
-                        sessions_[m] = nullptr;
-                    }
-                }
-            }
-
-            int preferredMode() const {
-                return preferredMode_.load(std::memory_order_relaxed);
-            }
-
-            void setPreferredMode(int mode) {
-                preferredMode_.store(mode, std::memory_order_relaxed);
-            }
+            int preferredMode() const { return preferredMode_.load(std::memory_order_relaxed); }
+            void setPreferredMode(int mode) { preferredMode_.store(mode, std::memory_order_relaxed); }
 
             HINTERNET getConnect(int mode, const std::wstring& host, DWORD& outErr, const wchar_t*& outStage) {
                 std::lock_guard<std::mutex> lock(mtx_);
@@ -149,8 +199,9 @@ namespace HttpUtils {
                     outStage = L"Open";
                     return nullptr;
                 }
-                auto it = connects_[mode].find(host);
-                if (it != connects_[mode].end() && it->second) {
+                auto& map = connects_[mode];
+                auto it = map.find(host);
+                if (it != map.end() && it->second) {
                     return it->second;
                 }
                 HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -159,79 +210,12 @@ namespace HttpUtils {
                     outStage = L"Connect";
                     return nullptr;
                 }
-                connects_[mode][host] = hConnect;
+                map[host] = hConnect;
                 return hConnect;
             }
         };
 
-        // Parses Go-style duration headers (e.g. "12s", "1m5s", "500ms", "3.5s") used by Groq rate-limit headers
-        inline int parseDurationSeconds(const std::wstring& val) {
-            if (val.empty()) return 0;
-            double totalSec = 0.0;
-            size_t i = 0;
-            while (i < val.size()) {
-                while (i < val.size() && (val[i] == L' ' || val[i] == L'\t')) ++i;
-                size_t numStart = i;
-                while (i < val.size() && ((val[i] >= L'0' && val[i] <= L'9') || val[i] == L'.')) ++i;
-                if (i == numStart) { ++i; continue; }
-                double num = _wtof(val.substr(numStart, i - numStart).c_str());
-                size_t unitStart = i;
-                while (i < val.size() && ((val[i] >= L'a' && val[i] <= L'z') || (val[i] >= L'A' && val[i] <= L'Z'))) ++i;
-                std::wstring unit = val.substr(unitStart, i - unitStart);
-                if (unit == L"ms") totalSec += num / 1000.0;
-                else if (unit == L"m") totalSec += num * 60.0;
-                else if (unit == L"h") totalSec += num * 3600.0;
-                else totalSec += num; // "s" or bare seconds
-            }
-            if (totalSec <= 0.0) return 0;
-            return static_cast<int>(std::ceil(totalSec));
-        }
-
-        inline std::wstring queryCustomHeader(HINTERNET hRequest, const wchar_t* headerName) {
-            wchar_t buf[128]{};
-            DWORD sz = sizeof(buf) - sizeof(wchar_t);
-            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CUSTOM, headerName, buf, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                return std::wstring(buf, sz / sizeof(wchar_t));
-            }
-            return L"";
-        }
-
-        inline int parseIntHeader(const std::wstring& s) {
-            std::wstring t = AppConfig::trim(s);
-            if (t.empty()) return -1;
-            bool anyDig = false;
-            int val = 0;
-            for (wchar_t c : t) {
-                if (c >= L'0' && c <= L'9') {
-                    anyDig = true;
-                    val = val * 10 + (c - L'0');
-                } else {
-                    break;
-                }
-            }
-            return anyDig ? val : -1;
-        }
-
-        inline void queryRateLimitHeaders(HINTERNET hRequest, RateLimitHeaders& out) {
-            out = RateLimitHeaders{};
-            out.limit_requests     = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-limit-requests"));
-            out.remaining_requests = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-remaining-requests"));
-            out.reset_requests_sec = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
-            out.limit_tokens       = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-limit-tokens"));
-            out.remaining_tokens   = parseIntHeader(queryCustomHeader(hRequest, L"x-ratelimit-remaining-tokens"));
-            out.reset_tokens_sec   = parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
-
-            DWORD retrySec = 0;
-            DWORD sz = sizeof(retrySec);
-            if (WinHttpQueryHeaders(hRequest,
-                    WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
-                    WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX) && retrySec > 0) {
-                out.retry_after_sec = static_cast<int>(retrySec);
-            }
-        }
-
-        inline int queryRetryAfterSeconds(HINTERNET hRequest, const RateLimitHeaders* rl = nullptr) {
-            if (rl && rl->retry_after_sec > 0) return rl->retry_after_sec;
+        inline int queryRetryAfterSeconds(HINTERNET hRequest) {
             DWORD retrySec = 0;
             DWORD sz = sizeof(retrySec);
             if (WinHttpQueryHeaders(hRequest,
@@ -239,10 +223,7 @@ namespace HttpUtils {
                     WINHTTP_HEADER_NAME_BY_INDEX, &retrySec, &sz, WINHTTP_NO_HEADER_INDEX) && retrySec > 0) {
                 return static_cast<int>(retrySec);
             }
-            int tokReset = rl ? rl->reset_tokens_sec : parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-tokens"));
-            int reqReset = rl ? rl->reset_requests_sec : parseDurationSeconds(queryCustomHeader(hRequest, L"x-ratelimit-reset-requests"));
-            if (tokReset > 0 && reqReset > 0) return (tokReset < reqReset) ? tokReset : reqReset;
-            return (tokReset > 0) ? tokReset : reqReset;
+            return 0;
         }
 
         inline bool executeHttpsInternal(const std::wstring& method,
@@ -257,8 +238,7 @@ namespace HttpUtils {
                                          DWORD& outStatus,
                                          int& outRetryAfterSec,
                                          std::wstring& outErr,
-                                         const std::atomic<bool>* cancelFlag = nullptr,
-                                         RateLimitHeaders* outRateHeaders = nullptr) {
+                                         const std::atomic<bool>* cancelFlag = nullptr) {
             std::wstring winHeaders;
             for (const auto& h : headersUtf8) {
                 winHeaders += AppConfig::fromUtf8(h) + L"\r\n";
@@ -272,7 +252,6 @@ namespace HttpUtils {
             auto& pool = SessionPool::instance();
             const int pref = pool.preferredMode();
             const int other = 1 - pref;
-            // Try preferred mode first, retry once on stale keep-alive reset, then try alternate proxy mode
             const int attemptModes[3] = { pref, pref, other };
 
             DWORD lastErr = 0;
@@ -284,12 +263,9 @@ namespace HttpUtils {
                     return false;
                 }
 
-                // Skip redundant same-mode retry unless the prior error was a stale/reset keep-alive socket
                 if (attempt == 1 && lastErr != 12030 && lastErr != 12152) {
                     continue;
                 }
-                // If TLS connection succeeded and upstream model timed out during response/stream read,
-                // don't double the wait by retrying the same stalled endpoint on the alternate proxy mode
                 if (attempt == 2 && lastErr == 12002 &&
                     (wcscmp(stage, L"ReceiveResponse") == 0 || wcscmp(stage, L"ReadData") == 0)) {
                     break;
@@ -312,7 +288,6 @@ namespace HttpUtils {
                 DWORD redirectPolicy = kRedirectPolicyNever;
                 WinHttpSetOption(hRequest, kOptionRedirectPolicy, &redirectPolicy, sizeof(redirectPolicy));
 
-                // Enable gzip/deflate for buffered responses; leave off for SSE so chunks flush immediately
                 if (enableCompression) {
                     DWORD decomp = kDecompFlagAll;
                     WinHttpSetOption(hRequest, kOptionDecompression, &decomp, sizeof(decomp));
@@ -341,13 +316,8 @@ namespace HttpUtils {
                     WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
 
-                    RateLimitHeaders rl{};
-                    if (outRateHeaders || outStatus == 429 || outStatus == 503) {
-                        queryRateLimitHeaders(hRequest, rl);
-                        if (outRateHeaders) *outRateHeaders = rl;
-                    }
                     if (outStatus == 429 || outStatus == 503) {
-                        outRetryAfterSec = queryRetryAfterSeconds(hRequest, &rl);
+                        outRetryAfterSec = queryRetryAfterSeconds(hRequest);
                     }
 
                     if (streamCallback && outStatus == 200) {
@@ -376,7 +346,7 @@ namespace HttpUtils {
                         DWORD read = 0;
                         while (WinHttpReadData(hRequest, buf, sizeof(buf), &read) && read > 0) {
                             outBody.append(buf, read);
-                            if (streamCallback && outBody.size() >= 65536) break; // Cap error body size
+                            if (streamCallback && outBody.size() >= 65536) break;
                         }
                         ok = true;
                     }
@@ -389,7 +359,6 @@ namespace HttpUtils {
                     return true;
                 }
                 if (streamedAnyBytes) {
-                    // Do not silently retry after partial tokens were already emitted
                     return true;
                 }
             }
@@ -399,7 +368,7 @@ namespace HttpUtils {
         }
     } // namespace detail
 
-    // Per-host background DNS + TCP/QUIC + TLS 1.3 connection pre-warmer (no API key sent, zero quota cost)
+    // Per-host background DNS + TCP/QUIC + TLS 1.3 connection pre-warmer (no API key sent)
     inline void prewarmHost(const std::wstring& host) {
         if (host.empty()) return;
         static std::mutex warmMtx;
@@ -427,7 +396,14 @@ namespace HttpUtils {
         }).detach();
     }
 
-    // Backwards-compatible buffered HTTPS request (now with HTTP/3+HTTP/2, pooling, gzip, TLS 1.3)
+    inline void prewarmUrl(const std::wstring& baseUrl) {
+        HttpsUrlParts parts;
+        if (parseHttpsUrl(baseUrl, parts)) {
+            prewarmHost(parts.host);
+        }
+    }
+
+    // Buffered HTTPS request (HTTP/3 + HTTP/2, pooling, gzip, TLS 1.3)
     inline bool httpsRequest(const std::wstring& method,
                              const std::wstring& host,
                              const std::wstring& path,
@@ -444,7 +420,7 @@ namespace HttpUtils {
         );
     }
 
-    // Streaming HTTPS request for SSE (Gemini & Groq) with instant chunk delivery
+    // Streaming HTTPS request for SSE with instant chunk delivery
     inline bool httpsStreamRequest(const std::wstring& method,
                                    const std::wstring& host,
                                    const std::wstring& path,
@@ -456,11 +432,10 @@ namespace HttpUtils {
                                    DWORD& outStatus,
                                    int& outRetryAfterSec,
                                    std::wstring& outErr,
-                                   const std::atomic<bool>* cancelFlag = nullptr,
-                                   RateLimitHeaders* outRateHeaders = nullptr) {
+                                   const std::atomic<bool>* cancelFlag = nullptr) {
         return detail::executeHttpsInternal(
             method, host, path, headersUtf8, bodyUtf8, receiveTimeoutSec,
-            false, onChunk, outErrorBody, outStatus, outRetryAfterSec, outErr, cancelFlag, outRateHeaders
+            false, onChunk, outErrorBody, outStatus, outRetryAfterSec, outErr, cancelFlag
         );
     }
 

@@ -2249,33 +2249,33 @@ private:
         if (fn) fn();
     }
 
-    std::wstring modelForProvider(int provider) const {
+    std::wstring modelForProvider(int providerIdx) const {
         if (!config) return L"";
-        auto enabled = AiModels::getEnabledModelsForProvider(provider, *config);
-        std::wstring saved = (provider == 1) ? config->groq_model
-                           : ((provider == 2) ? config->nvidia_model : config->gemini_model);
-        if (enabled.empty()) return config->hasApiKeyForProvider(provider) ? saved : L"";
+        const auto* p = config->getProvider(providerIdx);
+        if (!p || !p->isConfigured()) return L"";
+        auto enabled = AiModels::getEnabledModelsForProvider(providerIdx, *config);
+        if (enabled.empty()) return p->active_model;
         for (const auto& m : enabled) {
-            if (toLower(m) == toLower(saved)) return m;
+            if (toLower(m) == toLower(p->active_model)) return m;
         }
         return enabled.front();
     }
 
+    int activeAiProviderResolved() const {
+        if (!config || config->ai_providers.empty()) return -1;
+        int cur = config->clampProviderIdx(config->ai_provider);
+        if (!modelForProvider(cur).empty()) return cur;
+        auto mixed = AiModels::getAllEnabledMixedModels(*config);
+        return mixed.empty() ? cur : mixed.front().provider;
+    }
+
     std::wstring activeAiModel() const {
-        if (!config) return L"";
-        int cur = std::clamp(config->ai_provider, 0, 2);
+        if (!config || config->ai_providers.empty()) return L"";
+        int cur = config->clampProviderIdx(config->ai_provider);
         std::wstring m = modelForProvider(cur);
         if (!m.empty()) return m;
         auto mixed = AiModels::getAllEnabledMixedModels(*config);
         return mixed.empty() ? L"" : mixed.front().model;
-    }
-
-    int activeAiProviderResolved() const {
-        if (!config) return 0;
-        int cur = std::clamp(config->ai_provider, 0, 2);
-        if (!modelForProvider(cur).empty()) return cur;
-        auto mixed = AiModels::getAllEnabledMixedModels(*config);
-        return mixed.empty() ? cur : mixed.front().provider;
     }
 
     void refreshActiveAiTitle() {
@@ -2285,19 +2285,23 @@ private:
             answer_title.find(L"Streaming") == std::wstring::npos &&
             answer_title.find(L"Thinking") == std::wstring::npos &&
             answer_title.find(L"Switching") == std::wstring::npos) {
+            int pIdx = activeAiProviderResolved();
             answer_title = AiModels::formatModelPillLabel(
-                config->ai_provider, activeAiModel(), config->gemini_thinking_level
+                *config, pIdx, activeAiModel(), config->ai_thinking_level
             );
         }
     }
 
-    void applyAiSelection(int provider, const std::wstring& model, const std::wstring& level) {
+    void applyAiSelection(int providerIdx, const std::wstring& model, const std::wstring& level) {
         if (!config) return;
-        config->ai_provider = std::clamp(provider, 0, 2);
-        if (config->ai_provider == 1) config->groq_model = model;
-        else if (config->ai_provider == 2) config->nvidia_model = model;
-        else config->gemini_model = model;
-        config->gemini_thinking_level = AiModels::clampThinkingLevel(config->ai_provider, model, level);
+        int pIdx = config->clampProviderIdx(providerIdx);
+        if (pIdx < 0) return;
+        config->ai_provider = pIdx;
+        auto* prof = config->getProvider(pIdx);
+        if (prof) {
+            prof->active_model = model;
+            config->ai_thinking_level = AiModels::clampThinkingLevel(prof->format, model, level);
+        }
         config->save();
         refreshActiveAiTitle();
         menu_open = false;
@@ -2308,87 +2312,38 @@ private:
 
     void cycleAiThinkingLevel() {
         if (!config) return;
-        int prov = config->ai_provider;
+        int pIdx = activeAiProviderResolved();
+        const auto* prof = config->getProvider(pIdx);
+        if (!prof) return;
         std::wstring m = activeAiModel();
-        auto valid = AiModels::validThinkingLevels(prov, m);
+        auto valid = AiModels::validThinkingLevels(prof->format, m);
         if (valid.empty()) return;
-        std::wstring cur = AiModels::clampThinkingLevel(prov, m, config->gemini_thinking_level);
+        std::wstring cur = AiModels::clampThinkingLevel(prof->format, m, config->ai_thinking_level);
         size_t nextIdx = 0;
         for (size_t i = 0; i < valid.size(); ++i) {
             if (valid[i] == cur) { nextIdx = (i + 1) % valid.size(); break; }
         }
-        applyAiSelection(prov, m, valid[nextIdx]);
+        applyAiSelection(pIdx, m, valid[nextIdx]);
     }
 
     int curMenuItemH() const { return ai_picker_menu_ ? AI_MENU_ITEM_H : MENU_ITEM_H; }
     int curMenuW() const     { return ai_picker_menu_ ? AI_MENU_W : MENU_W; }
 
-    // Helper: builds unified short display name for mixed list (only adds provider tag if two providers share the exact same short name)
-    static std::wstring mixedModelDisplayName(const AiModels::ModelEntry& entry, const std::vector<AiModels::ModelEntry>& all) {
-        std::wstring base = AiModels::shortModelName(entry.provider, entry.model);
+    // Builds unified short display name for mixed list (only adds provider tag if two providers share the same short name)
+    std::wstring mixedModelDisplayName(const AiModels::ModelEntry& entry, const std::vector<AiModels::ModelEntry>& all) const {
+        std::wstring base = AiModels::shortModelName(entry.model);
         std::wstring lowBase = toLower(base);
         int dupCount = 0;
         for (const auto& other : all) {
-            if (toLower(AiModels::shortModelName(other.provider, other.model)) == lowBase) dupCount++;
+            if (toLower(AiModels::shortModelName(other.model)) == lowBase) dupCount++;
         }
-        if (dupCount > 1) {
-            base += L" (" + AiModels::providerShortTag(entry.provider) + L")";
+        if (dupCount > 1 && config) {
+            base += L" (" + AiModels::providerShortTag(*config, entry.provider) + L")";
         }
         return base;
     }
 
-    void openAiUsageStatsMenu() {
-        if (!config) return;
-        menu_items.clear();
-        menu_idx = 0;
-        menu_scroll_top_ = 0;
-        ai_picker_menu_ = true;
-
-        if (config->hasApiKeyForProvider(1)) {
-            auto groqFetched = AiModels::getEnabledModelsForProvider(1, *config);
-            size_t cap = std::min<size_t>(groqFetched.size(), 4);
-            for (size_t i = 0; i < cap; ++i) {
-                std::wstring m = groqFetched[i];
-                std::wstring line = L"  " + AiModels::RateLimitTracker::instance().formatModelStatusLine(m);
-                menu_items.push_back({ line, [this, m]() {
-                    applyAiSelection(1, m, config->gemini_thinking_level);
-                } });
-            }
-        }
-
-        if (config->hasApiKeyForProvider(2)) {
-            auto nq = AiModels::RateLimitTracker::instance().getNimSnapshot();
-            std::wstring nimLine = L"  NVIDIA NIM: " + std::to_wstring(nq.rpm_used) + L"/" +
-                std::to_wstring(nq.rpm_limit) + L"m (" + std::to_wstring(nq.rpd_used) + L" today)";
-            if (nq.is_rpm_limited) nimLine += L" [Wait " + AiModels::formatWaitDuration(nq.rpm_reset_sec) + L"]";
-            else if (nq.retry_wait_sec > 0) nimLine += L" [Wait " + AiModels::formatWaitDuration(nq.retry_wait_sec) + L"]";
-            menu_items.push_back({ nimLine, [this]() { openAiModelPickerMenu(); } });
-        }
-
-        auto all = AiModels::UsageTracker::instance().getAllSorted();
-        int shown = 0;
-        for (const auto& kv : all) {
-            if (shown >= 3) break;
-            std::wstring lbl = L"  " + AiModels::shortAnyModelName(kv.first) + L": " +
-                std::to_wstring(kv.second.prompts) + L"p / " +
-                std::to_wstring(kv.second.responses) + L"r";
-            menu_items.push_back({ lbl, [this]() { openAiUsageStatsMenu(); } });
-            shown++;
-        }
-
-        menu_items.push_back({ L"  Reset Quota & Stats", [this]() {
-            AiModels::UsageTracker::instance().clearAll(config);
-            AiModels::RateLimitTracker::instance().clearAll(config);
-            refreshActiveAiTitle();
-            openAiModelPickerMenu();
-        } });
-        menu_items.push_back({ L"< Back", [this]() { openAiModelPickerMenu(); } });
-        menu_open = !menu_items.empty();
-        recalcTargetHeight();
-        presentLayered();
-    }
-
-    // Unified mixed "Retry Last Prompt With..." model picker across all configured providers!
+    // Unified mixed "Retry Last Prompt With..." model picker across all configured user providers
     void openAiRetryModelMenu() {
         if (!config || !canRetryAiChat()) return;
         menu_items.clear();
@@ -2401,9 +2356,8 @@ private:
         auto mixed = AiModels::getAllEnabledMixedModels(*config);
 
         if (mixed.empty()) {
-            menu_items.push_back({ L"  No models fetched (Open Settings)", [this]() { openSettingsDirectly(); } });
+            menu_items.push_back({ L"  No models available (Open Settings)", [this]() { openSettingsDirectly(); } });
         } else {
-            // Put OTHER models first so retrying with a different model is 1 click / Enter away, current model at end
             std::vector<AiModels::ModelEntry> ordered;
             for (const auto& e : mixed) {
                 if (!(e.provider == curProv && toLower(e.model) == curModelLow)) ordered.push_back(e);
@@ -2429,7 +2383,7 @@ private:
         presentLayered();
     }
 
-    // Unified flat mixed model selector for ? search bar (all enabled fetched models mixed together + single thinking toggle!)
+    // Unified flat mixed model selector for ? search bar (all enabled models across user-added providers + thinking toggle)
     void openAiModelPickerMenu() {
         if (!config) return;
         menu_items.clear();
@@ -2438,21 +2392,24 @@ private:
         ai_picker_menu_ = true;
 
         int prov = activeAiProviderResolved();
+        const auto* activeProf = config->getProvider(prov);
         std::wstring curModel = activeAiModel();
         std::wstring curModelLow = toLower(curModel);
         auto mixed = AiModels::getAllEnabledMixedModels(*config);
 
-        // 1. Single-click Thinking toggle row (ONLY shown if the active model supports thinking!)
-        auto validThink = AiModels::validThinkingLevels(prov, curModel);
-        if (!validThink.empty()) {
-            std::wstring curLvl = AiModels::clampThinkingLevel(prov, curModel, config->gemini_thinking_level);
-            menu_items.push_back({
-                L"Think: " + AiModels::friendlyThinkingLabel(prov, curLvl) + L"  [cycle]",
-                [this]() {
-                    cycleAiThinkingLevel();
-                    openAiModelPickerMenu();
-                }
-            });
+        // 1. Single-click Thinking toggle row (only shown when active model supports thinking)
+        if (activeProf) {
+            auto validThink = AiModels::validThinkingLevels(activeProf->format, curModel);
+            if (!validThink.empty()) {
+                std::wstring curLvl = AiModels::clampThinkingLevel(activeProf->format, curModel, config->ai_thinking_level);
+                menu_items.push_back({
+                    L"Think: " + AiModels::friendlyThinkingLabel(curLvl) + L"  [cycle]",
+                    [this]() {
+                        cycleAiThinkingLevel();
+                        openAiModelPickerMenu();
+                    }
+                });
+            }
         }
 
         // 2. Quick Retry-with-other-model entry when a chat turn is open
@@ -2463,10 +2420,10 @@ private:
             });
         }
 
-        // 3. Flat mixed list of ALL enabled fetched models across all configured providers (no provider separation!)
+        // 3. Flat mixed list of ALL enabled models across all configured providers
         if (mixed.empty()) {
             menu_items.push_back({
-                L"No enabled models - Open Settings",
+                config->ai_providers.empty() ? L"Add an AI Provider in Settings..." : L"No enabled models - Open Settings...",
                 [this]() { openSettingsDirectly(); }
             });
         } else {
@@ -2477,35 +2434,15 @@ private:
                 int p = e.provider;
                 std::wstring m = e.model;
                 menu_items.push_back({ lbl, [this, p, m]() {
-                    applyAiSelection(p, m, config->gemini_thinking_level);
+                    applyAiSelection(p, m, config->ai_thinking_level);
                 }, active });
             }
         }
 
-        // 4. Compact Groq GPT-OSS tool toggles (only shown when active model supports them)
-        if (prov == 1 && AiModels::isGroqToolModel(curModel)) {
-            menu_items.push_back({
-                std::wstring(L"Web Search: ") + (config->groq_browser_search ? L"On" : L"Off"),
-                [this]() {
-                    config->groq_browser_search = !config->groq_browser_search;
-                    config->save();
-                    openAiModelPickerMenu();
-                }
-            });
-            menu_items.push_back({
-                std::wstring(L"Python Exec: ") + (config->groq_code_exec ? L"On" : L"Off"),
-                [this]() {
-                    config->groq_code_exec = !config->groq_code_exec;
-                    config->save();
-                    openAiModelPickerMenu();
-                }
-            });
-        }
-
-        // 5. Compact Quota / Stats row
+        // 4. Quick Manage Providers link at bottom
         menu_items.push_back({
-            L"Quota & Stats  >",
-            [this]() { openAiUsageStatsMenu(); }
+            L"Manage Providers & Models...",
+            [this]() { openSettingsDirectly(); }
         });
 
         menu_open = !menu_items.empty();
@@ -3356,11 +3293,12 @@ private:
                     pillText = tCopy;
                 } else if (config->chat_show_model) {
                     pillText = AiModels::formatModelPillLabel(
-                        activeAiProviderResolved(), activeAiModel(), config->gemini_thinking_level
+                        *config, activeAiProviderResolved(), activeAiModel(), config->ai_thinking_level
                     );
                 } else {
+                    const auto* ap = config->getProvider(activeAiProviderResolved());
                     pillText = AiModels::formatCompactModelLabel(
-                        activeAiProviderResolved(), activeAiModel(), config->gemini_thinking_level
+                        ap ? ap->format : 0, activeAiModel(), config->ai_thinking_level
                     );
                 }
                 float maxPillW = std::max(84.0f, rightAnchor - (chipX + chipW + 10.0f));

@@ -35,12 +35,23 @@ struct FrecencyEntry {
     long long last_used = 0;
 };
 
-struct ModelUsageEntry {
-    int prompts = 0;
-    int responses = 0;
-    long long last_used = 0;
-    int day_utc = 0;   // YYYYMMDD UTC date for daily RPD tracking
-    int day_reqs = 0;  // Requests sent on day_utc
+enum class AiApiFormat {
+    OpenAiCompat = 0, // Standard OpenAI-Compatible HTTPS (/models, /chat/completions, Bearer auth)
+    GeminiNative = 1  // Google Gemini Native HTTPS (/models, /models/{m}:streamGenerateContent?alt=sse)
+};
+
+struct AiProviderProfile {
+    std::wstring id;        // Stable unique lowercase ID used for config & per-provider disabled_models
+    std::wstring name;      // Display name (e.g. "OpenRouter", "Google Gemini", "Groq")
+    std::wstring base_url;  // Cloud HTTPS base URL (e.g. "https://openrouter.ai/api/v1")
+    int format = 0;         // 0 = OpenAI-Compatible, 1 = Gemini Native
+    std::wstring api_key;   // Decrypted in memory; stored DPAPI-encrypted in config.ini
+    std::wstring active_model;
+    std::vector<std::wstring> fetched_models;
+    std::vector<std::wstring> custom_models;
+
+    bool isGeminiNative() const { return format == 1; }
+    bool isConfigured() const { return !api_key.empty() && !base_url.empty(); }
 };
 
 struct ThemePreset {
@@ -69,20 +80,12 @@ struct AppConfig {
     bool anim_scroll = true;
     int max_results = 8;
 
-    // [AI]
-    int ai_provider = 0; // 0 = Gemini primary, 1 = Groq primary, 2 = NVIDIA NIM primary
+    // [AI] — Open user-configurable cloud provider interface
+    int ai_provider = 0; // Active index into ai_providers
     bool ai_auto_failover = true;
-    std::wstring gemini_api_key;
-    std::wstring gemini_model = L"gemini-4-hydrogen";
-    std::wstring gemini_thinking_level = L"low";
-    std::wstring gemini_image_model = L"gemini-2.5-flash-image";
-    std::wstring groq_api_key;
-    std::wstring groq_model = L"openai/gpt-oss-120b";
-    std::wstring nvidia_api_key;
-    std::wstring nvidia_model = L"meta/llama-3.3-70b-instruct";
-    bool groq_browser_search = false;
-    bool groq_code_exec = false;
-    std::wstring groq_reasoning_format = L"hidden"; // "hidden" or "parsed" 
+    std::wstring ai_thinking_level = L"low";
+    bool ai_show_thinking = false;
+    std::vector<AiProviderProfile> ai_providers;
     int ai_input_pos = 1;
     int chat_style = 0;
     bool chat_show_model = true;
@@ -168,40 +171,125 @@ struct AppConfig {
     // [Frecency]
     std::map<std::wstring, FrecencyEntry> frecency;
 
-    // [ModelUsage]
-    std::map<std::wstring, ModelUsageEntry> model_usage;
-
-    // [FetchedModels]  (strictly per-provider live fetched model caches persisted across restarts)
-    std::vector<std::wstring> fetched_gemini_models;
-    std::vector<std::wstring> fetched_groq_models;
-    std::vector<std::wstring> fetched_nvidia_models;
-
-    // [DisabledModels]  (canonical lowercase keys: "gemini|<id>", "groq|<id>", "nvidia|<id>")
+    // [DisabledModels] (canonical lowercase keys: "<provider_id>|<model_id>")
     std::set<std::wstring> disabled_models;
 
-    bool hasApiKeyForProvider(int provider) const {
-        if (provider == 1) return !groq_api_key.empty();
-        if (provider == 2) return !nvidia_api_key.empty();
-        return !gemini_api_key.empty();
+    int clampProviderIdx(int idx) const {
+        if (ai_providers.empty()) return -1;
+        return std::clamp(idx, 0, static_cast<int>(ai_providers.size()) - 1);
     }
 
-    static std::wstring modelDisableKey(int provider, const std::wstring& model) {
+    const AiProviderProfile* getProvider(int idx) const {
+        if (idx < 0 || idx >= static_cast<int>(ai_providers.size())) return nullptr;
+        return &ai_providers[static_cast<size_t>(idx)];
+    }
+
+    AiProviderProfile* getProvider(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(ai_providers.size())) return nullptr;
+        return &ai_providers[static_cast<size_t>(idx)];
+    }
+
+    int findProviderIndexById(const std::wstring& id) const {
+        std::wstring low = trim(id);
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
+        for (size_t i = 0; i < ai_providers.size(); ++i) {
+            std::wstring pid = ai_providers[i].id;
+            for (auto& c : pid) c = static_cast<wchar_t>(towlower(c));
+            if (pid == low) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    std::wstring nextUniqueProviderId(const std::wstring& desiredName) const {
+        std::wstring slug;
+        for (wchar_t c : desiredName) {
+            if (iswalnum(c)) slug.push_back(static_cast<wchar_t>(towlower(c)));
+            else if (c == L'_' || c == L'-') slug.push_back(c);
+            if (slug.size() >= 18) break;
+        }
+        if (slug.empty()) slug = L"provider";
+        if (findProviderIndexById(slug) < 0) return slug;
+        for (int n = 2; n < 1000; ++n) {
+            std::wstring cand = slug + std::to_wstring(n);
+            if (findProviderIndexById(cand) < 0) return cand;
+        }
+        return L"provider_" + std::to_wstring(GetTickCount64() & 0xFFFF);
+    }
+
+    bool hasApiKeyForProvider(int providerIdx) const {
+        const auto* p = getProvider(providerIdx);
+        return p && p->isConfigured();
+    }
+
+    bool hasAnyConfiguredProvider() const {
+        for (const auto& p : ai_providers) {
+            if (p.isConfigured()) return true;
+        }
+        return false;
+    }
+
+    static std::wstring modelDisableKeyById(const std::wstring& providerId, const std::wstring& model) {
+        std::wstring pid = trim(providerId);
+        for (auto& c : pid) c = static_cast<wchar_t>(towlower(c));
         std::wstring m = trim(model);
         for (auto& c : m) c = static_cast<wchar_t>(towlower(c));
-        const wchar_t* pref = (provider == 1) ? L"groq|" : ((provider == 2) ? L"nvidia|" : L"gemini|");
-        return std::wstring(pref) + m;
+        return pid + L"|" + m;
     }
 
-    bool isModelDisabled(int provider, const std::wstring& model) const {
-        if (model.empty()) return false;
-        return disabled_models.count(modelDisableKey(provider, model)) > 0;
+    std::wstring modelDisableKey(int providerIdx, const std::wstring& model) const {
+        const auto* p = getProvider(providerIdx);
+        return modelDisableKeyById(p ? p->id : L"", model);
     }
 
-    void setModelDisabled(int provider, const std::wstring& model, bool disabled) {
-        if (model.empty()) return;
-        std::wstring k = modelDisableKey(provider, model);
+    bool isModelDisabled(int providerIdx, const std::wstring& model) const {
+        const auto* p = getProvider(providerIdx);
+        if (!p || model.empty()) return false;
+        return disabled_models.count(modelDisableKeyById(p->id, model)) > 0;
+    }
+
+    void setModelDisabled(int providerIdx, const std::wstring& model, bool disabled) {
+        const auto* p = getProvider(providerIdx);
+        if (!p || model.empty()) return;
+        std::wstring k = modelDisableKeyById(p->id, model);
         if (disabled) disabled_models.insert(std::move(k));
         else disabled_models.erase(k);
+    }
+
+    void removeProviderAt(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(ai_providers.size())) return;
+        std::wstring prefix = ai_providers[static_cast<size_t>(idx)].id;
+        for (auto& c : prefix) c = static_cast<wchar_t>(towlower(c));
+        prefix.push_back(L'|');
+        for (auto it = disabled_models.begin(); it != disabled_models.end(); ) {
+            if (it->rfind(prefix, 0) == 0) it = disabled_models.erase(it);
+            else ++it;
+        }
+        ai_providers.erase(ai_providers.begin() + idx);
+        if (ai_providers.empty()) ai_provider = 0;
+        else ai_provider = std::clamp(ai_provider, 0, static_cast<int>(ai_providers.size()) - 1);
+    }
+
+    bool addCustomModelToProvider(int idx, const std::wstring& rawModel) {
+        auto* p = getProvider(idx);
+        if (!p) return false;
+        std::wstring m = trim(rawModel);
+        if (m.empty()) return false;
+        std::wstring low = m;
+        for (auto& c : low) c = static_cast<wchar_t>(towlower(c));
+        auto existsIn = [&](const std::vector<std::wstring>& vec) {
+            for (const auto& x : vec) {
+                std::wstring lx = x;
+                for (auto& c : lx) c = static_cast<wchar_t>(towlower(c));
+                if (lx == low) return true;
+            }
+            return false;
+        };
+        if (!existsIn(p->custom_models)) {
+            p->custom_models.push_back(m);
+        }
+        setModelDisabled(idx, m, false);
+        if (p->active_model.empty()) p->active_model = m;
+        return true;
     }
 
     static const std::vector<ThemePreset>& getBuiltInThemes() {
@@ -441,14 +529,9 @@ struct AppConfig {
 
         ai_provider = 0;
         ai_auto_failover = true;
-        gemini_model = L"gemini-4-hydrogen";
-        gemini_thinking_level = L"low";
-        gemini_image_model = L"gemini-2.5-flash-image";
-        groq_model = L"openai/gpt-oss-120b";
-        nvidia_model = L"meta/llama-3.3-70b-instruct";
-        groq_browser_search = false;
-        groq_code_exec = false;
-        groq_reasoning_format = L"hidden";
+        ai_thinking_level = L"low";
+        ai_show_thinking = false;
+        ai_providers.clear();
         ai_input_pos = 1;
         chat_style = 0;
         chat_show_model = true;
@@ -508,9 +591,6 @@ struct AppConfig {
         setDefaultDock();
         icon_presets.clear();
         disabled_models.clear();
-        fetched_gemini_models.clear();
-        fetched_groq_models.clear();
-        fetched_nvidia_models.clear();
 
         search_folders.clear();
         wchar_t userProfile[MAX_PATH]{};
@@ -546,22 +626,25 @@ struct AppConfig {
         }
 
         setDefaults();
-        gemini_api_key.clear();
-        groq_api_key.clear();
-        nvidia_api_key.clear();
+        ai_providers.clear();
         search_folders.clear();
         bangs.clear();
         custom_commands.clear();
         dock_items.clear();
         icon_presets.clear();
         disabled_models.clear();
-        fetched_gemini_models.clear();
-        fetched_groq_models.clear();
-        fetched_nvidia_models.clear();
         hidden_ids.clear();
         url_habits.clear();
         frecency.clear();
-        model_usage.clear();
+
+        // Legacy migration buffers (auto-migrates older hardcoded Gemini/Groq/NVIDIA config.ini)
+        std::wstring legGemKey, legGroqKey, legNimKey;
+        std::wstring legGemModel = L"gemini-2.5-flash";
+        std::wstring legGroqModel = L"openai/gpt-oss-120b";
+        std::wstring legNimModel = L"meta/llama-3.3-70b-instruct";
+        std::wstring legProvider;
+        std::wstring activeProviderId;
+        std::vector<std::wstring> legGemFetched, legGroqFetched, legNimFetched;
 
         bool sawDockSection = false;
         std::string line_utf8;
@@ -591,25 +674,11 @@ struct AppConfig {
                 else if (key == L"anim_scroll") anim_scroll = parseBool(val);
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
             } else if (section == L"AI") {
-                if (key == L"api_key_enc") gemini_api_key = decryptSecret(val);
-                else if (key == L"groq_api_key_enc") groq_api_key = decryptSecret(val);
-                else if (key == L"nvidia_api_key_enc") nvidia_api_key = decryptSecret(val);
-                else if (key == L"provider") {
-                    if (val == L"groq" || val == L"1") ai_provider = 1;
-                    else if (val == L"nvidia" || val == L"nim" || val == L"2") ai_provider = 2;
-                    else ai_provider = 0;
-                }
+                if (key == L"active_provider_id" && !val.empty()) activeProviderId = val;
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
-                else if (key == L"model" && !val.empty()) gemini_model = val;
-                else if (key == L"thinking_level" && !val.empty()) gemini_thinking_level = val;
-                else if (key == L"image_model" && !val.empty()) gemini_image_model = val;
-                else if (key == L"groq_model" && !val.empty()) groq_model = val;
-                else if (key == L"nvidia_model" && !val.empty()) nvidia_model = val;
-                else if (key == L"groq_browser_search") groq_browser_search = parseBool(val);
-                else if (key == L"groq_code_exec") groq_code_exec = parseBool(val);
-                else if (key == L"groq_reasoning_format" && !val.empty()) {
-                    groq_reasoning_format = (val == L"parsed") ? L"parsed" : L"hidden";
-                }
+                else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
+                else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
+                else if (key == L"groq_reasoning_format" && !val.empty()) ai_show_thinking = (val == L"parsed");
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -617,6 +686,38 @@ struct AppConfig {
                 else if (key == L"chat_line_spacing") chat_line_spacing = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_code_style") chat_code_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
+                // Legacy keys captured for one-time migration
+                else if (key == L"api_key_enc") legGemKey = decryptSecret(val);
+                else if (key == L"groq_api_key_enc") legGroqKey = decryptSecret(val);
+                else if (key == L"nvidia_api_key_enc") legNimKey = decryptSecret(val);
+                else if (key == L"provider") legProvider = val;
+                else if (key == L"model" && !val.empty()) legGemModel = val;
+                else if (key == L"groq_model" && !val.empty()) legGroqModel = val;
+                else if (key == L"nvidia_model" && !val.empty()) legNimModel = val;
+            } else if (section.rfind(L"AIProvider:", 0) == 0) {
+                std::wstring pid = trim(section.substr(11));
+                if (!pid.empty()) {
+                    int idx = findProviderIndexById(pid);
+                    if (idx < 0) {
+                        AiProviderProfile p;
+                        p.id = pid;
+                        p.name = pid;
+                        ai_providers.push_back(std::move(p));
+                        idx = static_cast<int>(ai_providers.size()) - 1;
+                    }
+                    auto& prof = ai_providers[static_cast<size_t>(idx)];
+                    if (key == L"name" && !val.empty()) prof.name = val;
+                    else if (key == L"base_url") prof.base_url = trim(val);
+                    else if (key == L"format") {
+                        std::wstring lv = val;
+                        for (auto& c : lv) c = static_cast<wchar_t>(towlower(c));
+                        prof.format = (lv == L"gemini" || lv == L"gemini_native" || lv == L"1") ? 1 : 0;
+                    }
+                    else if (key == L"api_key_enc") prof.api_key = decryptSecret(val);
+                    else if (key == L"active_model") prof.active_model = trim(val);
+                    else if (key.rfind(L"fetched", 0) == 0 && !val.empty()) prof.fetched_models.push_back(val);
+                    else if (key.rfind(L"custom", 0) == 0 && !val.empty()) prof.custom_models.push_back(val);
+                }
             } else if (section == L"Clipboard") {
                 if (key == L"enabled") clipboard_enabled = parseBool(val);
                 else if (key == L"max_items") clipboard_max_items = std::clamp(_wtoi(val.c_str()), 5, 100);
@@ -699,9 +800,9 @@ struct AppConfig {
                 }
             } else if (section == L"FetchedModels") {
                 if (!val.empty()) {
-                    if (key.rfind(L"gemini", 0) == 0) fetched_gemini_models.push_back(val);
-                    else if (key.rfind(L"groq", 0) == 0) fetched_groq_models.push_back(val);
-                    else if (key.rfind(L"nvidia", 0) == 0) fetched_nvidia_models.push_back(val);
+                    if (key.rfind(L"gemini", 0) == 0) legGemFetched.push_back(val);
+                    else if (key.rfind(L"groq", 0) == 0) legGroqFetched.push_back(val);
+                    else if (key.rfind(L"nvidia", 0) == 0) legNimFetched.push_back(val);
                 }
             } else if (section == L"Habits") {
                 if (!key.empty()) url_habits[key] = _wtoi(val.c_str());
@@ -713,35 +814,64 @@ struct AppConfig {
                     e.last_used = _wtoi64(val.substr(comma + 1).c_str());
                     if (e.count > 0) frecency[key] = e;
                 }
-            } else if (section == L"ModelUsage") {
-                if (!key.empty() && !val.empty()) {
-                    std::vector<std::wstring> parts;
-                    size_t st = 0;
-                    while (st <= val.size()) {
-                        size_t cm = val.find(L',', st);
-                        parts.push_back(cm == std::wstring::npos ? val.substr(st) : val.substr(st, cm - st));
-                        if (cm == std::wstring::npos) break;
-                        st = cm + 1;
-                    }
-                    if (parts.size() >= 2) {
-                        ModelUsageEntry u;
-                        u.prompts   = std::max(0, _wtoi(parts[0].c_str()));
-                        u.responses = std::max(0, _wtoi(parts[1].c_str()));
-                        if (parts.size() >= 3) u.last_used = _wtoi64(parts[2].c_str());
-                        if (parts.size() >= 4) u.day_utc   = std::max(0, _wtoi(parts[3].c_str()));
-                        if (parts.size() >= 5) u.day_reqs  = std::max(0, _wtoi(parts[4].c_str()));
-                        if (u.prompts > 0 || u.responses > 0 || u.day_reqs > 0) model_usage[key] = u;
-                    }
-                }
             }
         }
 
         if (!sawDockSection) setDefaultDock();
 
-        // Drop cached fetched models for any provider that has no saved API key
-        if (gemini_api_key.empty()) fetched_gemini_models.clear();
-        if (groq_api_key.empty())   fetched_groq_models.clear();
-        if (nvidia_api_key.empty()) fetched_nvidia_models.clear();
+        // Auto-migrate legacy Gemini / Groq / NVIDIA keys into dynamic AIProvider profiles
+        bool migratedLegacy = false;
+        if (ai_providers.empty() && (!legGemKey.empty() || !legGroqKey.empty() || !legNimKey.empty())) {
+            if (!legGemKey.empty()) {
+                AiProviderProfile p;
+                p.id = L"gemini";
+                p.name = L"Google Gemini";
+                p.base_url = L"https://generativelanguage.googleapis.com/v1beta";
+                p.format = 1;
+                p.api_key = legGemKey;
+                p.active_model = legGemModel;
+                p.fetched_models = legGemFetched;
+                ai_providers.push_back(std::move(p));
+            }
+            if (!legGroqKey.empty()) {
+                AiProviderProfile p;
+                p.id = L"groq";
+                p.name = L"Groq";
+                p.base_url = L"https://api.groq.com/openai/v1";
+                p.format = 0;
+                p.api_key = legGroqKey;
+                p.active_model = legGroqModel;
+                p.fetched_models = legGroqFetched;
+                ai_providers.push_back(std::move(p));
+            }
+            if (!legNimKey.empty()) {
+                AiProviderProfile p;
+                p.id = L"nvidia";
+                p.name = L"NVIDIA NIM";
+                p.base_url = L"https://integrate.api.nvidia.com/v1";
+                p.format = 0;
+                p.api_key = legNimKey;
+                p.active_model = legNimModel;
+                p.fetched_models = legNimFetched;
+                ai_providers.push_back(std::move(p));
+            }
+            if (legProvider == L"groq" || legProvider == L"1") activeProviderId = L"groq";
+            else if (legProvider == L"nvidia" || legProvider == L"nim" || legProvider == L"2") activeProviderId = L"nvidia";
+            else activeProviderId = L"gemini";
+            migratedLegacy = true;
+        }
+
+        // Drop cached fetched models for any provider without a saved key
+        for (auto& p : ai_providers) {
+            if (p.api_key.empty()) p.fetched_models.clear();
+        }
+
+        ai_provider = 0;
+        if (!activeProviderId.empty()) {
+            int foundIdx = findProviderIndexById(activeProviderId);
+            if (foundIdx >= 0) ai_provider = foundIdx;
+        }
+        if (migratedLegacy) save();
     }
 
     void save() const {
@@ -763,30 +893,38 @@ struct AppConfig {
         f << "max_results=" << max_results << "\n\n";
 
         f << "[AI]\n";
-        f << "provider=" << (ai_provider == 1 ? "groq" : (ai_provider == 2 ? "nvidia" : "gemini")) << "\n";
+        if (const auto* actP = getProvider(clampProviderIdx(ai_provider))) {
+            f << "active_provider_id=" << toUtf8(actP->id) << "\n";
+        }
         f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
-        f << "model=" << toUtf8(gemini_model) << "\n";
-        f << "thinking_level=" << toUtf8(gemini_thinking_level) << "\n";
-        f << "image_model=" << toUtf8(gemini_image_model) << "\n";
-        f << "groq_model=" << toUtf8(groq_model) << "\n";
-        f << "nvidia_model=" << toUtf8(nvidia_model) << "\n";
-        f << "groq_browser_search=" << bStr(groq_browser_search) << "\n";
-        f << "groq_code_exec=" << bStr(groq_code_exec) << "\n";
-        f << "groq_reasoning_format=" << toUtf8(groq_reasoning_format) << "\n";
+        f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
+        f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
         f << "chat_max_height_pct=" << chat_max_height_pct << "\n";
         f << "chat_line_spacing=" << chat_line_spacing << "\n";
         f << "chat_code_style=" << chat_code_style << "\n";
-        f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n";
-        if (!gemini_api_key.empty())
-            f << "api_key_enc=" << toUtf8(encryptSecret(gemini_api_key)) << "\n";
-        if (!groq_api_key.empty())
-            f << "groq_api_key_enc=" << toUtf8(encryptSecret(groq_api_key)) << "\n";
-        if (!nvidia_api_key.empty())
-            f << "nvidia_api_key_enc=" << toUtf8(encryptSecret(nvidia_api_key)) << "\n";
-        f << "\n";
+        f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n\n";
+
+        for (const auto& p : ai_providers) {
+            if (p.id.empty()) continue;
+            f << "[AIProvider:" << toUtf8(p.id) << "]\n";
+            f << "name=" << toUtf8(p.name) << "\n";
+            f << "base_url=" << toUtf8(p.base_url) << "\n";
+            f << "format=" << (p.isGeminiNative() ? "gemini" : "openai") << "\n";
+            if (!p.api_key.empty())
+                f << "api_key_enc=" << toUtf8(encryptSecret(p.api_key)) << "\n";
+            if (!p.active_model.empty())
+                f << "active_model=" << toUtf8(p.active_model) << "\n";
+            if (!p.api_key.empty()) {
+                for (size_t i = 0; i < p.fetched_models.size(); ++i)
+                    f << "fetched" << i << "=" << toUtf8(p.fetched_models[i]) << "\n";
+            }
+            for (size_t i = 0; i < p.custom_models.size(); ++i)
+                f << "custom" << i << "=" << toUtf8(p.custom_models[i]) << "\n";
+            f << "\n";
+        }
 
         f << "[Clipboard]\n";
         f << "enabled=" << bStr(clipboard_enabled) << "\n";
@@ -874,32 +1012,11 @@ struct AppConfig {
         f << "[Frecency]\n";
         for (const auto& [k, e] : frecency)
             f << toUtf8(k) << "=" << e.count << "," << e.last_used << "\n";
-        f << "\n[ModelUsage]\n";
-        for (const auto& [k, u] : model_usage)
-            f << toUtf8(k) << "=" << u.prompts << "," << u.responses << "," << u.last_used
-              << "," << u.day_utc << "," << u.day_reqs << "\n";
         if (!disabled_models.empty()) {
             f << "\n[DisabledModels]\n";
             int dIdx = 1;
             for (const auto& dm : disabled_models)
                 f << "item" << dIdx++ << "=" << toUtf8(dm) << "\n";
-        }
-        if ((!gemini_api_key.empty() && !fetched_gemini_models.empty()) ||
-            (!groq_api_key.empty() && !fetched_groq_models.empty()) ||
-            (!nvidia_api_key.empty() && !fetched_nvidia_models.empty())) {
-            f << "\n[FetchedModels]\n";
-            if (!gemini_api_key.empty()) {
-                for (size_t i = 0; i < fetched_gemini_models.size(); ++i)
-                    f << "gemini" << i << "=" << toUtf8(fetched_gemini_models[i]) << "\n";
-            }
-            if (!groq_api_key.empty()) {
-                for (size_t i = 0; i < fetched_groq_models.size(); ++i)
-                    f << "groq" << i << "=" << toUtf8(fetched_groq_models[i]) << "\n";
-            }
-            if (!nvidia_api_key.empty()) {
-                for (size_t i = 0; i < fetched_nvidia_models.size(); ++i)
-                    f << "nvidia" << i << "=" << toUtf8(fetched_nvidia_models[i]) << "\n";
-            }
         }
     }
 
@@ -929,192 +1046,137 @@ namespace AiModels {
         return s;
     }
 
-    inline std::wstring providerDisplayName(int provider) {
-        if (provider == 1) return L"Groq";
-        if (provider == 2) return L"NVIDIA NIM";
-        return L"Gemini";
-    }
-
-    inline std::wstring providerShortTag(int provider) {
-        if (provider == 1) return L"Groq";
-        if (provider == 2) return L"NIM";
-        return L"Gemini";
-    }
-
     struct ModelEntry {
-        int provider = 0; // 0 = Gemini, 1 = Groq, 2 = NVIDIA NIM
+        int provider = 0; // Index into AppConfig::ai_providers
         std::wstring model;
     };
 
-    struct ModelQuotaLimits {
-        int rpm = 30;
-        int rpd = 1000;
-        int tpm = 12000;
-        int tpd = 200000;
-        size_t max_history_chars = 18000;
+    // Quick-fill templates ONLY for Settings "+ Add" menu (nothing hardcoded in the runtime engine)
+    struct ProviderTemplate {
+        const wchar_t* menu_label;
+        const wchar_t* default_name;
+        const wchar_t* base_url;
+        int format; // 0 = OpenAI-Compatible, 1 = Gemini Native
     };
+
+    inline const std::vector<ProviderTemplate>& getProviderTemplates() {
+        static const std::vector<ProviderTemplate> list = {
+            { L"Custom (OpenAI-Compatible)", L"Custom AI",       L"https://",                                        0 },
+            { L"Custom (Gemini Native)",     L"Custom Gemini",   L"https://generativelanguage.googleapis.com/v1beta", 1 },
+            { L"Google Gemini",              L"Google Gemini",   L"https://generativelanguage.googleapis.com/v1beta", 1 },
+            { L"OpenRouter",                 L"OpenRouter",      L"https://openrouter.ai/api/v1",                    0 },
+            { L"Groq",                       L"Groq",            L"https://api.groq.com/openai/v1",                  0 },
+            { L"NVIDIA NIM",                 L"NVIDIA NIM",      L"https://integrate.api.nvidia.com/v1",             0 },
+            { L"OpenAI",                     L"OpenAI",          L"https://api.openai.com/v1",                       0 },
+            { L"DeepSeek",                   L"DeepSeek",        L"https://api.deepseek.com/v1",                     0 },
+            { L"Together AI",                L"Together AI",     L"https://api.together.xyz/v1",                     0 },
+            { L"Fireworks AI",               L"Fireworks AI",    L"https://api.fireworks.ai/inference/v1",           0 }
+        };
+        return list;
+    }
+
+    inline std::wstring providerDisplayName(const AppConfig& cfg, int providerIdx) {
+        if (const auto* p = cfg.getProvider(providerIdx)) {
+            return p->name.empty() ? p->id : p->name;
+        }
+        return L"AI Provider";
+    }
+
+    inline std::wstring providerShortTag(const AppConfig& cfg, int providerIdx) {
+        std::wstring n = providerDisplayName(cfg, providerIdx);
+        if (n.size() > 12) n = n.substr(0, 12);
+        return n;
+    }
 
     inline bool isGemmaModel(const std::wstring& model) {
         return lowerCopy(model).rfind(L"gemma-", 0) == 0;
     }
 
-    // Dynamic capability detection for ANY live-fetched Groq chat model
-    inline bool isGroqToolModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        return (low.find(L"gpt-oss") != std::wstring::npos);
-    }
-
-    inline bool isGroqVisionModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        return (low.find(L"qwen3.8") != std::wstring::npos ||
-                low.find(L"llama-4") != std::wstring::npos ||
-                low.find(L"maverick") != std::wstring::npos ||
-                low.find(L"scout") != std::wstring::npos ||
-                low.find(L"vision") != std::wstring::npos ||
-                low.find(L"-vl") != std::wstring::npos);
-    }
-
-    inline size_t maxImagesForGroqModel(const std::wstring& model) {
-        return isGroqVisionModel(model) ? 3 : 0;
-    }
-
-    inline bool isGroqReasoningModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        return (low.find(L"gpt-oss") != std::wstring::npos ||
-                low.find(L"qwen3") != std::wstring::npos ||
-                low.find(L"qwq") != std::wstring::npos ||
-                low.find(L"deepseek-r1") != std::wstring::npos ||
-                low.find(L"thinking") != std::wstring::npos ||
-                low.find(L"reasoning") != std::wstring::npos);
-    }
-
-    inline ModelQuotaLimits getGroqLimits(const std::wstring& model) {
-        std::wstring low = lowerCopy(AppConfig::trim(model));
-        if (low.find(L"allam-2-7b") != std::wstring::npos) {
-            return { 10, 100, 6000, 500000, 6500 };
-        }
-        if (low.find(L"gpt-oss") != std::wstring::npos || low.find(L"qwen3.8") != std::wstring::npos) {
-            return { 10, 100, 8000, 200000, 18000 };
-        }
-        return { 30, 1000, 12000, 500000, 18000 };
-    }
-
-    // NVIDIA NIM multimodal / vision model detection (standard OpenAI image_url on integrate.api.nvidia.com)
-    inline bool isNvidiaVisionModel(const std::wstring& model) {
+    inline bool isVisionModel(int format, const std::wstring& model) {
+        if (model.empty()) return false;
+        if (format == 1) return true; // Gemini Native models support inlineData vision
         std::wstring low = lowerCopy(model);
         return (low.find(L"-vl") != std::wstring::npos ||
                 low.find(L"vl-") != std::wstring::npos ||
                 low.find(L"vision") != std::wstring::npos ||
                 low.find(L"omni") != std::wstring::npos ||
+                low.find(L"multimodal") != std::wstring::npos ||
+                low.find(L"gpt-4o") != std::wstring::npos ||
+                low.find(L"gpt-4.1") != std::wstring::npos ||
+                low.find(L"gpt-5") != std::wstring::npos ||
+                low.find(L"claude-3") != std::wstring::npos ||
+                low.find(L"claude-4") != std::wstring::npos ||
+                low.find(L"gemini") != std::wstring::npos ||
                 low.find(L"llama-4") != std::wstring::npos ||
+                low.find(L"maverick") != std::wstring::npos ||
+                low.find(L"scout") != std::wstring::npos ||
                 low.find(L"qwen3.6") != std::wstring::npos ||
+                low.find(L"qwen3.8") != std::wstring::npos ||
                 low.find(L"kimi-k2.5") != std::wstring::npos ||
                 low.find(L"kimi-k2.6") != std::wstring::npos ||
                 low.find(L"kimi-k3") != std::wstring::npos ||
                 low.find(L"minimax-m3") != std::wstring::npos ||
-                low.find(L"phi-4-multimodal") != std::wstring::npos);
+                low.find(L"pixtral") != std::wstring::npos);
     }
 
-    // Exact per-family NVIDIA NIM thinking parameter style:
-    // 0 = Standard instruct (NO thinking kwargs — e.g. llama-3.3, kimi-k2-instruct, devstral, minimax-m2.7)
-    // 1 = chat_template_kwargs: {"enable_thinking": true|false} (Qwen3, QwQ, Nemotron-3 Super/Nano/Ultra)
-    // 2 = chat_template_kwargs: {"thinking": true|false} (Kimi K2.5, Kimi K2.6, Kimi K2-thinking, DeepSeek V3/V4/R1)
-    // 3 = reasoning_effort: "low"|"medium"|"high" (Kimi K3/K3.1, Nemotron 3.5, GPT-OSS, Inkling)
-    // 4 = chat_template_kwargs: {"thinking_mode": "disabled"|"adaptive"|"enabled"} (MiniMax M3 / M3.1)
-    // 5 = chat_template_kwargs: {"enable_thinking": true, "clear_thinking": false} (older GLM-5.2 / GLM-5 / GLM-4.7)
-    // 6 = reasoning_effort: "low"|"high"|"max" + chat_template_kwargs: {"clear_thinking": true} (GLM-5.3 / GLM-5.3-Flash)
-    inline int nvidiaThinkingStyle(const std::wstring& model) {
+    inline bool isReasoningModel(int format, const std::wstring& model) {
+        if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
-        if (low.find(L"kimi-k2-instruct") != std::wstring::npos) {
-            return 0;
+        if (format == 1) {
+            if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return false;
+            return true;
         }
-        if (low.find(L"glm-5.3") != std::wstring::npos || low.find(L"glm-5-3") != std::wstring::npos) {
-            return 6;
-        }
-        if (low.find(L"kimi-k3") != std::wstring::npos ||
-            low.find(L"nemotron-3.5") != std::wstring::npos ||
-            low.find(L"gpt-oss") != std::wstring::npos ||
-            low.find(L"inkling") != std::wstring::npos) {
-            return 3;
-        }
-        if (low.find(L"minimax-m3") != std::wstring::npos) {
-            return 4;
-        }
-        if (low.find(L"glm-5") != std::wstring::npos || low.find(L"glm-4.7") != std::wstring::npos) {
-            return 5;
-        }
-        if (low.find(L"kimi-k2.5") != std::wstring::npos ||
-            low.find(L"kimi-k2.6") != std::wstring::npos ||
-            low.find(L"kimi-k2-thinking") != std::wstring::npos ||
-            low.find(L"deepseek-v4") != std::wstring::npos ||
-            low.find(L"deepseek-v3") != std::wstring::npos ||
-            low.find(L"deepseek-r1") != std::wstring::npos) {
-            return 2;
-        }
-        if (low.find(L"qwen3") != std::wstring::npos ||
-            low.find(L"qwq") != std::wstring::npos ||
-            low.find(L"nemotron-3") != std::wstring::npos) {
-            return 1;
-        }
-        return 0;
+        return (low.find(L"gpt-oss") != std::wstring::npos ||
+                low.find(L"o1") != std::wstring::npos ||
+                low.find(L"o3") != std::wstring::npos ||
+                low.find(L"o4") != std::wstring::npos ||
+                low.find(L"gpt-5") != std::wstring::npos ||
+                low.find(L"qwen3") != std::wstring::npos ||
+                low.find(L"qwq") != std::wstring::npos ||
+                low.find(L"deepseek-r1") != std::wstring::npos ||
+                low.find(L"deepseek-v3") != std::wstring::npos ||
+                low.find(L"deepseek-v4") != std::wstring::npos ||
+                low.find(L"deepseek-reasoner") != std::wstring::npos ||
+                low.find(L"nemotron-3") != std::wstring::npos ||
+                low.find(L"kimi-k2.5") != std::wstring::npos ||
+                low.find(L"kimi-k2.6") != std::wstring::npos ||
+                low.find(L"kimi-k2-thinking") != std::wstring::npos ||
+                low.find(L"kimi-k3") != std::wstring::npos ||
+                low.find(L"minimax-m3") != std::wstring::npos ||
+                low.find(L"glm-4.7") != std::wstring::npos ||
+                low.find(L"glm-5") != std::wstring::npos ||
+                low.find(L"thinking") != std::wstring::npos ||
+                low.find(L"reasoning") != std::wstring::npos);
     }
 
-    inline bool isNvidiaReasoningModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        return nvidiaThinkingStyle(model) != 0 ||
-               low.find(L"thinking") != std::wstring::npos ||
-               low.find(L"reasoning") != std::wstring::npos;
-    }
-
-    inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
+    inline std::vector<std::wstring> validThinkingLevels(int format, const std::wstring& model) {
         if (model.empty()) return {};
         std::wstring low = lowerCopy(model);
-        if (provider == 1) { // Groq
-            if (low.find(L"qwen3") != std::wstring::npos) {
-                return { L"minimal", L"low", L"medium", L"high" };
+        if (format == 1) {
+            if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
+            if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
+                return { L"low", L"medium", L"high", L"xhigh" };
             }
-            if (low.find(L"gpt-oss") != std::wstring::npos) {
+            if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
                 return { L"low", L"medium", L"high" };
             }
-            if (low.find(L"deepseek-r1") != std::wstring::npos || low.find(L"qwq") != std::wstring::npos) {
-                return { L"minimal", L"high" };
-            }
-            return {};
+            return { L"minimal", L"low", L"medium", L"high" };
         }
-
-        if (provider == 2) { // NVIDIA NIM
-            int st = nvidiaThinkingStyle(model);
-            if (st == 3) {
-                if (low.find(L"kimi-k3") != std::wstring::npos || low.find(L"gpt-oss") != std::wstring::npos) {
-                    return { L"low", L"medium", L"high" };
-                }
-                return { L"minimal", L"low", L"medium", L"high" };
-            }
-            if (st == 4) {
-                return { L"minimal", L"medium", L"high" };
-            }
-            if (st == 6) {
-                return { L"low", L"high", L"xhigh" };
-            }
-            if (st == 1 || st == 2 || st == 5) {
-                return { L"minimal", L"high" };
-            }
-            return {};
-        }
-
-        // Gemini
-        if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
-        if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
-            return { L"low", L"medium", L"high", L"xhigh" };
-        }
-        if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
+        if (!isReasoningModel(format, model)) return {};
+        if (low.find(L"gpt-oss") != std::wstring::npos || low.find(L"kimi-k3") != std::wstring::npos) {
             return { L"low", L"medium", L"high" };
+        }
+        if (low.find(L"glm-5.3") != std::wstring::npos) {
+            return { L"low", L"high", L"xhigh" };
+        }
+        if (low.find(L"deepseek-r1") != std::wstring::npos || low.find(L"qwq") != std::wstring::npos) {
+            return { L"minimal", L"high" };
         }
         return { L"minimal", L"low", L"medium", L"high" };
     }
 
-    inline std::wstring clampThinkingLevel(int provider, const std::wstring& model, const std::wstring& requested) {
-        auto valid = validThinkingLevels(provider, model);
+    inline std::wstring clampThinkingLevel(int format, const std::wstring& model, const std::wstring& requested) {
+        auto valid = validThinkingLevels(format, model);
         if (valid.empty()) return L"off";
         std::wstring req = lowerCopy(AppConfig::trim(requested));
         if (req == L"none") req = L"minimal";
@@ -1133,21 +1195,34 @@ namespace AiModels {
         return valid.front();
     }
 
-    inline std::string groqReasoningEffortApiValue(const std::wstring& model, const std::wstring& requested) {
-        std::wstring eff = clampThinkingLevel(1, model, requested);
-        if (eff == L"off") return "";
-        if (eff == L"minimal") return "none";
-        return AppConfig::toUtf8(eff);
+    inline std::wstring shortThinkingTag(const std::wstring& lvl) {
+        std::wstring l = lowerCopy(lvl);
+        if (l == L"minimal" || l == L"none") return L"min";
+        if (l == L"low") return L"low";
+        if (l == L"medium") return L"med";
+        if (l == L"high") return L"high";
+        if (l == L"xhigh") return L"xhigh";
+        return L"";
     }
 
-    inline std::wstring shortModelName(int provider, const std::wstring& model) {
+    inline std::wstring friendlyThinkingLabel(const std::wstring& lvl) {
+        std::wstring l = lowerCopy(lvl);
+        if (l == L"minimal" || l == L"none") return L"Instant / Off";
+        if (l == L"low") return L"Low";
+        if (l == L"medium") return L"Medium";
+        if (l == L"high") return L"High";
+        if (l == L"xhigh") return L"XHigh";
+        return L"Off";
+    }
+
+    inline std::wstring shortModelName(const std::wstring& model) {
         if (model.empty()) return L"No Model";
-        if (provider == 0 && model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
+        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) {
             return model.substr(7);
         }
         size_t slash = model.find(L'/');
         std::wstring base = (slash != std::wstring::npos && slash + 1 < model.size()) ? model.substr(slash + 1) : model;
-        if (provider == 2 && base.size() > 24) {
+        if (base.size() > 24) {
             size_t instPos = base.rfind(L"-instruct");
             if (instPos != std::wstring::npos && instPos + 9 == base.size()) {
                 base = base.substr(0, instPos);
@@ -1156,725 +1231,206 @@ namespace AiModels {
         return base;
     }
 
-    inline std::wstring shortAnyModelName(const std::wstring& model) {
-        if (model.rfind(L"gemini-", 0) == 0 && model.size() > 7) return model.substr(7);
-        size_t slash = model.find(L'/');
-        if (slash != std::wstring::npos && slash + 1 < model.size()) return model.substr(slash + 1);
-        return model;
+    inline std::wstring formatCompactModelLabel(int format, const std::wstring& model, const std::wstring& requestedLevel) {
+        if (model.empty()) return L"Select Model";
+        std::wstring name = shortModelName(model);
+        if (name.size() > 22) name = name.substr(0, 20) + L"..";
+        std::wstring eff = clampThinkingLevel(format, model, requestedLevel);
+        return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
     }
 
-    inline std::wstring shortThinkingTag(const std::wstring& level) {
-        if (level == L"minimal" || level == L"none") return L"min";
-        if (level == L"medium") return L"med";
-        return level;
-    }
-
-    inline std::wstring friendlyThinkingLabel(int provider, const std::wstring& level) {
-        if (level == L"minimal" || level == L"none") return (provider == 0) ? L"Minimal" : L"Off";
-        if (level == L"low") return L"Low";
-        if (level == L"medium") return L"Medium";
-        if (level == L"high") return L"High";
-        if (level == L"xhigh") return (provider == 2) ? L"Max" : L"XHigh";
-        return level;
-    }
-
-    inline int currentUtcDayInt() {
-        std::time_t now = std::time(nullptr);
-        std::tm utcTm{};
-        gmtime_s(&utcTm, &now);
-        return (utcTm.tm_year + 1900) * 10000 + (utcTm.tm_mon + 1) * 100 + utcTm.tm_mday;
-    }
-
-    inline int secondsUntilUtcMidnight() {
-        std::time_t now = std::time(nullptr);
-        std::tm utcTm{};
-        gmtime_s(&utcTm, &now);
-        int elapsed = utcTm.tm_hour * 3600 + utcTm.tm_min * 60 + utcTm.tm_sec;
-        return std::max(1, 86400 - elapsed);
-    }
-
-    inline std::wstring formatWaitDuration(int sec) {
-        if (sec <= 0) return L"0s";
-        if (sec < 60) return std::to_wstring(sec) + L"s";
-        int mins = sec / 60;
-        int remS = sec % 60;
-        if (mins < 60) {
-            return (remS > 0) ? (std::to_wstring(mins) + L"m" + std::to_wstring(remS) + L"s")
-                              : (std::to_wstring(mins) + L"m");
+    inline std::wstring formatModelPillLabel(const AppConfig& cfg, int providerIdx,
+                                             const std::wstring& model, const std::wstring& requestedLevel) {
+        if (model.empty()) {
+            return cfg.ai_providers.empty() ? L"Add AI Provider" : L"Select Model";
         }
-        int hrs = mins / 60;
-        int remM = mins % 60;
-        return (remM > 0) ? (std::to_wstring(hrs) + L"h" + std::to_wstring(remM) + L"m")
-                          : (std::to_wstring(hrs) + L"h");
+        const auto* p = cfg.getProvider(providerIdx);
+        int fmt = p ? p->format : 0;
+        std::wstring name = shortModelName(model);
+        if (name.size() > 24) name = name.substr(0, 22) + L"..";
+        std::wstring eff = clampThinkingLevel(fmt, model, requestedLevel);
+        return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
     }
 
-    inline std::wstring formatCompactTokens(int tok) {
-        if (tok < 0) return L"?";
-        if (tok >= 1000) {
-            int tenths = (tok + 50) / 100;
-            int whole = tenths / 10;
-            int frac = tenths % 10;
-            if (frac == 0) return std::to_wstring(whole) + L"K";
-            return std::to_wstring(whole) + L"." + std::to_wstring(frac) + L"K";
-        }
-        return std::to_wstring(tok);
-    }
-
-    // ==================== STRICT FETCHED-ONLY PER-PROVIDER REGISTRY ====================
-    // Never returns hardcoded models or models from another provider.
+    // Dynamic thread-safe fetched model registry keyed by provider ID (zero hardcoded providers)
     class Registry {
         std::mutex mtx_;
-        std::vector<std::wstring> gemini_;
-        std::vector<std::wstring> groq_;
-        std::vector<std::wstring> nvidia_;
-        bool gemini_loaded_ = false;
-        bool groq_loaded_ = false;
-        bool nvidia_loaded_ = false;
+        std::map<std::wstring, std::vector<std::wstring>> by_id_;
+        std::set<std::wstring> loaded_ids_;
 
-        static std::vector<std::wstring> dedup(const std::vector<std::wstring>& in) {
+        static std::wstring normId(const std::wstring& id) {
+            return lowerCopy(AppConfig::trim(id));
+        }
+
+        static std::vector<std::wstring> dedup(const std::vector<std::wstring>& list) {
             std::vector<std::wstring> out;
-            for (const auto& m : in) {
-                std::wstring t = AppConfig::trim(m);
-                if (t.empty()) continue;
-                std::wstring low = lowerCopy(t);
-                bool seen = false;
-                for (const auto& ex : out) {
-                    if (lowerCopy(ex) == low) { seen = true; break; }
+            for (const auto& raw : list) {
+                std::wstring m = AppConfig::trim(raw);
+                if (m.empty()) continue;
+                std::wstring low = lowerCopy(m);
+                bool dup = false;
+                for (const auto& e : out) {
+                    if (lowerCopy(e) == low) { dup = true; break; }
                 }
-                if (!seen) out.push_back(std::move(t));
+                if (!dup) out.push_back(std::move(m));
             }
             return out;
         }
+
     public:
         static Registry& instance() {
-            static Registry r;
-            return r;
+            static Registry* inst = new Registry();
+            return *inst;
         }
 
         void loadFromConfig(const AppConfig& cfg) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (!cfg.gemini_api_key.empty() && !cfg.fetched_gemini_models.empty() && gemini_.empty()) {
-                gemini_ = dedup(cfg.fetched_gemini_models);
-                gemini_loaded_ = !gemini_.empty();
-            } else if (cfg.gemini_api_key.empty()) {
-                gemini_.clear();
-                gemini_loaded_ = false;
-            }
-
-            if (!cfg.groq_api_key.empty() && !cfg.fetched_groq_models.empty() && groq_.empty()) {
-                groq_ = dedup(cfg.fetched_groq_models);
-                groq_loaded_ = !groq_.empty();
-            } else if (cfg.groq_api_key.empty()) {
-                groq_.clear();
-                groq_loaded_ = false;
-            }
-
-            if (!cfg.nvidia_api_key.empty() && !cfg.fetched_nvidia_models.empty() && nvidia_.empty()) {
-                nvidia_ = dedup(cfg.fetched_nvidia_models);
-                nvidia_loaded_ = !nvidia_.empty();
-            } else if (cfg.nvidia_api_key.empty()) {
-                nvidia_.clear();
-                nvidia_loaded_ = false;
+            for (const auto& p : cfg.ai_providers) {
+                std::wstring id = normId(p.id);
+                if (id.empty()) continue;
+                if (!p.isConfigured()) {
+                    by_id_.erase(id);
+                    loaded_ids_.erase(id);
+                } else if (!p.fetched_models.empty() && by_id_[id].empty()) {
+                    by_id_[id] = dedup(p.fetched_models);
+                    if (!by_id_[id].empty()) loaded_ids_.insert(id);
+                }
             }
         }
 
         void syncToConfig(AppConfig& cfg) {
             std::lock_guard<std::mutex> lock(mtx_);
-            cfg.fetched_gemini_models = cfg.gemini_api_key.empty() ? std::vector<std::wstring>{} : gemini_;
-            cfg.fetched_groq_models   = cfg.groq_api_key.empty()   ? std::vector<std::wstring>{} : groq_;
-            cfg.fetched_nvidia_models = cfg.nvidia_api_key.empty() ? std::vector<std::wstring>{} : nvidia_;
+            for (auto& p : cfg.ai_providers) {
+                std::wstring id = normId(p.id);
+                if (!p.isConfigured()) {
+                    p.fetched_models.clear();
+                    continue;
+                }
+                auto it = by_id_.find(id);
+                if (it != by_id_.end()) {
+                    p.fetched_models = it->second;
+                }
+            }
         }
 
-        void setGeminiModels(const std::vector<std::wstring>& list) {
+        void setModels(const std::wstring& provId, const std::vector<std::wstring>& list) {
+            std::wstring id = normId(provId);
+            if (id.empty()) return;
             auto clean = dedup(list);
             std::lock_guard<std::mutex> lock(mtx_);
-            gemini_ = std::move(clean);
-            gemini_loaded_ = !gemini_.empty();
+            by_id_[id] = std::move(clean);
+            if (!by_id_[id].empty()) loaded_ids_.insert(id);
+            else loaded_ids_.erase(id);
         }
 
-        void setGroqModels(const std::vector<std::wstring>& list) {
-            auto clean = dedup(list);
+        void clearProvider(const std::wstring& provId) {
+            std::wstring id = normId(provId);
             std::lock_guard<std::mutex> lock(mtx_);
-            groq_ = std::move(clean);
-            groq_loaded_ = !groq_.empty();
-        }
-
-        void setNvidiaModels(const std::vector<std::wstring>& list) {
-            auto clean = dedup(list);
-            std::lock_guard<std::mutex> lock(mtx_);
-            nvidia_ = std::move(clean);
-            nvidia_loaded_ = !nvidia_.empty();
-        }
-
-        void clearProvider(int provider) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            if (provider == 1) { groq_.clear(); groq_loaded_ = false; }
-            else if (provider == 2) { nvidia_.clear(); nvidia_loaded_ = false; }
-            else { gemini_.clear(); gemini_loaded_ = false; }
+            by_id_.erase(id);
+            loaded_ids_.erase(id);
         }
 
         void clearAll() {
             std::lock_guard<std::mutex> lock(mtx_);
-            gemini_.clear();
-            groq_.clear();
-            nvidia_.clear();
-            gemini_loaded_ = false;
-            groq_loaded_ = false;
-            nvidia_loaded_ = false;
+            by_id_.clear();
+            loaded_ids_.clear();
         }
 
-        bool isLoaded(int provider) {
+        bool isLoaded(const std::wstring& provId) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (provider == 1) return groq_loaded_;
-            if (provider == 2) return nvidia_loaded_;
-            return gemini_loaded_;
+            return loaded_ids_.count(normId(provId)) > 0;
         }
 
-        // Strictly returns ONLY fetched models for this specific provider (never hardcoded defaults!)
-        std::vector<std::wstring> getModels(int provider) {
+        std::vector<std::wstring> getModels(const std::wstring& provId) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (provider == 1) return groq_;
-            if (provider == 2) return nvidia_;
-            return gemini_;
+            auto it = by_id_.find(normId(provId));
+            return (it != by_id_.end()) ? it->second : std::vector<std::wstring>{};
         }
+    };
 
-        bool containsModel(int provider, const std::wstring& model) {
-            std::wstring low = lowerCopy(AppConfig::trim(model));
-            if (low.empty()) return false;
-            std::lock_guard<std::mutex> lock(mtx_);
-            const auto& vec = (provider == 1) ? groq_ : ((provider == 2) ? nvidia_ : gemini_);
-            for (const auto& m : vec) {
-                if (lowerCopy(m) == low) return true;
+    // Combines live fetched models + user-added custom models for one provider (deduplicated)
+    inline std::vector<std::wstring> getAllCatalogModelsForProvider(int providerIdx, const AppConfig& cfg) {
+        const auto* p = cfg.getProvider(providerIdx);
+        if (!p || !p->isConfigured()) return {};
+        std::vector<std::wstring> out;
+        auto pushUnique = [&](const std::wstring& raw) {
+            std::wstring m = AppConfig::trim(raw);
+            if (m.empty()) return;
+            std::wstring lm = lowerCopy(m);
+            for (const auto& ex : out) {
+                if (lowerCopy(ex) == lm) return;
             }
-            return false;
-        }
-    };
-
-    // ==================== LIVE ACTIVE RPM / RPD / TPM QUOTA TRACKER (GROQ + NVIDIA NIM) ====================
-    struct QuotaSnapshot {
-        int rpm_used = 0;
-        int rpm_limit = 10;
-        int rpm_reset_sec = 0;
-
-        int rpd_used = 0;
-        int rpd_limit = 100;
-        int rpd_reset_sec = 0;
-
-        int tpm_remaining = -1;
-        int tpm_limit = 8000;
-        int tpm_reset_sec = 0;
-        int tpd_limit = 200000;
-
-        int retry_wait_sec = 0;
-        bool is_rpm_limited = false;
-        bool is_rpd_limited = false;
-        bool is_tpm_limited = false;
-    };
-
-    class RateLimitTracker {
-        static constexpr const wchar_t* kNimPoolKey = L"__nvidia_nim_global__";
-        static constexpr int kNimRpmLimit = 40; // NVIDIA NIM free tier: 40 RPM across integrate.api.nvidia.com
-
-        struct ModelState {
-            std::deque<long long> minute_stamps;
-            int day_utc = 0;
-            int day_used = 0;
-            int server_rpd_limit = -1;
-            long long server_rpd_reset_at = 0;
-            int server_tpm_limit = -1;
-            int server_tpm_remaining = -1;
-            long long server_tpm_reset_at = 0;
-            long long blocked_until = 0;
+            out.push_back(std::move(m));
         };
-
-        std::mutex mtx_;
-        std::map<std::wstring, ModelState> states_;
-
-        static std::wstring normKey(const std::wstring& model) {
-            return lowerCopy(AppConfig::trim(model));
+        for (const auto& m : p->custom_models) pushUnique(m);
+        auto live = Registry::instance().getModels(p->id);
+        for (const auto& m : live) pushUnique(m);
+        if (live.empty()) {
+            for (const auto& m : p->fetched_models) pushUnique(m);
         }
-
-        static void pruneWindow(ModelState& st, long long nowSec, int todayUtc) {
-            while (!st.minute_stamps.empty() && (nowSec - st.minute_stamps.front()) >= 60) {
-                st.minute_stamps.pop_front();
-            }
-            if (st.day_utc != todayUtc) {
-                st.day_utc = todayUtc;
-                st.day_used = 0;
-                st.server_rpd_reset_at = 0;
-            }
-            if (st.server_tpm_reset_at > 0 && nowSec >= st.server_tpm_reset_at) {
-                st.server_tpm_remaining = st.server_tpm_limit;
-                st.server_tpm_reset_at = 0;
-            }
-            if (st.blocked_until > 0 && nowSec >= st.blocked_until) {
-                st.blocked_until = 0;
-            }
-        }
-
-    public:
-        static RateLimitTracker& instance() {
-            static RateLimitTracker t;
-            return t;
-        }
-
-        void loadFromConfig(const AppConfig& cfg) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            int today = currentUtcDayInt();
-            for (const auto& [k, u] : cfg.model_usage) {
-                auto& st = states_[normKey(k)];
-                if (u.day_utc == today) {
-                    st.day_utc = today;
-                    st.day_used = std::max(st.day_used, u.day_reqs);
-                } else {
-                    st.day_utc = today;
-                    st.day_used = 0;
-                }
-            }
-        }
-
-        void syncToConfig(AppConfig& cfg) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            int today = currentUtcDayInt();
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            for (auto& [k, st] : states_) {
-                if (k == kNimPoolKey) continue;
-                pruneWindow(st, nowSec, today);
-                if (st.day_used > 0) {
-                    auto& u = cfg.model_usage[k];
-                    u.day_utc = today;
-                    u.day_reqs = st.day_used;
-                }
-            }
-        }
-
-        void recordAttempt(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
-            std::wstring key = normKey(model);
-            if (key.empty()) return;
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int today = currentUtcDayInt();
-
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& st = states_[key];
-            pruneWindow(st, nowSec, today);
-            st.minute_stamps.push_back(nowSec);
-            st.day_used++;
-            if (cfgToPersist) {
-                auto& u = cfgToPersist->model_usage[key];
-                u.day_utc = today;
-                u.day_reqs = st.day_used;
-                cfgToPersist->save();
-            }
-        }
-
-        void recordNimAttempt() {
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int today = currentUtcDayInt();
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& st = states_[kNimPoolKey];
-            pruneWindow(st, nowSec, today);
-            st.minute_stamps.push_back(nowSec);
-            st.day_used++;
-        }
-
-        void markNimRateLimited(int retryAfterSec) {
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int waitSec = (retryAfterSec > 0 && retryAfterSec <= 300) ? retryAfterSec : 15;
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& st = states_[kNimPoolKey];
-            st.blocked_until = std::max(st.blocked_until, nowSec + waitSec);
-        }
-
-        QuotaSnapshot getNimSnapshot() {
-            QuotaSnapshot snap;
-            snap.rpm_limit = kNimRpmLimit;
-            snap.rpd_limit = 0;
-            snap.tpm_limit = 0;
-
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int today = currentUtcDayInt();
-
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto it = states_.find(kNimPoolKey);
-            if (it != states_.end()) {
-                auto& st = it->second;
-                pruneWindow(st, nowSec, today);
-                snap.rpm_used = static_cast<int>(st.minute_stamps.size());
-                if (!st.minute_stamps.empty()) {
-                    snap.rpm_reset_sec = std::max(1, static_cast<int>(60 - (nowSec - st.minute_stamps.front())));
-                }
-                snap.rpd_used = st.day_used;
-                if (st.blocked_until > nowSec) {
-                    snap.retry_wait_sec = static_cast<int>(st.blocked_until - nowSec);
-                }
-            }
-            snap.is_rpm_limited = (snap.rpm_used >= snap.rpm_limit);
-            return snap;
-        }
-
-        std::wstring formatNimPillQuota() {
-            QuotaSnapshot q = getNimSnapshot();
-            if (q.is_rpm_limited) {
-                return L"RPM " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) +
-                       L" (" + formatWaitDuration(q.rpm_reset_sec) + L")";
-            }
-            if (q.retry_wait_sec > 0) {
-                return L"WAIT " + formatWaitDuration(q.retry_wait_sec);
-            }
-            return std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m";
-        }
-
-        void updateFromServerHeaders(const std::wstring& model,
-                                     int limitReq, int remReq, int resetReqSec,
-                                     int limitTok, int remTok, int resetTokSec,
-                                     int retryAfterSec, DWORD statusCode,
-                                     AppConfig* cfgToPersist = nullptr) {
-            std::wstring key = normKey(model);
-            if (key.empty()) return;
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int today = currentUtcDayInt();
-
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& st = states_[key];
-            pruneWindow(st, nowSec, today);
-
-            bool dirtyDay = false;
-            if (limitReq > 0) st.server_rpd_limit = limitReq;
-            if (remReq >= 0) {
-                int effLim = (st.server_rpd_limit > 0) ? st.server_rpd_limit : getGroqLimits(model).rpd;
-                int srvUsed = std::clamp(effLim - remReq, 0, effLim);
-                if (srvUsed != st.day_used) {
-                    st.day_used = srvUsed;
-                    dirtyDay = true;
-                }
-            }
-            if (resetReqSec > 0) st.server_rpd_reset_at = nowSec + resetReqSec;
-
-            if (limitTok > 0) st.server_tpm_limit = limitTok;
-            if (remTok >= 0) st.server_tpm_remaining = remTok;
-            if (resetTokSec > 0) st.server_tpm_reset_at = nowSec + resetTokSec;
-
-            if (statusCode == 429) {
-                int waitSec = retryAfterSec;
-                if (waitSec <= 0 && resetTokSec > 0) waitSec = resetTokSec;
-                if (waitSec <= 0) waitSec = 15;
-                st.blocked_until = std::max(st.blocked_until, nowSec + waitSec);
-            }
-
-            if (dirtyDay && cfgToPersist) {
-                auto& u = cfgToPersist->model_usage[key];
-                u.day_utc = today;
-                u.day_reqs = st.day_used;
-                cfgToPersist->save();
-            }
-        }
-
-        QuotaSnapshot getSnapshot(const std::wstring& model) {
-            QuotaSnapshot snap;
-            ModelQuotaLimits base = getGroqLimits(model);
-            snap.rpm_limit = base.rpm;
-            snap.rpd_limit = base.rpd;
-            snap.tpm_limit = base.tpm;
-            snap.tpd_limit = base.tpd;
-
-            std::wstring key = normKey(model);
-            long long nowSec = static_cast<long long>(std::time(nullptr));
-            int today = currentUtcDayInt();
-
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto it = states_.find(key);
-            if (it != states_.end()) {
-                auto& st = it->second;
-                pruneWindow(st, nowSec, today);
-
-                snap.rpm_used = static_cast<int>(st.minute_stamps.size());
-                if (!st.minute_stamps.empty()) {
-                    snap.rpm_reset_sec = std::max(1, static_cast<int>(60 - (nowSec - st.minute_stamps.front())));
-                }
-                if (st.server_rpd_limit > 0) snap.rpd_limit = st.server_rpd_limit;
-                snap.rpd_used = std::clamp(st.day_used, 0, snap.rpd_limit);
-                snap.rpd_reset_sec = (st.server_rpd_reset_at > nowSec)
-                    ? static_cast<int>(st.server_rpd_reset_at - nowSec)
-                    : secondsUntilUtcMidnight();
-
-                if (st.server_tpm_limit > 0) snap.tpm_limit = st.server_tpm_limit;
-                snap.tpm_remaining = st.server_tpm_remaining;
-                if (st.server_tpm_reset_at > nowSec) {
-                    snap.tpm_reset_sec = static_cast<int>(st.server_tpm_reset_at - nowSec);
-                }
-                if (st.blocked_until > nowSec) {
-                    snap.retry_wait_sec = static_cast<int>(st.blocked_until - nowSec);
-                }
-            } else {
-                snap.rpd_reset_sec = secondsUntilUtcMidnight();
-            }
-
-            snap.is_rpm_limited = (snap.rpm_used >= snap.rpm_limit);
-            snap.is_rpd_limited = (snap.rpd_used >= snap.rpd_limit);
-            snap.is_tpm_limited = (snap.tpm_remaining >= 0 && snap.tpm_remaining < 250 && snap.tpm_reset_sec > 0);
-            return snap;
-        }
-
-        std::wstring formatPillQuota(const std::wstring& model) {
-            QuotaSnapshot q = getSnapshot(model);
-            if (q.is_rpd_limited) {
-                return L"RPD " + std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) +
-                       L" (" + formatWaitDuration(q.rpd_reset_sec) + L")";
-            }
-            if (q.is_rpm_limited) {
-                return L"RPM " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) +
-                       L" (" + formatWaitDuration(q.rpm_reset_sec) + L")";
-            }
-            if (q.retry_wait_sec > 0) {
-                return L"WAIT " + formatWaitDuration(q.retry_wait_sec);
-            }
-            return std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m " +
-                   std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
-        }
-
-        std::wstring formatModelStatusLine(const std::wstring& model) {
-            QuotaSnapshot q = getSnapshot(model);
-            std::wstring out = shortModelName(1, model) + L": " +
-                std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m \u00B7 " +
-                std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
-            if (q.is_rpd_limited) {
-                out += L" [RPD " + formatWaitDuration(q.rpd_reset_sec) + L"]";
-            } else if (q.is_rpm_limited) {
-                out += L" [RPM " + formatWaitDuration(q.rpm_reset_sec) + L"]";
-            } else if (q.retry_wait_sec > 0) {
-                out += L" [Wait " + formatWaitDuration(q.retry_wait_sec) + L"]";
-            } else if (q.tpm_remaining >= 0) {
-                out += L" \u00B7 " + formatCompactTokens(q.tpm_remaining) + L"/" + formatCompactTokens(q.tpm_limit);
-            }
-            return out;
-        }
-
-        std::wstring formatGroqQuotaLine() {
-            auto list = Registry::instance().getModels(1);
-            if (list.empty()) return L"Groq Quota: Save Groq API key & click Refresh Models";
-            std::wstring out = L"Groq Quota: ";
-            size_t cap = std::min<size_t>(list.size(), 4);
-            for (size_t i = 0; i < cap; ++i) {
-                if (i > 0) out += L"  \u00B7  ";
-                QuotaSnapshot q = getSnapshot(list[i]);
-                std::wstring nm = shortModelName(1, list[i]);
-                if (nm.size() > 12) nm = nm.substr(0, 12);
-                out += nm + L" " + std::to_wstring(q.rpm_used) + L"/" + std::to_wstring(q.rpm_limit) + L"m " +
-                       std::to_wstring(q.rpd_used) + L"/" + std::to_wstring(q.rpd_limit) + L"d";
-            }
-            return out;
-        }
-
-        std::wstring formatNimQuotaLine() {
-            QuotaSnapshot nq = getNimSnapshot();
-            std::wstring out = L"NVIDIA NIM Quota: " + std::to_wstring(nq.rpm_used) + L"/" +
-                std::to_wstring(nq.rpm_limit) + L" req/min  \u00B7  " +
-                std::to_wstring(nq.rpd_used) + L" requests today";
-            if (nq.is_rpm_limited) out += L"  (resets in " + formatWaitDuration(nq.rpm_reset_sec) + L")";
-            else if (nq.retry_wait_sec > 0) out += L"  (cooldown " + formatWaitDuration(nq.retry_wait_sec) + L")";
-            return out;
-        }
-
-        void clearAll(AppConfig* cfgToPersist = nullptr) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            states_.clear();
-            if (cfgToPersist) {
-                for (auto& [k, u] : cfgToPersist->model_usage) {
-                    u.day_reqs = 0;
-                    u.day_utc = currentUtcDayInt();
-                }
-                cfgToPersist->save();
-            }
-        }
-    };
-
-    inline std::wstring formatCompactModelLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
-        if (model.empty()) return L"Select Model";
-        std::wstring name = shortModelName(provider, model);
-        if (name.size() > 22) name = name.substr(0, 20) + L"..";
-        std::wstring eff = clampThinkingLevel(provider, model, requestedLevel);
-        return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
+        return out;
     }
 
-    inline std::wstring formatModelPillLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
-        if (model.empty()) return L"Select Model";
-        std::wstring name = shortModelName(provider, model);
-        std::wstring eff = clampThinkingLevel(provider, model, requestedLevel);
-        std::wstring base = (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
-        if (provider == 1) {
-            base += L" \u00B7 " + RateLimitTracker::instance().formatPillQuota(model);
-        } else if (provider == 2) {
-            base += L" \u00B7 " + RateLimitTracker::instance().formatNimPillQuota();
-        }
-        return base;
-    }
-
-    // STRICTLY fetched-only models for a single provider (Settings UI — completely separate per provider!)
-    inline std::vector<std::wstring> getAllCatalogModelsForProvider(int provider, const AppConfig* cfg = nullptr) {
-        if (cfg && !cfg->hasApiKeyForProvider(provider)) {
-            return {};
-        }
-        return Registry::instance().getModels(provider);
-    }
-
-    // Strictly enabled fetched models for a single provider (returns empty if user disabled all models for this provider)
-    inline std::vector<std::wstring> getEnabledModelsForProvider(int provider, const AppConfig& cfg) {
-        auto all = getAllCatalogModelsForProvider(provider, &cfg);
-        if (all.empty()) return {};
+    inline std::vector<std::wstring> getEnabledModelsForProvider(int providerIdx, const AppConfig& cfg) {
+        auto all = getAllCatalogModelsForProvider(providerIdx, cfg);
         std::vector<std::wstring> enabled;
         for (const auto& m : all) {
-            if (!cfg.isModelDisabled(provider, m)) enabled.push_back(m);
+            if (!cfg.isModelDisabled(providerIdx, m)) enabled.push_back(m);
         }
         return enabled;
     }
 
-    // Unified mixed list of ALL enabled fetched models across all configured providers (for ? Search Bar selector!)
+    // Unified flat mixed list of ALL enabled models across all configured providers (active provider first)
     inline std::vector<ModelEntry> getAllEnabledMixedModels(const AppConfig& cfg) {
         std::vector<ModelEntry> out;
-        int firstProv = std::clamp(cfg.ai_provider, 0, 2);
-        int order[3] = { firstProv, (firstProv + 1) % 3, (firstProv + 2) % 3 };
-        for (int p : order) {
-            if (!cfg.hasApiKeyForProvider(p)) continue;
-            auto list = getEnabledModelsForProvider(p, cfg);
+        int n = static_cast<int>(cfg.ai_providers.size());
+        if (n == 0) return out;
+        int first = cfg.clampProviderIdx(cfg.ai_provider);
+        for (int off = 0; off < n; ++off) {
+            int idx = (first + off) % n;
+            if (!cfg.hasApiKeyForProvider(idx)) continue;
+            auto list = getEnabledModelsForProvider(idx, cfg);
             for (const auto& m : list) {
-                out.push_back({ p, m });
+                out.push_back({ idx, m });
             }
         }
         return out;
     }
 
-    // Ensures a provider's active primary model is strictly from its OWN enabled fetched models (never mixed!)
-    inline void ensurePrimaryModelEnabled(AppConfig& cfg, int provider) {
-        std::wstring& primary = (provider == 1) ? cfg.groq_model
-                              : ((provider == 2) ? cfg.nvidia_model : cfg.gemini_model);
-        auto enabled = getEnabledModelsForProvider(provider, cfg);
+    inline void ensurePrimaryModelEnabled(AppConfig& cfg, int providerIdx) {
+        auto* p = cfg.getProvider(providerIdx);
+        if (!p) return;
+        auto enabled = getEnabledModelsForProvider(providerIdx, cfg);
         if (enabled.empty()) return;
-        std::wstring lowP = lowerCopy(AppConfig::trim(primary));
+        std::wstring lowP = lowerCopy(AppConfig::trim(p->active_model));
         for (const auto& m : enabled) {
             if (lowerCopy(m) == lowP) {
-                primary = m;
+                p->active_model = m;
                 return;
             }
         }
-        primary = enabled.front();
+        p->active_model = enabled.front();
     }
 
-    // Ensures active ai_provider points to a configured provider with fetched models (if any exist)
     inline void ensureValidActiveProvider(AppConfig& cfg) {
-        for (int p = 0; p < 3; ++p) ensurePrimaryModelEnabled(cfg, p);
-        int cur = std::clamp(cfg.ai_provider, 0, 2);
-        if (cfg.hasApiKeyForProvider(cur) && !getEnabledModelsForProvider(cur, cfg).empty()) {
-            return;
-        }
-        for (int p = 0; p < 3; ++p) {
-            if (cfg.hasApiKeyForProvider(p) && !getEnabledModelsForProvider(p, cfg).empty()) {
-                cfg.ai_provider = p;
+        int n = static_cast<int>(cfg.ai_providers.size());
+        if (n == 0) { cfg.ai_provider = 0; return; }
+        for (int i = 0; i < n; ++i) ensurePrimaryModelEnabled(cfg, i);
+        int cur = cfg.clampProviderIdx(cfg.ai_provider);
+        cfg.ai_provider = cur;
+        if (cfg.hasApiKeyForProvider(cur) && !getEnabledModelsForProvider(cur, cfg).empty()) return;
+        for (int i = 0; i < n; ++i) {
+            if (cfg.hasApiKeyForProvider(i) && !getEnabledModelsForProvider(i, cfg).empty()) {
+                cfg.ai_provider = i;
                 return;
             }
         }
-        for (int p = 0; p < 3; ++p) {
-            if (cfg.hasApiKeyForProvider(p)) {
-                cfg.ai_provider = p;
+        for (int i = 0; i < n; ++i) {
+            if (cfg.hasApiKeyForProvider(i)) {
+                cfg.ai_provider = i;
                 return;
             }
         }
     }
-
-    // Thread-safe active tracker for per-model prompts sent & responses generated
-    class UsageTracker {
-        std::mutex mtx_;
-        std::map<std::wstring, ModelUsageEntry> stats_;
-    public:
-        static UsageTracker& instance() {
-            static UsageTracker t;
-            return t;
-        }
-
-        static std::wstring normalizeKey(const std::wstring& model) {
-            return lowerCopy(AppConfig::trim(model));
-        }
-
-        void loadFromConfig(const AppConfig& cfg) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            stats_ = cfg.model_usage;
-        }
-
-        void syncToConfig(AppConfig& cfg) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            for (const auto& [k, u] : stats_) {
-                auto& dst = cfg.model_usage[k];
-                dst.prompts = u.prompts;
-                dst.responses = u.responses;
-                dst.last_used = u.last_used;
-            }
-        }
-
-        void recordPrompt(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
-            std::wstring key = normalizeKey(model);
-            if (key.empty()) return;
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& e = stats_[key];
-            e.prompts++;
-            e.last_used = static_cast<long long>(std::time(nullptr));
-            if (cfgToPersist) {
-                auto& dst = cfgToPersist->model_usage[key];
-                dst.prompts = e.prompts;
-                dst.responses = e.responses;
-                dst.last_used = e.last_used;
-                cfgToPersist->save();
-            }
-        }
-
-        void recordResponse(const std::wstring& model, AppConfig* cfgToPersist = nullptr) {
-            std::wstring key = normalizeKey(model);
-            if (key.empty()) return;
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto& e = stats_[key];
-            e.responses++;
-            e.last_used = static_cast<long long>(std::time(nullptr));
-            if (cfgToPersist) {
-                auto& dst = cfgToPersist->model_usage[key];
-                dst.prompts = e.prompts;
-                dst.responses = e.responses;
-                dst.last_used = e.last_used;
-                cfgToPersist->save();
-            }
-        }
-
-        ModelUsageEntry getForModel(const std::wstring& model) {
-            std::wstring key = normalizeKey(model);
-            std::lock_guard<std::mutex> lock(mtx_);
-            auto it = stats_.find(key);
-            if (it == stats_.end()) return {};
-            return it->second;
-        }
-
-        std::vector<std::pair<std::wstring, ModelUsageEntry>> getAllSorted() {
-            std::vector<std::pair<std::wstring, ModelUsageEntry>> out;
-            {
-                std::lock_guard<std::mutex> lock(mtx_);
-                for (const auto& kv : stats_) {
-                    if (kv.second.prompts > 0 || kv.second.responses > 0) {
-                        out.push_back(kv);
-                    }
-                }
-            }
-            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-                if (a.second.responses != b.second.responses) return a.second.responses > b.second.responses;
-                if (a.second.prompts != b.second.prompts) return a.second.prompts > b.second.prompts;
-                return a.second.last_used > b.second.last_used;
-            });
-            return out;
-        }
-
-        void clearAll(AppConfig* cfgToPersist = nullptr) {
-            std::lock_guard<std::mutex> lock(mtx_);
-            stats_.clear();
-            if (cfgToPersist) {
-                cfgToPersist->model_usage.clear();
-                cfgToPersist->save();
-            }
-        }
-    };
 
 } // namespace AiModels

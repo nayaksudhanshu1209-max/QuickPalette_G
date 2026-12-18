@@ -25,10 +25,6 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kFieldMark = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 5;
-    static constexpr wchar_t kGeminiHost[] = L"generativelanguage.googleapis.com";
-    static constexpr wchar_t kGroqHost[]   = L"api.groq.com";
-    static constexpr wchar_t kNvidiaHost[] = L"integrate.api.nvidia.com";
-
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
@@ -43,7 +39,12 @@ class QuickAnswerPlugin : public IPlugin {
     };
 
     struct ModelTarget {
-        int provider = 0; // 0 = Gemini, 1 = Groq, 2 = NVIDIA NIM
+        int provider_idx = 0;
+        std::wstring provider_id;
+        std::wstring provider_name;
+        std::wstring base_url;
+        int format = 0; // 0 = OpenAI-Compatible, 1 = Gemini Native
+        std::wstring api_key;
         std::wstring model;
     };
 
@@ -120,9 +121,8 @@ class QuickAnswerPlugin : public IPlugin {
         return s;
     }
 
-    static std::wstring cooldownKey(int provider, const std::wstring& model) {
-        const wchar_t* pref = (provider == 1) ? L"groq|" : ((provider == 2) ? L"nvidia|" : L"gemini|");
-        return std::wstring(pref) + toLower(model);
+    static std::wstring cooldownKey(const std::wstring& providerId, const std::wstring& model) {
+        return toLower(providerId) + L"|" + toLower(model);
     }
 
     // ==================== PAYLOAD & JSON HELPERS ====================
@@ -552,13 +552,13 @@ class QuickAnswerPlugin : public IPlugin {
                 low.find("has been decommissioned") != std::string::npos);
     }
 
-    void markModelCooldownMs(int provider, const std::wstring& model, ULONGLONG durationMs) {
+    void markModelCooldownMs(const std::wstring& providerId, const std::wstring& model, ULONGLONG durationMs) {
         if (durationMs == 0) return;
         std::lock_guard<std::mutex> lock(model_mtx_);
-        model_cooldown_until_[cooldownKey(provider, model)] = GetTickCount64() + durationMs;
+        model_cooldown_until_[cooldownKey(providerId, model)] = GetTickCount64() + durationMs;
     }
 
-    void markModelCooldown(int provider, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
+    void markModelCooldown(const std::wstring& providerId, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
         ULONGLONG durationMs = 0;
         if (status == 503 || status == 500 || status == 502 || status == 504) {
             durationMs = 180000ULL;
@@ -571,162 +571,119 @@ class QuickAnswerPlugin : public IPlugin {
         } else if (status == 404 || status == 410) {
             durationMs = 86400000ULL;
         }
-        markModelCooldownMs(provider, model, durationMs);
+        markModelCooldownMs(providerId, model, durationMs);
     }
 
-    bool isModelCoolingDown(int provider, const std::wstring& model) {
+    bool isModelCoolingDown(const std::wstring& providerId, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
+        auto it = model_cooldown_until_.find(cooldownKey(providerId, model));
         if (it == model_cooldown_until_.end()) return false;
         return GetTickCount64() < it->second;
     }
 
-    bool isModelBlockedForSession(int provider, const std::wstring& model) {
+    bool isModelBlockedForSession(const std::wstring& providerId, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
+        auto it = model_cooldown_until_.find(cooldownKey(providerId, model));
         if (it == model_cooldown_until_.end()) return false;
         ULONGLONG now = GetTickCount64();
         return it->second > now && (it->second - now) > 600000ULL;
     }
 
-    void recordModelTtft(int provider, const std::wstring& model, double ttftMs) {
+    void recordModelTtft(const std::wstring& providerId, const std::wstring& model, double ttftMs) {
         if (ttftMs < 1.0) return;
         std::lock_guard<std::mutex> lock(model_mtx_);
-        std::wstring k = cooldownKey(provider, model);
+        std::wstring k = cooldownKey(providerId, model);
         auto it = model_ttft_ema_ms_.find(k);
         if (it == model_ttft_ema_ms_.end()) model_ttft_ema_ms_[k] = ttftMs;
         else it->second = it->second * 0.65 + ttftMs * 0.35;
     }
 
-    double getModelTtftMs(int provider, const std::wstring& model) {
+    double getModelTtftMs(const std::wstring& providerId, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_ttft_ema_ms_.find(cooldownKey(provider, model));
+        auto it = model_ttft_ema_ms_.find(cooldownKey(providerId, model));
         return (it == model_ttft_ema_ms_.end()) ? 2500.0 : it->second;
     }
 
-    static int rankGeminiModel(const std::string& lowName) {
-        bool isGemini = (lowName.rfind("gemini-", 0) == 0);
-        bool isGemma  = (lowName.rfind("gemma-4-", 0) == 0);
-        if (!isGemini && !isGemma) return -1;
-
-        static const char* kExcluded[] = {
-            "image", "tts", "audio", "embedding", "aqa", "robotics",
-            "computer-use", "deep-research", "live", "imagen", "veo",
-            "thinking-exp", "learnlm", "vision", "customtools"
-        };
-        for (const char* ex : kExcluded) {
-            if (lowName.find(ex) != std::string::npos) return -1;
-        }
-
-        int score = 0;
-        if (lowName.find("4-hydrogen") != std::string::npos) score += 420;
-        else if (lowName.find("3.8-flash") != std::string::npos) score += 380;
-        else if (lowName.find("3.5-flash-lite") != std::string::npos) score += 360;
-        else if (lowName.find("3.1-flash-lite") != std::string::npos) score += 340;
-        else if (lowName.find("flash-lite") != std::string::npos) score += 300;
-        else if (lowName.find("flash") != std::string::npos) score += 260;
-        else if (isGemma && lowName.find("31b") != std::string::npos) score += 180;
-        else if (isGemma) score += 140;
-        else if (lowName.find("4-neon") != std::string::npos || lowName.find("4-carbon") != std::string::npos ||
-                 lowName.find("pro") != std::string::npos) score += 60;
-        else return -1;
-
-        if (lowName.find("preview") == std::string::npos &&
-            lowName.find("-exp") == std::string::npos &&
-            lowName.find("experimental") == std::string::npos) {
-            score += 80;
-        }
-        return score;
-    }
-
-    static int rankGroqModel(const std::string& lowName) {
-        if (lowName.empty()) return -1;
+    static bool isExcludedNonChatModel(const std::string& lowName) {
         static const char* kExcluded[] = {
             "whisper", "tts", "orpheus", "playai", "guard", "safeguard",
-            "embed", "rerank", "moderation", "audio", "speech", "compound", "distil-whisper"
+            "embed", "rerank", "moderation", "audio", "speech", "parakeet",
+            "imagen", "veo", "diffusion", "flux", "sdxl", "dall-e", "realtime",
+            "transcribe", "aqa", "robotics", "computer-use", "deep-research",
+            "bionemo", "alphafold", "proteina", "nvclip", "deplot", "riva",
+            "translate", "ocr", "parse", "reward", "corrdiff", "fourcastnet",
+            "molmim", "diffdock", "openfold", "esmfold", "boltz"
         };
         for (const char* ex : kExcluded) {
-            if (lowName.find(ex) != std::string::npos) return -1;
+            if (lowName.find(ex) != std::string::npos) return true;
         }
-        if (lowName == "openai/gpt-oss-120b") return 420;
-        if (lowName.find("qwen3.8") != std::string::npos || lowName.find("qwen3") != std::string::npos) return 395;
-        if (lowName.find("llama-3.3-70b") != std::string::npos) return 385;
-        if (lowName.find("llama-4-maverick") != std::string::npos) return 375;
-        if (lowName.find("llama-4-scout") != std::string::npos) return 365;
-        if (lowName == "openai/gpt-oss-20b") return 350;
-        if (lowName.find("kimi") != std::string::npos) return 340;
-        if (lowName.find("llama-3.1-8b") != std::string::npos) return 310;
-        if (lowName.find("allam") != std::string::npos) return 260;
-        return 200;
+        return false;
     }
 
-    static std::vector<std::wstring> fetchGeminiModelsSync(const std::wstring& apiKey) {
-        if (apiKey.empty()) return {};
+    static std::vector<std::wstring> fetchProviderModelsSync(const AiProviderProfile& prof) {
+        std::wstring key = HttpUtils::sanitizeApiKey(prof.api_key);
+        if (key.empty() || prof.base_url.empty()) return {};
+
+        HttpUtils::HttpsUrlParts url;
+        if (!HttpUtils::parseHttpsUrl(prof.base_url, url)) return {};
+
         std::string resp;
         DWORD status = 0;
         std::wstring err;
-        std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(apiKey) };
-        if (!HttpUtils::httpsRequest(L"GET", kGeminiHost, L"/v1beta/models?pageSize=200",
-                                     headers, "", 10, resp, status, err) || status != 200) {
-            return {};
+
+        if (prof.isGeminiNative()) {
+            std::wstring path = HttpUtils::joinPath(url.base_path, L"/models?pageSize=200");
+            std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(key) };
+            if (!HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 12, resp, status, err) || status != 200) {
+                return {};
+            }
+
+            size_t modelsPos = resp.find("\"models\"");
+            if (modelsPos == std::string::npos) return {};
+            size_t arrStart = resp.find('[', modelsPos);
+            if (arrStart == std::string::npos) return {};
+
+            std::vector<std::wstring> out;
+            size_t pos = arrStart + 1;
+            while (pos < resp.size() && out.size() < 80) {
+                while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
+                    pos++;
+                if (pos >= resp.size() || resp[pos] == ']') break;
+                if (resp[pos] != '{') { pos++; continue; }
+
+                size_t objStart = pos;
+                skipJsonValue(resp, pos);
+                std::string obj = resp.substr(objStart, pos - objStart);
+                if (obj.find("\"generateContent\"") == std::string::npos) continue;
+
+                std::string name = extractTopLevelString(obj, "name");
+                if (name.rfind("models/", 0) == 0) name = name.substr(7);
+                if (name.empty()) continue;
+                std::string low = toLowerAscii(name);
+                if (isExcludedNonChatModel(low) || low.find("image") != std::string::npos) continue;
+
+                std::wstring wName = AppConfig::fromUtf8(name);
+                bool dup = false;
+                for (const auto& e : out) if (toLower(e) == toLower(wName)) { dup = true; break; }
+                if (!dup) out.push_back(std::move(wName));
+            }
+            return out;
         }
 
-        size_t modelsPos = resp.find("\"models\"");
-        if (modelsPos == std::string::npos) return {};
-        size_t arrStart = resp.find('[', modelsPos);
-        if (arrStart == std::string::npos) return {};
-
-        std::vector<std::pair<int, std::wstring>> ranked;
-        size_t pos = arrStart + 1;
-        while (pos < resp.size()) {
-            while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
-                pos++;
-            if (pos >= resp.size() || resp[pos] == ']') break;
-            if (resp[pos] != '{') { pos++; continue; }
-
-            size_t objStart = pos;
-            skipJsonValue(resp, pos);
-            std::string obj = resp.substr(objStart, pos - objStart);
-            if (obj.find("\"generateContent\"") == std::string::npos) continue;
-
-            std::string name = extractTopLevelString(obj, "name");
-            if (name.rfind("models/", 0) == 0) name = name.substr(7);
-            if (name.empty()) continue;
-
-            int score = rankGeminiModel(toLowerAscii(name));
-            if (score > 0) ranked.push_back({ score, AppConfig::fromUtf8(name) });
-        }
-
-        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<std::wstring> out;
-        for (const auto& item : ranked) {
-            if (out.size() >= 12) break;
-            bool dup = false;
-            for (const auto& e : out) if (toLower(e) == toLower(item.second)) { dup = true; break; }
-            if (!dup) out.push_back(item.second);
-        }
-        return out;
-    }
-
-    static std::vector<std::wstring> fetchGroqModelsSync(const std::wstring& apiKey) {
-        if (apiKey.empty()) return {};
-        std::string resp;
-        DWORD status = 0;
-        std::wstring err;
-        std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(apiKey) };
-        if (!HttpUtils::httpsRequest(L"GET", kGroqHost, L"/openai/v1/models",
-                                     headers, "", 10, resp, status, err) || status != 200) {
+        // Standard OpenAI-Compatible GET {base_url}/models
+        std::wstring path = HttpUtils::joinPath(url.base_path, L"/models");
+        std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
+        if (!HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 12, resp, status, err) || status != 200) {
             return {};
         }
 
         size_t dataPos = resp.find("\"data\"");
-        if (dataPos == std::string::npos) return {};
-        size_t arrStart = resp.find('[', dataPos);
+        size_t arrStart = (dataPos != std::string::npos) ? resp.find('[', dataPos) : resp.find('[');
         if (arrStart == std::string::npos) return {};
 
-        std::vector<std::pair<int, std::wstring>> ranked;
+        std::vector<std::wstring> out;
         size_t pos = arrStart + 1;
-        while (pos < resp.size()) {
+        while (pos < resp.size() && out.size() < 200) {
             while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
                 pos++;
             if (pos >= resp.size() || resp[pos] == ']') break;
@@ -742,140 +699,45 @@ class QuickAnswerPlugin : public IPlugin {
             }
             std::string id = extractTopLevelString(obj, "id");
             if (id.empty()) continue;
+            if (isExcludedNonChatModel(toLowerAscii(id))) continue;
 
-            int score = rankGroqModel(toLowerAscii(id));
-            if (score > 0) ranked.push_back({ score, AppConfig::fromUtf8(id) });
-        }
-
-        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<std::wstring> out;
-        for (const auto& item : ranked) {
-            if (out.size() >= 12) break;
+            std::wstring wId = AppConfig::fromUtf8(id);
             bool dup = false;
-            for (const auto& e : out) if (toLower(e) == toLower(item.second)) { dup = true; break; }
-            if (!dup) out.push_back(item.second);
+            for (const auto& e : out) if (toLower(e) == toLower(wId)) { dup = true; break; }
+            if (!dup) out.push_back(std::move(wId));
         }
         return out;
     }
 
-
-    static int rankNvidiaModel(const std::string& lowName) {
-        if (lowName.empty()) return -1;
-        static const char* kExcluded[] = {
-            "embed", "rerank", "reward", "guard", "safety", "parse", "ocr",
-            "riva", "translate", "whisper", "tts", "audio", "speech", "parakeet",
-            "diffusion", "flux", "sdxl", "cosmos", "paligemma", "usdcode", "bionemo",
-            "evo-", "alphafold", "proteina", "nvclip", "clip", "grounding", "detect",
-            "segment", "deplot", "neva", "fuyu", "vila", "trellis", "edify", "corrdiff",
-            "fourcastnet", "molmim", "diffdock", "openfold", "esmfold", "boltz"
-        };
-        for (const char* ex : kExcluded) {
-            if (lowName.find(ex) != std::string::npos) return -1;
+    void prewarmConfiguredProviders() const {
+        if (!ctx_ || !ctx_->config) return;
+        for (const auto& p : ctx_->config->ai_providers) {
+            if (p.isConfigured()) HttpUtils::prewarmUrl(p.base_url);
         }
-
-        int score = 100;
-        if (lowName == "meta/llama-3.3-70b-instruct") score = 430;
-        else if (lowName.find("deepseek-v4-flash") != std::string::npos) score = 420;
-        else if (lowName.find("deepseek-v3.2") != std::string::npos) score = 415;
-        else if (lowName.find("deepseek-v4-pro") != std::string::npos) score = 410;
-        else if (lowName.find("nemotron-3.5-super-vl") != std::string::npos) score = 405;
-        else if (lowName.find("nemotron-3-super-120b") != std::string::npos) score = 400;
-        else if (lowName.find("llama-3.3-nemotron-super-49b-v1.5") != std::string::npos) score = 395;
-        else if (lowName.find("llama-3.3-nemotron-super-49b") != std::string::npos) score = 390;
-        else if (lowName.find("qwen3-next-80b") != std::string::npos || lowName.find("qwen3.6") != std::string::npos) score = 385;
-        else if (lowName.find("gpt-oss-120b") != std::string::npos) score = 380;
-        else if (lowName.find("llama-4-maverick") != std::string::npos) score = 375;
-        else if (lowName.find("llama-4-scout") != std::string::npos) score = 370;
-        else if (lowName.find("nemotron-3-nano-30b") != std::string::npos) score = 365;
-        else if (lowName.find("nemotron-3.5-lightning") != std::string::npos) score = 360;
-        else if (lowName.find("deepseek-r1") != std::string::npos) score = 355;
-        else if (lowName.find("kimi-k2") != std::string::npos || lowName.find("kimi-k3") != std::string::npos) score = 340;
-        else if (lowName.find("glm-5") != std::string::npos || lowName.find("glm-4.7") != std::string::npos) score = 335;
-        else if (lowName.find("minimax-m3") != std::string::npos) score = 330;
-        else if (lowName.find("mistral-nemotron") != std::string::npos) score = 320;
-        else if (lowName.find("gpt-oss-20b") != std::string::npos) score = 310;
-        else if (lowName.find("llama-3.1-70b") != std::string::npos) score = 300;
-        else if (lowName.find("qwen") != std::string::npos || lowName.find("llama") != std::string::npos ||
-                 lowName.find("nemotron") != std::string::npos || lowName.find("deepseek") != std::string::npos ||
-                 lowName.find("mistral") != std::string::npos || lowName.find("phi-4") != std::string::npos ||
-                 lowName.find("gemma") != std::string::npos) score = 200;
-        else return -1;
-        return score;
-    }
-
-    static std::vector<std::wstring> fetchNvidiaModelsSync(const std::wstring& apiKey) {
-        if (apiKey.empty()) return {};
-        std::string resp;
-        DWORD status = 0;
-        std::wstring err;
-        std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(apiKey) };
-        if (!HttpUtils::httpsRequest(L"GET", kNvidiaHost, L"/v1/models",
-                                     headers, "", 12, resp, status, err) || status != 200) {
-            return {};
-        }
-
-        size_t dataPos = resp.find("\"data\"");
-        if (dataPos == std::string::npos) return {};
-        size_t arrStart = resp.find('[', dataPos);
-        if (arrStart == std::string::npos) return {};
-
-        std::vector<std::pair<int, std::wstring>> ranked;
-        size_t pos = arrStart + 1;
-        while (pos < resp.size()) {
-            while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
-                pos++;
-            if (pos >= resp.size() || resp[pos] == ']') break;
-            if (resp[pos] != '{') { pos++; continue; }
-
-            size_t objStart = pos;
-            skipJsonValue(resp, pos);
-            std::string obj = resp.substr(objStart, pos - objStart);
-
-            std::string id = extractTopLevelString(obj, "id");
-            if (id.empty()) continue;
-
-            int score = rankNvidiaModel(toLowerAscii(id));
-            if (score > 0) ranked.push_back({ score, AppConfig::fromUtf8(id) });
-        }
-
-        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<std::wstring> out;
-        for (const auto& item : ranked) {
-            if (out.size() >= 20) break;
-            bool dup = false;
-            for (const auto& e : out) if (toLower(e) == toLower(item.second)) { dup = true; break; }
-            if (!dup) out.push_back(item.second);
-        }
-        return out;
     }
 
     void triggerBackgroundModelDiscovery(bool forceRefresh = false) {
         if (!ctx_ || !ctx_->config) return;
-        std::wstring gKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
-        std::wstring qKey = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
-        std::wstring nKey = HttpUtils::sanitizeApiKey(ctx_->config->nvidia_api_key);
-
-        bool needG = !gKey.empty() && (forceRefresh || !AiModels::Registry::instance().isLoaded(0));
-        bool needQ = !qKey.empty() && (forceRefresh || !AiModels::Registry::instance().isLoaded(1));
-        bool needN = !nKey.empty() && (forceRefresh || !AiModels::Registry::instance().isLoaded(2));
-        if (!needG && !needQ && !needN) return;
+        std::vector<AiProviderProfile> toFetch;
+        for (const auto& p : ctx_->config->ai_providers) {
+            if (!p.isConfigured()) continue;
+            if (forceRefresh || !AiModels::Registry::instance().isLoaded(p.id)) {
+                toFetch.push_back(p);
+            }
+        }
+        if (toFetch.empty()) return;
 
         bool expected = false;
         if (!bg_fetching_models_.compare_exchange_strong(expected, true)) return;
 
-        std::thread([this, gKey, qKey, nKey, needG, needQ, needN]() {
+        std::thread([this, toFetch]() {
             bool anyFetched = false;
-            if (needG) {
-                auto list = fetchGeminiModelsSync(gKey);
-                if (!list.empty()) { AiModels::Registry::instance().setGeminiModels(list); anyFetched = true; }
-            }
-            if (needQ) {
-                auto list = fetchGroqModelsSync(qKey);
-                if (!list.empty()) { AiModels::Registry::instance().setGroqModels(list); anyFetched = true; }
-            }
-            if (needN) {
-                auto list = fetchNvidiaModelsSync(nKey);
-                if (!list.empty()) { AiModels::Registry::instance().setNvidiaModels(list); anyFetched = true; }
+            for (const auto& prof : toFetch) {
+                auto list = fetchProviderModelsSync(prof);
+                if (!list.empty()) {
+                    AiModels::Registry::instance().setModels(prof.id, list);
+                    anyFetched = true;
+                }
             }
             if (anyFetched && ctx_ && ctx_->config) {
                 AiModels::Registry::instance().syncToConfig(*ctx_->config);
@@ -886,80 +748,69 @@ class QuickAnswerPlugin : public IPlugin {
         }).detach();
     }
 
-    std::vector<ModelTarget> buildCandidateTargets(int primaryProvider,
-                                                   const std::wstring& geminiPrimary,
-                                                   const std::wstring& groqPrimary,
-                                                   const std::wstring& nvidiaPrimary,
-                                                   bool hasGeminiKey,
-                                                   bool hasGroqKey,
-                                                   bool hasNvidiaKey,
+    std::vector<ModelTarget> buildCandidateTargets(const std::vector<AiProviderProfile>& providers,
+                                                   int primaryProviderIdx,
                                                    bool autoFailover,
                                                    bool hasImages,
                                                    const std::set<std::wstring>& disabledModels) {
         std::vector<ModelTarget> ordered;
-        auto hasKeyFor = [&](int prov) {
-            if (prov == 0) return hasGeminiKey;
-            if (prov == 1) return hasGroqKey;
-            if (prov == 2) return hasNvidiaKey;
-            return false;
-        };
-        auto isDisabled = [&](int prov, const std::wstring& m) {
-            return disabledModels.count(AppConfig::modelDisableKey(prov, m)) > 0;
-        };
-        auto addUnique = [&](int prov, const std::wstring& m) {
-            if (m.empty() || !hasKeyFor(prov)) return;
-            if (isDisabled(prov, m)) return;
-            if (prov == 1 && hasImages && !AiModels::isGroqVisionModel(m)) return;
-            if (prov == 2 && hasImages && !AiModels::isNvidiaVisionModel(m)) return;
+        int n = static_cast<int>(providers.size());
+        if (n == 0) return ordered;
 
-            std::wstring low = toLower(m);
+        auto isDisabled = [&](const std::wstring& provId, const std::wstring& m) {
+            return disabledModels.count(AppConfig::modelDisableKeyById(provId, m)) > 0;
+        };
+
+        auto addUnique = [&](int pIdx, const AiProviderProfile& p, const std::wstring& m) {
+            if (m.empty() || !p.isConfigured()) return;
+            if (isDisabled(p.id, m)) return;
+            if (hasImages && !AiModels::isVisionModel(p.format, m)) return;
+
+            std::wstring key = cooldownKey(p.id, m);
             for (const auto& ex : ordered) {
-                if (ex.provider == prov && toLower(ex.model) == low) return;
+                if (cooldownKey(ex.provider_id, ex.model) == key) return;
             }
-            ordered.push_back({ prov, m });
+            ordered.push_back({ pIdx, p.id, p.name, p.base_url, p.format, HttpUtils::sanitizeApiKey(p.api_key), m });
         };
 
-        auto appendProviderPool = [&](int prov) {
-            if (!hasKeyFor(prov)) return;
-            auto fetched = AiModels::Registry::instance().getModels(prov);
-            const std::wstring& prim = (prov == 1) ? groqPrimary : ((prov == 2) ? nvidiaPrimary : geminiPrimary);
+        auto appendProviderPool = [&](int pIdx) {
+            if (pIdx < 0 || pIdx >= n) return;
+            const auto& p = providers[static_cast<size_t>(pIdx)];
+            if (!p.isConfigured()) return;
 
-            // Put this provider's primary model first ONLY if it belongs to this provider's fetched list
-            // (or if fetched list hasn't loaded yet and user saved a model)
-            if (!prim.empty()) {
-                bool inFetched = fetched.empty();
-                for (const auto& fm : fetched) {
-                    if (toLower(fm) == toLower(prim)) { inFetched = true; break; }
-                }
-                if (inFetched) addUnique(prov, prim);
+            auto live = AiModels::Registry::instance().getModels(p.id);
+            const auto& fetched = !live.empty() ? live : p.fetched_models;
+
+            if (!p.active_model.empty()) {
+                addUnique(pIdx, p, p.active_model);
             }
-            for (const auto& m : fetched) addUnique(prov, m);
+            for (const auto& m : p.custom_models) addUnique(pIdx, p, m);
+            for (const auto& m : fetched) addUnique(pIdx, p, m);
         };
 
-        int firstProv = std::clamp(primaryProvider, 0, 2);
-        if (!hasKeyFor(firstProv)) {
-            if (hasGeminiKey) firstProv = 0;
-            else if (hasGroqKey) firstProv = 1;
-            else if (hasNvidiaKey) firstProv = 2;
+        int first = std::clamp(primaryProviderIdx, 0, n - 1);
+        if (!providers[static_cast<size_t>(first)].isConfigured()) {
+            for (int i = 0; i < n; ++i) {
+                if (providers[static_cast<size_t>(i)].isConfigured()) { first = i; break; }
+            }
         }
 
-        appendProviderPool(firstProv);
+        appendProviderPool(first);
         if (autoFailover) {
-            for (int p = 0; p < 3; ++p) {
-                if (p != firstProv && hasKeyFor(p)) appendProviderPool(p);
+            for (int i = 0; i < n; ++i) {
+                if (i != first) appendProviderPool(i);
             }
         } else if (hasImages && ordered.empty()) {
-            for (int p : { 0, 1, 2 }) {
-                if (p != firstProv && hasKeyFor(p)) appendProviderPool(p);
+            for (int i = 0; i < n; ++i) {
+                if (i != first) appendProviderPool(i);
             }
         }
 
-        // Only fall back to saved primary if NO fetched list exists yet (never override explicit user disables!)
-        if (ordered.empty() && hasKeyFor(firstProv)) {
-            auto fetched = AiModels::Registry::instance().getModels(firstProv);
-            if (fetched.empty()) {
-                const std::wstring& prim = (firstProv == 1) ? groqPrimary : ((firstProv == 2) ? nvidiaPrimary : geminiPrimary);
-                if (!prim.empty() && !isDisabled(firstProv, prim)) ordered.push_back({ firstProv, prim });
+        // If vision filter excluded all models on an OpenAI-compatible provider, allow primary model anyway
+        if (ordered.empty() && hasImages) {
+            const auto& p = providers[static_cast<size_t>(first)];
+            if (p.isConfigured() && !p.active_model.empty() && !isDisabled(p.id, p.active_model)) {
+                ordered.push_back({ first, p.id, p.name, p.base_url, p.format, HttpUtils::sanitizeApiKey(p.api_key), p.active_model });
             }
         }
 
@@ -967,23 +818,15 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<ModelTarget> cooling;
         for (size_t i = 0; i < ordered.size(); ++i) {
             const auto& t = ordered[i];
-            if (i > 0 && isModelBlockedForSession(t.provider, t.model)) continue;
-            bool quotaExhausted = false;
-            if (t.provider == 1) {
-                auto q = AiModels::RateLimitTracker::instance().getSnapshot(t.model);
-                quotaExhausted = (q.is_rpd_limited || q.is_rpm_limited || q.retry_wait_sec > 0);
-            } else if (t.provider == 2) {
-                auto q = AiModels::RateLimitTracker::instance().getNimSnapshot();
-                quotaExhausted = (q.is_rpm_limited || q.retry_wait_sec > 0);
-            }
-            if (isModelCoolingDown(t.provider, t.model) || quotaExhausted) cooling.push_back(t);
+            if (i > 0 && isModelBlockedForSession(t.provider_id, t.model)) continue;
+            if (isModelCoolingDown(t.provider_id, t.model)) cooling.push_back(t);
             else healthy.push_back(t);
         }
 
-        // Keep user's chosen primary model at index 0; sort healthy backups by fastest observed TTFT for snappy failover!
+        // Keep user's primary model at index 0; sort healthy backups by fastest observed TTFT
         if (healthy.size() > 2) {
             std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const ModelTarget& a, const ModelTarget& b) {
-                return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
+                return getModelTtftMs(a.provider_id, a.model) < getModelTtftMs(b.provider_id, b.model);
             });
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
@@ -1297,14 +1140,13 @@ class QuickAnswerPlugin : public IPlugin {
             turns_ = found.turns;
         }
 
-        int prov = ctx_->config ? ctx_->config->ai_provider : 0;
-        std::wstring activeModel = ctx_->config
-            ? (prov == 1 ? ctx_->config->groq_model : (prov == 2 ? ctx_->config->nvidia_model : ctx_->config->gemini_model))
-            : found.model;
-        std::wstring activeThink = ctx_->config ? ctx_->config->gemini_thinking_level : L"low";
+        int prov = ctx_->config ? ctx_->config->clampProviderIdx(ctx_->config->ai_provider) : -1;
+        const auto* actP = (ctx_->config && prov >= 0) ? ctx_->config->getProvider(prov) : nullptr;
+        std::wstring activeModel = (actP && !actP->active_model.empty()) ? actP->active_model : found.model;
+        std::wstring activeThink = ctx_->config ? ctx_->config->ai_thinking_level : L"low";
 
         ctx_->show_answer_card(
-            AiModels::formatModelPillLabel(prov, activeModel, activeThink),
+            ctx_->config ? AiModels::formatModelPillLabel(*ctx_->config, prov, activeModel, activeThink) : AiModels::shortModelName(activeModel),
             formatTranscript(found.turns)
         );
     }
@@ -1381,7 +1223,7 @@ class QuickAnswerPlugin : public IPlugin {
                                               const std::wstring& requestedThinkingLevel,
                                               bool minimalPayload = false) {
         const std::wstring lowModel = toLower(model);
-        const std::wstring effThink = AiModels::clampThinkingLevel(0, model, requestedThinkingLevel);
+        const std::wstring effThink = AiModels::clampThinkingLevel(1, model, requestedThinkingLevel);
         const bool isGemma = AiModels::isGemmaModel(model);
 
         std::string body = "{";
@@ -1400,170 +1242,56 @@ class QuickAnswerPlugin : public IPlugin {
         return body;
     }
 
-    static std::string buildGroqRequestJson(const std::vector<ChatTurn>& list,
-                                            const std::wstring& model,
-                                            const std::wstring& requestedThinkingLevel,
-                                            bool browserSearch,
-                                            bool codeExec,
-                                            bool showReasoning,
-                                            bool minimalPayload = false) {
-        const std::wstring lowModel = toLower(model);
-        const bool isGptOss = (lowModel.find(L"gpt-oss") != std::wstring::npos);
-        const bool isQwen3  = (lowModel.find(L"qwen3") != std::wstring::npos);
-        const bool supportsTools = AiModels::isGroqToolModel(model);
-        const size_t maxImgs = AiModels::maxImagesForGroqModel(model);
-        const std::string effApi = AiModels::groqReasoningEffortApiValue(model, requestedThinkingLevel);
-
-        std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) + "\",\"stream\":true";
-
-        if (!minimalPayload) {
-            if (!effApi.empty()) {
-                body += ",\"reasoning_effort\":\"" + effApi + "\"";
-            }
-
-            // Per Groq docs: GPT-OSS separates reasoning into delta.reasoning by default;
-            // omitting include_reasoning avoids streaming quirks while client-side filtering keeps answers clean.
-            // Qwen 3 uses reasoning_format ("parsed" / "hidden") instead of include_reasoning.
-            if (isQwen3) {
-                body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
-            } else if (!isGptOss && AiModels::isGroqReasoningModel(model) && showReasoning) {
-                body += ",\"include_reasoning\":true";
-            }
-
-            if (supportsTools && (browserSearch || codeExec)) {
-                body += ",\"tools\":[";
-                bool firstTool = true;
-                if (browserSearch) {
-                    body += "{\"type\":\"browser_search\"}";
-                    firstTool = false;
-                }
-                if (codeExec) {
-                    if (!firstTool) body += ",";
-                    body += "{\"type\":\"code_interpreter\"}";
-                }
-                body += "]";
-                if (browserSearch) {
-                    body += ",\"citation_options\":\"disabled\"";
-                }
-            }
-        }
-
-        // Stable system message maximizes Groq automatic Prompt Caching
-        const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
-        body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
-
-        // Per-model character/token budget trimmer (6.5K chars for allam-2-7b's 4K context; 18K chars for 8K TPM models)
-        size_t startIdx = list.size();
-        size_t budgetChars = 0;
-        const size_t kGroqHistoryCharBudget = AiModels::getGroqLimits(model).max_history_chars;
-        while (startIdx > 0) {
-            size_t idx = startIdx - 1;
-            size_t turnLen = list[idx].text.size() + 64;
-            if (startIdx < list.size() && (budgetChars + turnLen > kGroqHistoryCharBudget || (list.size() - idx) > 12)) {
-                break;
-            }
-            budgetChars += turnLen;
-            startIdx = idx;
-        }
-        size_t imgStartIdx = (list.size() > 2) ? (list.size() - 2) : 0;
-
-        for (size_t i = startIdx; i < list.size(); ++i) {
-            const auto& t = list[i];
-            std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
-            std::string role = t.is_user ? "user" : "assistant";
-
-            bool attachImgs = (t.is_user && maxImgs > 0 && i >= imgStartIdx && !t.images.empty());
-            if (attachImgs) {
-                if (contentW.empty()) contentW = L"Describe.";
-                std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
-                size_t added = 0;
-                for (const auto& imgPath : t.images) {
-                    if (added >= maxImgs) break;
-                    std::string b64 = readFileAsBase64(imgPath);
-                    if (b64.empty()) continue;
-                    parts += ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" +
-                             mimeFromPath(imgPath) + ";base64," + b64 + "\"}}";
-                    added++;
-                }
-                parts += "]";
-                body += ",{\"role\":\"user\",\"content\":" + parts + "}";
-            } else {
-                if (contentW.empty()) continue;
-                body += ",{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
-            }
-        }
-
-        body += "]}";
-        return body;
-    }
-
-
-    static std::string buildNvidiaRequestJson(const std::vector<ChatTurn>& list,
+    static std::string buildOpenAiRequestJson(const std::vector<ChatTurn>& list,
+                                              const std::wstring& baseUrl,
                                               const std::wstring& model,
                                               const std::wstring& requestedThinkingLevel,
+                                              bool showReasoning,
                                               bool minimalPayload = false,
                                               bool useStream = true) {
         const std::wstring lowModel = toLower(model);
-        const std::wstring effThink = AiModels::clampThinkingLevel(2, model, requestedThinkingLevel);
-        const int thinkStyle = AiModels::nvidiaThinkingStyle(model);
-        const bool isReasoner = AiModels::isNvidiaReasoningModel(model);
-        const bool visionOk = AiModels::isNvidiaVisionModel(model);
-        // Generous token ceiling for reasoning models (Kimi/DeepSeek/MiniMax M3) so thinking never starves final content
-        const int maxToks = (isReasoner && !minimalPayload) ? 16384 : 8192;
+        const std::wstring lowUrl = toLower(baseUrl);
+        const std::wstring effThink = AiModels::clampThinkingLevel(0, model, requestedThinkingLevel);
+        const bool isReasoner = AiModels::isReasoningModel(0, model);
+        const bool visionOk = AiModels::isVisionModel(0, model);
+        const bool isNim = (lowUrl.find(L"nvidia.com") != std::wstring::npos);
 
         std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
-                           "\",\"stream\":" + (useStream ? "true" : "false") +
-                           ",\"max_tokens\":" + std::to_string(maxToks);
+                           "\",\"stream\":" + (useStream ? "true" : "false");
 
-        if (!minimalPayload) {
-            if (thinkStyle == 3 && effThink != L"off") {
-                std::string effApi = (effThink == L"minimal") ? "none" : AppConfig::toUtf8(effThink);
-                // Kimi K3 & GPT-OSS do not accept "none" — clamp to "low"
-                if (effApi == "none" && (lowModel.find(L"kimi-k3") != std::wstring::npos || lowModel.find(L"gpt-oss") != std::wstring::npos)) {
+        if (!minimalPayload && isReasoner && effThink != L"off") {
+            if (isNim && (lowModel.find(L"qwen3") != std::wstring::npos || lowModel.find(L"qwq") != std::wstring::npos ||
+                          lowModel.find(L"nemotron-3") != std::wstring::npos)) {
+                body += std::string(",\"chat_template_kwargs\":{\"enable_thinking\":") +
+                        ((effThink != L"minimal") ? "true}" : "false}");
+            } else if (isNim && (lowModel.find(L"kimi-k2") != std::wstring::npos || lowModel.find(L"deepseek") != std::wstring::npos)) {
+                body += std::string(",\"chat_template_kwargs\":{\"thinking\":") +
+                        ((effThink != L"minimal") ? "true}" : "false}");
+            } else if (isNim && lowModel.find(L"minimax-m3") != std::wstring::npos) {
+                std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
+                body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
+            } else {
+                std::string effApi = (effThink == L"minimal") ? "none" : ((effThink == L"xhigh") ? "high" : AppConfig::toUtf8(effThink));
+                if (effApi == "none" && (lowModel.find(L"gpt-oss") != std::wstring::npos || lowModel.find(L"kimi-k3") != std::wstring::npos)) {
                     effApi = "low";
                 }
                 body += ",\"reasoning_effort\":\"" + effApi + "\"";
-                if (lowModel.find(L"kimi-k3") != std::wstring::npos) {
-                    body += ",\"temperature\":1.0,\"top_p\":0.95";
-                }
-            } else if (thinkStyle == 1 && effThink != L"off") {
-                bool enableT = (effThink != L"minimal");
-                body += std::string(",\"chat_template_kwargs\":{\"enable_thinking\":") + (enableT ? "true}" : "false}");
-            } else if (thinkStyle == 2 && effThink != L"off") {
-                bool enableT = (effThink != L"minimal");
-                body += std::string(",\"chat_template_kwargs\":{\"thinking\":") + (enableT ? "true}" : "false}");
-                if (lowModel.find(L"kimi-k2") != std::wstring::npos) {
-                    body += enableT ? ",\"temperature\":1.0,\"top_p\":0.95" : ",\"temperature\":0.6,\"top_p\":0.95";
-                }
-            } else if (thinkStyle == 4 && effThink != L"off") {
-                // MiniMax M3 / M3.1 Flash native thinking_mode: disabled / adaptive / enabled
-                std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
-                body += ",\"temperature\":1.0,\"top_p\":0.95,\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
-            } else if (thinkStyle == 5 && effThink != L"off") {
-                // Older GLM-5.2 / GLM-5 / GLM-4.7 on NVIDIA NIM
-                bool enableT = (effThink != L"minimal");
-                body += enableT
-                    ? ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"clear_thinking\":false}"
-                    : ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
-            } else if (thinkStyle == 6 && effThink != L"off") {
-                // GLM-5.3 / GLM-5.3-Flash on NVIDIA NIM: reasoning_effort ("low"|"high"|"max") + clear_thinking:true
-                std::string effApi = (effThink == L"xhigh") ? "max" : ((effThink == L"high") ? "high" : "low");
-                body += ",\"reasoning_effort\":\"" + effApi + "\",\"chat_template_kwargs\":{\"clear_thinking\":true}";
+            }
+            if (lowUrl.find(L"groq.com") != std::wstring::npos && lowModel.find(L"qwen3") != std::wstring::npos) {
+                body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
             }
         }
 
-        // Always use standard "system" role (never "developer", which causes HTTP 500 on NIM with chat_template_kwargs)
         const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
         body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
-        // Keep context clean and fast (~28K chars across recent 14 turns)
         size_t startIdx = list.size();
         size_t budgetChars = 0;
-        constexpr size_t kNimHistoryCharBudget = 28000;
+        constexpr size_t kHistoryCharBudget = 24000;
         while (startIdx > 0) {
             size_t idx = startIdx - 1;
             size_t turnLen = list[idx].text.size() + 64;
-            if (startIdx < list.size() && (budgetChars + turnLen > kNimHistoryCharBudget || (list.size() - idx) > 14)) {
+            if (startIdx < list.size() && (budgetChars + turnLen > kHistoryCharBudget || (list.size() - idx) > 14)) {
                 break;
             }
             budgetChars += turnLen;
@@ -1601,19 +1329,15 @@ class QuickAnswerPlugin : public IPlugin {
         return body;
     }
 
-    // ==================== MAIN FETCH & MULTI-PROVIDER STREAMING ENGINE ====================
+    // ==================== MAIN OPEN-PROVIDER STREAMING ENGINE ====================
     void fetchAiAnswer(const std::wstring& rawPayload, bool retryExistingLastTurn = false) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
-        std::wstring geminiKey = HttpUtils::sanitizeApiKey(ctx_->config->gemini_api_key);
-        std::wstring groqKey   = HttpUtils::sanitizeApiKey(ctx_->config->groq_api_key);
-        std::wstring nvidiaKey = HttpUtils::sanitizeApiKey(ctx_->config->nvidia_api_key);
-
-        if (geminiKey.empty() && groqKey.empty() && nvidiaKey.empty()) {
+        if (!ctx_->config->hasAnyConfiguredProvider()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"Open QuickPalette Settings (gear icon or Ctrl+,) -> AI -> paste a Gemini, Groq, or NVIDIA NIM (nvapi-) API key and click Save & Apply.");
-            ctx_->show_answer_card(L"API Key Needed", msg);
+                L"No AI provider configured yet. Open QuickPalette Settings (gear icon or Ctrl+,) -> AI -> click + Add to configure any OpenAI-Compatible or Gemini Native provider (see ? Guide inside Settings).");
+            ctx_->show_answer_card(L"Add AI Provider", msg);
             return;
         }
 
@@ -1621,16 +1345,11 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring quote, question;
         parseIncomingPayload(rawPayload, rawImages, quote, question);
 
-        const int primaryProvider = ctx_->config->ai_provider;
-        const bool autoFailover = ctx_->config->ai_auto_failover;
-        const std::set<std::wstring> disabledModels = ctx_->config->disabled_models;
-        const std::wstring geminiPrimary = ctx_->config->gemini_model;
-        const std::wstring groqPrimary   = ctx_->config->groq_model;
-        const std::wstring nvidiaPrimary = ctx_->config->nvidia_model;
-        const std::wstring thinkingLevel = ctx_->config->gemini_thinking_level.empty() ? L"low" : ctx_->config->gemini_thinking_level;
-        const bool groqBrowserSearch = ctx_->config->groq_browser_search;
-        const bool groqCodeExec      = ctx_->config->groq_code_exec;
-        const bool groqShowReasoning = (ctx_->config->groq_reasoning_format == L"parsed");
+        const AppConfig cfgSnapshot = *ctx_->config;
+        const int primaryProviderIdx = cfgSnapshot.clampProviderIdx(cfgSnapshot.ai_provider);
+        const bool autoFailover = cfgSnapshot.ai_auto_failover;
+        const std::wstring thinkingLevel = cfgSnapshot.ai_thinking_level.empty() ? L"low" : cfgSnapshot.ai_thinking_level;
+        const bool showReasoning = cfgSnapshot.ai_show_thinking;
 
         std::wstring storedText;
         if (!quote.empty()) {
@@ -1638,15 +1357,12 @@ class QuickAnswerPlugin : public IPlugin {
             storedText += quote;
             storedText.push_back(kQuoteMark);
         }
-        storedText += question.empty()
-            ? ((rawImages.size() == 1) ? L"Describe." : L"Describe.")
-            : question;
+        storedText += question.empty() ? L"Describe." : question;
 
         uint64_t chatId = 0;
         uint64_t myReqId = ++req_seq_;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
-            // Don't start a duplicate overlapping request inside a chat that is already generating
             if (active_chat_id_ != 0 && active_jobs_.count(active_chat_id_) > 0) {
                 return;
             }
@@ -1691,15 +1407,14 @@ class QuickAnswerPlugin : public IPlugin {
         }
 
         std::vector<ModelTarget> initialTargets = buildCandidateTargets(
-            primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-            !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
+            cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
         );
 
         std::wstring initialModel = initialTargets.empty()
-            ? (primaryProvider == 1 ? groqPrimary : (primaryProvider == 2 ? nvidiaPrimary : geminiPrimary))
+            ? (cfgSnapshot.getProvider(primaryProviderIdx) ? cfgSnapshot.getProvider(primaryProviderIdx)->active_model : L"")
             : initialTargets.front().model;
-        int initialProv = initialTargets.empty() ? primaryProvider : initialTargets.front().provider;
-        std::wstring initialLabel = AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel);
+        int initialProvIdx = initialTargets.empty() ? primaryProviderIdx : initialTargets.front().provider_idx;
+        std::wstring initialLabel = AiModels::formatModelPillLabel(cfgSnapshot, initialProvIdx, initialModel, thinkingLevel);
 
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
@@ -1721,17 +1436,14 @@ class QuickAnswerPlugin : public IPlugin {
             formatTranscript(snapshot, L"Thinking...")
         );
 
-        std::thread([this, storedText, savedImages, geminiKey, groqKey, nvidiaKey,
-                     primaryProvider, autoFailover, disabledModels, geminiPrimary, groqPrimary, nvidiaPrimary,
-                     thinkingLevel, groqBrowserSearch, groqCodeExec, groqShowReasoning,
+        std::thread([this, storedText, savedImages, cfgSnapshot, primaryProviderIdx,
+                     autoFailover, thinkingLevel, showReasoning,
                      hasImages, chatId, myReqId, snapshot, cancelFlag]() {
-            const std::string geminiContentsJson = !geminiKey.empty() ? buildGeminiContentsJson(snapshot) : "";
 
             auto isCancelled = [&]() -> bool {
                 return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
             };
 
-            // Updates background job buffer ALWAYS, and pushes live to UI whenever user is viewing this chatId
             auto publishJobUpdate = [&](const std::wstring& modelLbl, const std::wstring& statusTag,
                                         const std::wstring& statusNote, const std::wstring* partialOverride = nullptr) {
                 if (isCancelled()) return;
@@ -1774,29 +1486,25 @@ class QuickAnswerPlugin : public IPlugin {
                         cur = turns_;
                     }
                 }
-                // Persist an error turn if completed in background so reopening explains what happened
                 if (!stillActive) {
                     std::vector<ChatTurn> bgErr = snapshot;
                     bgErr.push_back({ false, L"**[" + errTitle + L"]** " + errMsg, {} });
-                    upsertSavedSession(chatId, (primaryProvider == 1 ? groqPrimary : (primaryProvider == 2 ? nvidiaPrimary : geminiPrimary)), bgErr);
+                    upsertSavedSession(chatId, L"", bgErr);
                 } else if (ctx_ && ctx_->show_answer_card) {
                     ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
                 }
             };
 
-            // If a configured provider hasn't fetched its live catalog yet, fetch it now before routing
+            // Discover live models on demand for any configured provider whose catalog isn't loaded yet
             bool anyFresh = false;
-            if (!geminiKey.empty() && !AiModels::Registry::instance().isLoaded(0)) {
-                auto list = fetchGeminiModelsSync(geminiKey);
-                if (!list.empty()) { AiModels::Registry::instance().setGeminiModels(list); anyFresh = true; }
-            }
-            if (!groqKey.empty() && !AiModels::Registry::instance().isLoaded(1)) {
-                auto list = fetchGroqModelsSync(groqKey);
-                if (!list.empty()) { AiModels::Registry::instance().setGroqModels(list); anyFresh = true; }
-            }
-            if (!nvidiaKey.empty() && !AiModels::Registry::instance().isLoaded(2)) {
-                auto list = fetchNvidiaModelsSync(nvidiaKey);
-                if (!list.empty()) { AiModels::Registry::instance().setNvidiaModels(list); anyFresh = true; }
+            for (const auto& p : cfgSnapshot.ai_providers) {
+                if (p.isConfigured() && p.custom_models.empty() && !AiModels::Registry::instance().isLoaded(p.id)) {
+                    auto list = fetchProviderModelsSync(p);
+                    if (!list.empty()) {
+                        AiModels::Registry::instance().setModels(p.id, list);
+                        anyFresh = true;
+                    }
+                }
             }
             if (anyFresh && ctx_ && ctx_->config) {
                 AiModels::Registry::instance().syncToConfig(*ctx_->config);
@@ -1805,21 +1513,23 @@ class QuickAnswerPlugin : public IPlugin {
             }
 
             std::vector<ModelTarget> candidates = buildCandidateTargets(
-                primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
+                cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
             );
             if (candidates.empty()) {
-                showError(L"No Enabled Models", L"Open Settings -> AI -> Models to enable at least one model (or click Refresh Models).");
+                showError(L"No Enabled Models", L"Open Settings -> AI -> Models to enable a model, click Refresh Models, or add a custom model ID.");
                 return;
             }
+
+            bool needGeminiContents = false;
+            for (const auto& c : candidates) if (c.format == 1) { needGeminiContents = true; break; }
+            const std::string geminiContentsJson = needGeminiContents ? buildGeminiContentsJson(snapshot) : "";
+
             std::vector<std::wstring> triedKeys;
-            bool discoveredGeminiThisReq = false;
-            bool discoveredGroqThisReq = false;
-            bool discoveredNvidiaThisReq = false;
+            std::set<std::wstring> refreshedProvIds;
 
             std::string finalAnswerUtf8;
-            int usedProvider = primaryProvider;
-            std::wstring usedModel = (primaryProvider == 1) ? groqPrimary : (primaryProvider == 2 ? nvidiaPrimary : geminiPrimary);
+            int usedProvIdx = primaryProviderIdx;
+            std::wstring usedModel;
             bool succeeded = false;
             bool lastNetOk = false;
             DWORD lastStatus = 0;
@@ -1829,57 +1539,23 @@ class QuickAnswerPlugin : public IPlugin {
 
             for (size_t idx = 0; idx < candidates.size() && !succeeded && !isCancelled(); ++idx) {
                 const ModelTarget target = candidates[idx];
-                const std::wstring tKey = cooldownKey(target.provider, target.model);
+                const std::wstring tKey = cooldownKey(target.provider_id, target.model);
                 if (std::find(triedKeys.begin(), triedKeys.end(), tKey) != triedKeys.end()) {
                     continue;
                 }
                 triedKeys.push_back(tKey);
 
-                // Pre-flight quota check for Groq: skip immediately if RPM/RPD limit is already reached and another model exists
-                if (target.provider == 1) {
-                    auto qs = AiModels::RateLimitTracker::instance().getSnapshot(target.model);
-                    bool hasMoreCandidates = (idx + 1 < candidates.size());
-                    if (qs.is_rpd_limited) {
-                        std::wstring waitTxt = AiModels::formatWaitDuration(qs.rpd_reset_sec);
-                        lastFailReason = AiModels::shortModelName(1, target.model) +
-                            L" (RPD " + std::to_wstring(qs.rpd_used) + L"/" + std::to_wstring(qs.rpd_limit) + L", resets " + waitTxt + L")";
-                        if (hasMoreCandidates) continue;
-                        showError(L"Daily Limit Reached", lastFailReason + L". Switch model or wait for UTC midnight reset.");
-                        return;
-                    }
-                    if (qs.is_rpm_limited) {
-                        std::wstring waitTxt = AiModels::formatWaitDuration(qs.rpm_reset_sec);
-                        lastFailReason = AiModels::shortModelName(1, target.model) +
-                            L" (RPM " + std::to_wstring(qs.rpm_used) + L"/" + std::to_wstring(qs.rpm_limit) + L", resets " + waitTxt + L")";
-                        if (hasMoreCandidates) continue;
-                        showError(L"Minute Limit Reached", lastFailReason + L". Try again in " + waitTxt + L".");
-                        return;
-                    }
+                HttpUtils::HttpsUrlParts urlParts;
+                std::wstring urlErr;
+                if (!HttpUtils::parseHttpsUrl(target.base_url, urlParts, &urlErr)) {
+                    lastNetOk = false;
+                    lastNetErr = target.provider_name + L": " + urlErr;
+                    lastFailReason = target.provider_name + L" (invalid HTTPS URL)";
+                    continue;
                 }
 
-                // Pre-flight quota check for NVIDIA NIM (40 RPM free tier)
-                if (target.provider == 2) {
-                    auto qs = AiModels::RateLimitTracker::instance().getNimSnapshot();
-                    bool hasMoreCandidates = (idx + 1 < candidates.size());
-                    if (qs.is_rpm_limited) {
-                        std::wstring waitTxt = AiModels::formatWaitDuration(qs.rpm_reset_sec);
-                        lastFailReason = L"NVIDIA NIM (RPM " + std::to_wstring(qs.rpm_used) + L"/" + std::to_wstring(qs.rpm_limit) + L", resets " + waitTxt + L")";
-                        if (hasMoreCandidates) continue;
-                        showError(L"Minute Limit Reached", lastFailReason + L". Try again in " + waitTxt + L".");
-                        return;
-                    }
-                }
-
-                // Actively track prompt sent & rolling RPM / daily RPD for this model
-                AiModels::UsageTracker::instance().recordPrompt(target.model, ctx_ ? ctx_->config : nullptr);
-                if (target.provider == 1) {
-                    AiModels::RateLimitTracker::instance().recordAttempt(target.model, ctx_ ? ctx_->config : nullptr);
-                } else if (target.provider == 2) {
-                    AiModels::RateLimitTracker::instance().recordNimAttempt();
-                }
-
-                const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
-                const int maxTries = (target.provider == 2 || (idx == 0 && !isModelCoolingDown(target.provider, target.model))) ? 2 : 1;
+                const std::wstring pillLabel = AiModels::formatModelPillLabel(cfgSnapshot, target.provider_idx, target.model, thinkingLevel);
+                const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider_id, target.model)) ? 2 : 1;
                 bool useMinimalRetry = false;
                 bool useNonStreamFallback = false;
 
@@ -1891,14 +1567,12 @@ class QuickAnswerPlugin : public IPlugin {
                         publishJobUpdate(pillLabel, L"Switching...", routeMsg);
                     }
 
-                    const bool isOpenAiCompat = (target.provider == 1 || target.provider == 2);
-                    const bool nimNonStream = (target.provider == 2 && useNonStreamFallback);
-                    const std::string body = (target.provider == 1)
-                        ? buildGroqRequestJson(snapshot, target.model, thinkingLevel,
-                                               groqBrowserSearch, groqCodeExec, groqShowReasoning, useMinimalRetry)
-                        : ((target.provider == 2)
-                            ? buildNvidiaRequestJson(snapshot, target.model, thinkingLevel, useMinimalRetry, !nimNonStream)
-                            : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, useMinimalRetry));
+                    const bool isOpenAiCompat = (target.format == 0);
+                    const bool nonStream = (isOpenAiCompat && useNonStreamFallback);
+                    const std::string body = isOpenAiCompat
+                        ? buildOpenAiRequestJson(snapshot, target.base_url, target.model, thinkingLevel,
+                                                 showReasoning, useMinimalRetry, !nonStream)
+                        : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, useMinimalRetry);
 
                     std::string repContent;
                     std::string repReasoning;
@@ -1908,22 +1582,17 @@ class QuickAnswerPlugin : public IPlugin {
                     int retryAfterSec = 0;
                     bool sseEmbeddedError = false;
 
-                    std::wstring host = (target.provider == 1) ? kGroqHost : ((target.provider == 2) ? kNvidiaHost : kGeminiHost);
-                    std::wstring path = (target.provider == 1)
-                        ? L"/openai/v1/chat/completions"
-                        : ((target.provider == 2)
-                            ? L"/v1/chat/completions"
-                            : (L"/v1beta/models/" + target.model + L":streamGenerateContent?alt=sse"));
+                    std::wstring path = isOpenAiCompat
+                        ? HttpUtils::joinPath(urlParts.base_path, L"/chat/completions")
+                        : HttpUtils::joinPath(urlParts.base_path, L"/models/" + target.model + L":streamGenerateContent?alt=sse");
 
                     std::vector<std::string> headers = {
                         "Content-Type: application/json",
-                        nimNonStream ? "Accept: application/json" : "Accept: text/event-stream",
+                        nonStream ? "Accept: application/json" : "Accept: text/event-stream",
                         "Cache-Control: no-cache",
-                        (target.provider == 1)
-                            ? ("Authorization: Bearer " + AppConfig::toUtf8(groqKey))
-                            : ((target.provider == 2)
-                                ? ("Authorization: Bearer " + AppConfig::toUtf8(nvidiaKey))
-                                : ("x-goog-api-key: " + AppConfig::toUtf8(geminiKey)))
+                        isOpenAiCompat
+                            ? ("Authorization: Bearer " + AppConfig::toUtf8(target.api_key))
+                            : ("x-goog-api-key: " + AppConfig::toUtf8(target.api_key))
                     };
 
                     std::string sseBuf;
@@ -1932,8 +1601,6 @@ class QuickAnswerPlugin : public IPlugin {
                     bool ttftRecorded = false;
                     ULONGLONG lastUiTick = 0;
                     ULONGLONG lastThinkTick = 0;
-                    std::vector<ChatTurn> liveTurns = snapshot;
-                    liveTurns.push_back({ false, L"", {} });
 
                     auto processSseLine = [&](const std::string& rawLine) {
                         std::string line = rawLine;
@@ -1956,7 +1623,7 @@ class QuickAnswerPlugin : public IPlugin {
                         if (isOpenAiCompat) {
                             std::string dc, dr;
                             extractGroqDelta(payload, dc, dr);
-                            if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (groqShowReasoning) changed = true; }
+                            if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
                             if (!dc.empty()) { repContent += dc; changed = true; }
                         } else {
                             std::string delta = extractGeminiReplyText(payload);
@@ -1965,13 +1632,13 @@ class QuickAnswerPlugin : public IPlugin {
 
                         if ((changed || reasonArrived) && !ttftRecorded) {
                             ttftRecorded = true;
-                            recordModelTtft(target.provider, target.model,
+                            recordModelTtft(target.provider_id, target.model,
                                 static_cast<double>(std::max<ULONGLONG>(1, GetTickCount64() - reqStartTick)));
                         }
 
                         if (changed) {
                             std::string disp = isOpenAiCompat
-                                ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning, false)
+                                ? composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, false)
                                 : repContent;
                             if (!disp.empty()) {
                                 ULONGLONG now = GetTickCount64();
@@ -1981,7 +1648,7 @@ class QuickAnswerPlugin : public IPlugin {
                                     publishJobUpdate(pillLabel, L"Streaming...", L"", &dispW);
                                 }
                             }
-                        } else if (reasonArrived && repContent.empty() && !groqShowReasoning) {
+                        } else if (reasonArrived && repContent.empty() && !showReasoning) {
                             ULONGLONG now = GetTickCount64();
                             if (lastThinkTick == 0 || (now - lastThinkTick) >= 280ULL) {
                                 lastThinkTick = now;
@@ -1991,19 +1658,14 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     };
 
-                    // Smart adaptive timeout: fail over quickly from hung free endpoints when backups exist,
-                    // while allowing generous time when running the final/only model
                     const bool hasBackups = autoFailover && (idx + 1 < candidates.size());
-                    const bool isNimReasoner = (target.provider == 2 && AiModels::isNvidiaReasoningModel(target.model));
-                    const int readTimeoutSec = hasBackups
-                        ? (target.provider == 2 ? (isNimReasoner ? 55 : 35) : 30)
-                        : (target.provider == 2 ? 95 : 60);
-                    HttpUtils::RateLimitHeaders rlHeaders{};
+                    const bool isReasoner = AiModels::isReasoningModel(target.format, target.model);
+                    const int readTimeoutSec = hasBackups ? (isReasoner ? 55 : 35) : 95;
 
-                    if (nimNonStream) {
+                    if (nonStream) {
                         std::string respBody;
                         lastNetOk = HttpUtils::httpsRequest(
-                            L"POST", host, path, headers, body, readTimeoutSec,
+                            L"POST", urlParts.host, path, headers, body, readTimeoutSec,
                             respBody, lastStatus, lastNetErr
                         );
                         if (lastNetOk && lastStatus == 200) {
@@ -2013,7 +1675,7 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     } else {
                         lastNetOk = HttpUtils::httpsStreamRequest(
-                            L"POST", host, path, headers, body, readTimeoutSec,
+                            L"POST", urlParts.host, path, headers, body, readTimeoutSec,
                             [&](const char* data, size_t len) -> bool {
                                 if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
                                 sseBuf.append(data, len);
@@ -2024,37 +1686,24 @@ class QuickAnswerPlugin : public IPlugin {
                                 }
                                 return true;
                             },
-                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
-                            isOpenAiCompat ? &rlHeaders : nullptr
+                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get()
                         );
                     }
                     if (isCancelled()) return;
 
-                    if (target.provider == 1 && lastNetOk && (rlHeaders.any() || lastStatus == 429)) {
-                        AiModels::RateLimitTracker::instance().updateFromServerHeaders(
-                            target.model,
-                            rlHeaders.limit_requests, rlHeaders.remaining_requests, rlHeaders.reset_requests_sec,
-                            rlHeaders.limit_tokens, rlHeaders.remaining_tokens, rlHeaders.reset_tokens_sec,
-                            retryAfterSec, lastStatus, ctx_ ? ctx_->config : nullptr
-                        );
-                    } else if (target.provider == 2 && lastNetOk && lastStatus == 429) {
-                        AiModels::RateLimitTracker::instance().markNimRateLimited(retryAfterSec);
-                    }
-
                     if (lastNetOk && lastStatus == 200) {
-                        if (!nimNonStream && !sseBuf.empty()) processSseLine(sseBuf);
-                        // Some OpenAI-compatible gateways ignore stream:true and return a single JSON object without "data:"
+                        if (!nonStream && !sseBuf.empty()) processSseLine(sseBuf);
                         if (isOpenAiCompat && repContent.empty() && repReasoning.empty() &&
                             !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
                             rawRespAccum.find("data:") == std::string::npos) {
                             extractGroqDelta(rawRespAccum, repContent, repReasoning);
                         }
                         std::string finalCandidate = isOpenAiCompat
-                            ? composeGroqDisplayUtf8(repReasoning, repContent, groqShowReasoning, true)
+                            ? composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, true)
                             : repContent;
                         if (!finalCandidate.empty()) {
                             finalAnswerUtf8 = std::move(finalCandidate);
-                            usedProvider = target.provider;
+                            usedProvIdx = target.provider_idx;
                             usedModel = target.model;
                             succeeded = true;
                             break;
@@ -2062,42 +1711,34 @@ class QuickAnswerPlugin : public IPlugin {
                         if (sseEmbeddedError) {
                             lastStatus = 503;
                         } else if (attempt + 1 < maxTries) {
-                            // Empty 200: retry SAME model cleanly with minimal payload (and non-stream on NIM)
                             useMinimalRetry = true;
-                            if (target.provider == 2) useNonStreamFallback = true;
+                            if (isOpenAiCompat) useNonStreamFallback = true;
                             continue;
                         }
                     }
 
-                    // Record transparent short failure reason for the status banner
-                    std::wstring shortM = AiModels::shortModelName(target.provider, target.model);
-                    if (!lastNetOk) {
-                        lastFailReason = shortM + L" (network error)";
-                    } else if (lastStatus == 200) {
-                        lastFailReason = shortM + L" (empty reply)";
-                    } else {
-                        lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
-                    }
+                    std::wstring shortM = AiModels::shortModelName(target.model);
+                    if (!lastNetOk) lastFailReason = shortM + L" (network error)";
+                    else if (lastStatus == 200) lastFailReason = shortM + L" (empty reply)";
+                    else lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
 
-                    // Fatal auth errors (401/403): skip remaining models of THIS provider if failover is enabled
                     if (lastNetOk && (lastStatus == 401 || lastStatus == 403)) {
                         if (!autoFailover) {
                             idx = candidates.size();
                             break;
                         }
                         for (const auto& c : candidates) {
-                            if (c.provider == target.provider) {
-                                triedKeys.push_back(cooldownKey(c.provider, c.model));
+                            if (c.provider_id == target.provider_id) {
+                                triedKeys.push_back(cooldownKey(c.provider_id, c.model));
                             }
                         }
                         break;
                     }
 
-                    // HTTP 400 / 422 / 500 on optional thinking kwargs -> retry SAME model ONCE with clean minimal payload
                     if (lastNetOk && (lastStatus == 400 || lastStatus == 422 || lastStatus == 500)) {
                         if (isModelTermsOrUnsupportedError(lastErrorBody)) {
-                            markModelCooldownMs(target.provider, target.model, 86400000ULL);
-                            lastFailReason = shortM + L" (terms/unsupported)";
+                            markModelCooldownMs(target.provider_id, target.model, 86400000ULL);
+                            lastFailReason = shortM + L" (unsupported)";
                             break;
                         }
                         if (!useMinimalRetry && attempt + 1 < maxTries) {
@@ -2107,69 +1748,43 @@ class QuickAnswerPlugin : public IPlugin {
                         if (lastStatus != 500) break;
                     }
 
-                    // Discover live models on first failover error for this provider
-                    if (lastNetOk && isFailoverStatus(lastStatus)) {
-                        bool refreshed = false;
-                        if (target.provider == 0 && !discoveredGeminiThisReq && !geminiKey.empty()) {
-                            discoveredGeminiThisReq = true;
-                            auto list = fetchGeminiModelsSync(geminiKey);
+                    if (lastNetOk && isFailoverStatus(lastStatus) && refreshedProvIds.insert(target.provider_id).second) {
+                        if (const auto* prof = cfgSnapshot.getProvider(target.provider_idx)) {
+                            auto list = fetchProviderModelsSync(*prof);
                             if (!list.empty()) {
-                                AiModels::Registry::instance().setGeminiModels(list);
-                                refreshed = true;
-                            }
-                        } else if (target.provider == 1 && !discoveredGroqThisReq && !groqKey.empty()) {
-                            discoveredGroqThisReq = true;
-                            auto list = fetchGroqModelsSync(groqKey);
-                            if (!list.empty()) {
-                                AiModels::Registry::instance().setGroqModels(list);
-                                refreshed = true;
-                            }
-                        } else if (target.provider == 2 && !discoveredNvidiaThisReq && !nvidiaKey.empty()) {
-                            discoveredNvidiaThisReq = true;
-                            auto list = fetchNvidiaModelsSync(nvidiaKey);
-                            if (!list.empty()) {
-                                AiModels::Registry::instance().setNvidiaModels(list);
-                                refreshed = true;
-                            }
-                        }
-                        if (refreshed) {
-                            auto fresh = buildCandidateTargets(
-                                primaryProvider, geminiPrimary, groqPrimary, nvidiaPrimary,
-                                !geminiKey.empty(), !groqKey.empty(), !nvidiaKey.empty(), autoFailover, hasImages, disabledModels
-                            );
-                            for (const auto& f : fresh) {
-                                std::wstring fk = cooldownKey(f.provider, f.model);
-                                bool present = false;
-                                for (const auto& c : candidates) {
-                                    if (cooldownKey(c.provider, c.model) == fk) { present = true; break; }
+                                AiModels::Registry::instance().setModels(prof->id, list);
+                                auto fresh = buildCandidateTargets(
+                                    cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
+                                );
+                                for (const auto& f : fresh) {
+                                    std::wstring fk = cooldownKey(f.provider_id, f.model);
+                                    bool present = false;
+                                    for (const auto& c : candidates) {
+                                        if (cooldownKey(c.provider_id, c.model) == fk) { present = true; break; }
+                                    }
+                                    if (!present) candidates.push_back(f);
                                 }
-                                if (!present) candidates.push_back(f);
                             }
                         }
                     }
 
-                    // 429, 404, or 410 (EOL): cool down immediately and hop to next healthy model with minimal delay
                     if (lastNetOk && (lastStatus == 429 || lastStatus == 404 || lastStatus == 410)) {
-                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
+                        markModelCooldown(target.provider_id, target.model, lastStatus, retryAfterSec);
                         if (lastStatus == 429 && !sleepInterruptible(60, cancelFlag)) return;
                         break;
                     }
 
-                    // Stalled/timed-out model (e.g. Kimi K3 server hang): cool down and immediately try next healthy model
                     if (!lastNetOk && lastNetErr.find(L"12002") != std::wstring::npos) {
-                        markModelCooldownMs(target.provider, target.model, 180000ULL);
+                        markModelCooldownMs(target.provider_id, target.model, 180000ULL);
                         break;
                     }
 
-                    // 503 / 5xx high demand: cool down after retries on this model are exhausted
                     if (lastNetOk && isFailoverStatus(lastStatus) && (attempt + 1 >= maxTries)) {
-                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
+                        markModelCooldown(target.provider_id, target.model, lastStatus, retryAfterSec);
                     }
 
                     int waitMs = 300 + static_cast<int>(GetTickCount64() % 220);
-                    if (retryAfterSec > 0 && retryAfterSec <= 2) {
-                        waitMs = retryAfterSec * 1000;
-                    }
+                    if (retryAfterSec > 0 && retryAfterSec <= 2) waitMs = retryAfterSec * 1000;
                     if (!sleepInterruptible(waitMs, cancelFlag)) return;
                 }
             }
@@ -2192,9 +1807,6 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            // Actively track completed response for the exact model that generated it
-            AiModels::UsageTracker::instance().recordResponse(usedModel, ctx_ ? ctx_->config : nullptr);
-
             appendChatHistoryTxt(usedModel, storedText, savedImages.size(), finalAnswerUtf8);
             std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
 
@@ -2216,7 +1828,7 @@ class QuickAnswerPlugin : public IPlugin {
 
             upsertSavedSession(chatId, usedModel, completed);
 
-            std::wstring finalTag = AiModels::formatModelPillLabel(usedProvider, usedModel, thinkingLevel);
+            std::wstring finalTag = AiModels::formatModelPillLabel(cfgSnapshot, usedProvIdx, usedModel, thinkingLevel);
             if (stillActive && ctx_ && ctx_->show_answer_card) {
                 ctx_->show_answer_card(finalTag, formatTranscript(completed));
             }
@@ -2232,11 +1844,7 @@ public:
         if (ctx_ && ctx_->config) {
             AiModels::Registry::instance().loadFromConfig(*ctx_->config);
             AiModels::ensureValidActiveProvider(*ctx_->config);
-            AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
-            AiModels::RateLimitTracker::instance().loadFromConfig(*ctx_->config);
-            if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
-            if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
-            if (!ctx_->config->nvidia_api_key.empty()) HttpUtils::prewarmHost(kNvidiaHost);
+            prewarmConfiguredProviders();
             triggerBackgroundModelDiscovery(false);
         }
     }
@@ -2251,11 +1859,7 @@ public:
         if (ctx_ && ctx_->config) {
             AiModels::Registry::instance().loadFromConfig(*ctx_->config);
             AiModels::ensureValidActiveProvider(*ctx_->config);
-            AiModels::UsageTracker::instance().loadFromConfig(*ctx_->config);
-            AiModels::RateLimitTracker::instance().loadFromConfig(*ctx_->config);
-            if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
-            if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
-            if (!ctx_->config->nvidia_api_key.empty()) HttpUtils::prewarmHost(kNvidiaHost);
+            prewarmConfiguredProviders();
             triggerBackgroundModelDiscovery(false);
         }
     }
@@ -2295,12 +1899,13 @@ public:
         }
 
         // Switch active provider & model cleanly to the chosen retry model
-        int p = std::clamp(provider, 0, 2);
+        int p = ctx_->config->clampProviderIdx(provider);
+        if (p < 0) return;
         ctx_->config->ai_provider = p;
-        if (p == 1) ctx_->config->groq_model = model;
-        else if (p == 2) ctx_->config->nvidia_model = model;
-        else ctx_->config->gemini_model = model;
-        ctx_->config->gemini_thinking_level = AiModels::clampThinkingLevel(p, model, ctx_->config->gemini_thinking_level);
+        if (auto* prof = ctx_->config->getProvider(p)) {
+            prof->active_model = model;
+            ctx_->config->ai_thinking_level = AiModels::clampThinkingLevel(prof->format, model, ctx_->config->ai_thinking_level);
+        }
         ctx_->config->save();
 
         fetchAiAnswer(L"", true);
@@ -2325,12 +1930,13 @@ public:
         }
         if (!found) return;
 
-        int prov = (ctx_ && ctx_->config) ? ctx_->config->ai_provider : 0;
-        std::wstring activeModel = (ctx_ && ctx_->config)
-            ? (prov == 1 ? ctx_->config->groq_model : (prov == 2 ? ctx_->config->nvidia_model : ctx_->config->gemini_model))
-            : L"";
-        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->gemini_thinking_level : L"low";
-        std::wstring cleanTitle = AiModels::formatModelPillLabel(prov, activeModel, activeThink);
+        int prov = (ctx_ && ctx_->config) ? ctx_->config->clampProviderIdx(ctx_->config->ai_provider) : -1;
+        const auto* actP = (ctx_ && ctx_->config && prov >= 0) ? ctx_->config->getProvider(prov) : nullptr;
+        std::wstring activeModel = actP ? actP->active_model : L"";
+        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->ai_thinking_level : L"low";
+        std::wstring cleanTitle = (ctx_ && ctx_->config)
+            ? AiModels::formatModelPillLabel(*ctx_->config, prov, activeModel, activeThink)
+            : L"AI";
 
         std::vector<ChatTurn> finalTurns = stoppedJob.base_turns;
         if (!stoppedJob.partial_text.empty()) {
@@ -2357,9 +1963,7 @@ public:
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
             if (ctx_ && ctx_->config) {
-                if (!ctx_->config->gemini_api_key.empty()) HttpUtils::prewarmHost(kGeminiHost);
-                if (!ctx_->config->groq_api_key.empty())   HttpUtils::prewarmHost(kGroqHost);
-            if (!ctx_->config->nvidia_api_key.empty()) HttpUtils::prewarmHost(kNvidiaHost);
+                prewarmConfiguredProviders();
                 const_cast<QuickAnswerPlugin*>(this)->triggerBackgroundModelDiscovery(false);
             }
             return ChipInfo{ L"?", L"Ask", RGB(167, 139, 250) };
