@@ -174,6 +174,9 @@ struct AppConfig {
     // [DisabledModels] (canonical lowercase keys: "<provider_id>|<model_id>")
     std::set<std::wstring> disabled_models;
 
+    // [ModelMaxTokens] (canonical lowercase keys: "<provider_id>|<model_id>" -> max output tokens per response; 0/absent = default)
+    std::map<std::wstring, int> model_max_tokens;
+
     int clampProviderIdx(int idx) const {
         if (ai_providers.empty()) return -1;
         return std::clamp(idx, 0, static_cast<int>(ai_providers.size()) - 1);
@@ -255,6 +258,29 @@ struct AppConfig {
         else disabled_models.erase(k);
     }
 
+    int getModelMaxTokensById(const std::wstring& providerId, const std::wstring& model) const {
+        if (providerId.empty() || model.empty()) return 0;
+        auto it = model_max_tokens.find(modelDisableKeyById(providerId, model));
+        return (it != model_max_tokens.end() && it->second > 0) ? it->second : 0;
+    }
+
+    int getModelMaxTokens(int providerIdx, const std::wstring& model) const {
+        const auto* p = getProvider(providerIdx);
+        if (!p || model.empty()) return 0;
+        return getModelMaxTokensById(p->id, model);
+    }
+
+    void setModelMaxTokens(int providerIdx, const std::wstring& model, int maxTokens) {
+        const auto* p = getProvider(providerIdx);
+        if (!p || model.empty()) return;
+        std::wstring k = modelDisableKeyById(p->id, model);
+        if (maxTokens <= 0) {
+            model_max_tokens.erase(k);
+        } else {
+            model_max_tokens[std::move(k)] = std::clamp(maxTokens, 16, 1000000);
+        }
+    }
+
     void removeProviderAt(int idx) {
         if (idx < 0 || idx >= static_cast<int>(ai_providers.size())) return;
         std::wstring prefix = ai_providers[static_cast<size_t>(idx)].id;
@@ -262,6 +288,10 @@ struct AppConfig {
         prefix.push_back(L'|');
         for (auto it = disabled_models.begin(); it != disabled_models.end(); ) {
             if (it->rfind(prefix, 0) == 0) it = disabled_models.erase(it);
+            else ++it;
+        }
+        for (auto it = model_max_tokens.begin(); it != model_max_tokens.end(); ) {
+            if (it->first.rfind(prefix, 0) == 0) it = model_max_tokens.erase(it);
             else ++it;
         }
         ai_providers.erase(ai_providers.begin() + idx);
@@ -593,6 +623,7 @@ struct AppConfig {
         setDefaultDock();
         icon_presets.clear();
         disabled_models.clear();
+        model_max_tokens.clear();
 
         search_folders.clear();
         wchar_t userProfile[MAX_PATH]{};
@@ -635,6 +666,7 @@ struct AppConfig {
         dock_items.clear();
         icon_presets.clear();
         disabled_models.clear();
+        model_max_tokens.clear();
         hidden_ids.clear();
         url_habits.clear();
         frecency.clear();
@@ -799,6 +831,17 @@ struct AppConfig {
                     std::wstring lowV = val;
                     for (auto& c : lowV) c = static_cast<wchar_t>(towlower(c));
                     disabled_models.insert(lowV);
+                }
+            } else if (section == L"ModelMaxTokens") {
+                int tokVal = _wtoi(val.c_str());
+                if (!key.empty() && tokVal > 0) {
+                    std::wstring lowK = key;
+                    for (auto& c : lowK) c = static_cast<wchar_t>(towlower(c));
+                    size_t bar = lowK.find(L'|');
+                    if (bar != std::wstring::npos && lowK.compare(bar + 1, 7, L"models/") == 0 && lowK.size() > bar + 8) {
+                        lowK.erase(bar + 1, 7);
+                    }
+                    model_max_tokens[std::move(lowK)] = std::clamp(tokVal, 16, 1000000);
                 }
             } else if (section == L"FetchedModels") {
                 if (!val.empty()) {
@@ -1036,6 +1079,12 @@ struct AppConfig {
             int dIdx = 1;
             for (const auto& dm : disabled_models)
                 f << "item" << dIdx++ << "=" << toUtf8(dm) << "\n";
+        }
+        if (!model_max_tokens.empty()) {
+            f << "\n[ModelMaxTokens]\n";
+            for (const auto& [k, v] : model_max_tokens) {
+                if (v > 0) f << toUtf8(k) << "=" << v << "\n";
+            }
         }
     }
 

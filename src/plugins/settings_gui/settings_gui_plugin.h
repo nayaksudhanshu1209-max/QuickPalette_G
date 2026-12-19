@@ -1,6 +1,9 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -57,6 +60,7 @@ class SettingsGuiPlugin : public IPlugin {
     bool syncing_ai_ui_ = false;
     int ai_sub_view_ = 0; // 0 = Main AI Provider Settings, 1 = Manage Models, 2 = Add Provider Guide
     int ui_shown_provider_ = -1;
+    std::wstring ui_shown_model_;
     std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
@@ -148,6 +152,8 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_CLEAR_KEY,
         IDC_AI_MODEL_LABEL,
         IDC_AI_MODEL,
+        IDC_AI_MAXTOK_LABEL,
+        IDC_AI_MAXTOK,
         IDC_AI_THINK_LABEL,
         IDC_AI_THINKING,
         IDC_AI_FAILOVER,
@@ -505,6 +511,8 @@ private:
             L"  - Together AI:   https://api.together.xyz/v1\r\n"
             L"  - Fireworks AI:  https://api.fireworks.ai/inference/v1\r\n\r\n"
             L"TIPS:\r\n"
+            L"  - Set 'Max Tokens' to cap per-response output for the selected model;\r\n"
+            L"    leave it blank (Default) to use that model/provider's built-in limit.\r\n"
             L"  - Enable 'Auto Failover' to automatically hop across your enabled models\r\n"
             L"    and providers if one returns HTTP 429/503 or times out.\r\n"
             L"  - In the ? AI window, press Ctrl+M to switch models, Ctrl+T to cycle\r\n"
@@ -515,6 +523,27 @@ private:
         auto it = pending_keys_.find(prof.id);
         if (it != pending_keys_.end() && !it->second.empty()) return it->second;
         return HttpUtils::sanitizeApiKey(prof.api_key);
+    }
+
+    static int parseMaxTokensField(HWND h) {
+        std::wstring raw = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MAXTOK)));
+        if (raw.empty()) return 0;
+        int v = _wtoi(raw.c_str());
+        return (v > 0) ? std::clamp(v, 16, 1000000) : 0;
+    }
+
+    void syncMaxTokensControl(HWND h, int pIdx, const std::wstring& modelId) {
+        ui_shown_model_ = modelId;
+        HWND ed = GetDlgItem(h, IDC_AI_MAXTOK);
+        if (!ed) return;
+        if (pIdx < 0 || modelId.empty()) {
+            SetWindowTextW(ed, L"");
+            EnableWindow(ed, FALSE);
+            return;
+        }
+        int lim = draft_.getModelMaxTokens(pIdx, modelId);
+        SetWindowTextW(ed, (lim > 0) ? std::to_wstring(lim).c_str() : L"");
+        EnableWindow(ed, TRUE);
     }
 
     void stashActiveProviderEdits(HWND h) {
@@ -531,6 +560,10 @@ private:
 
         std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         pending_keys_[prof->id] = typedKey;
+
+        if (!ui_shown_model_.empty()) {
+            draft_.setModelMaxTokens(ui_shown_provider_, ui_shown_model_, parseMaxTokensField(h));
+        }
 
         HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
         if (mCombo) {
@@ -632,7 +665,7 @@ private:
             IDC_PROV_NAME_LABEL, IDC_PROV_NAME,
             IDC_PROV_URL_LABEL, IDC_PROV_URL,
             IDC_AI_KEY_LABEL, IDC_API_KEY, IDC_CLEAR_KEY,
-            IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_THINK_LABEL, IDC_AI_THINKING,
+            IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_MAXTOK_LABEL, IDC_AI_MAXTOK, IDC_AI_THINK_LABEL, IDC_AI_THINKING,
             IDC_AI_FAILOVER, IDC_AI_WEB_SEARCH, IDC_AI_CODE_EXEC, IDC_SHOW_THINK, IDC_MODEL_STATUS,
             IDC_AI_INPUT_POS, IDC_CHAT_STYLE, IDC_CHAT_SPACING, IDC_CHAT_SCROLLBAR,
             IDC_SLD_CHATH, IDC_VAL_CHATH, IDC_CHAT_SHOW_MODEL, IDC_OPEN_HISTORY, IDC_CLEAR_HISTORY
@@ -669,6 +702,9 @@ private:
                          IDC_API_KEY, IDC_CLEAR_KEY, IDC_AI_MODEL }) {
             if (HWND cw = GetDlgItem(h, cid)) EnableWindow(cw, hasProv ? TRUE : FALSE);
         }
+        if (HWND tokW = GetDlgItem(h, IDC_AI_MAXTOK)) {
+            EnableWindow(tokW, (hasProv && !ui_shown_model_.empty()) ? TRUE : FALSE);
+        }
 
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
@@ -694,6 +730,7 @@ private:
                 SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)L"(Click + Add to add an AI provider)");
                 SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
             }
+            syncMaxTokensControl(h, -1, L"");
         } else {
             AiModels::ensurePrimaryModelEnabled(draft_, pIdx);
             SetWindowTextW(GetDlgItem(h, IDC_PROV_NAME), prof->name.c_str());
@@ -710,6 +747,7 @@ private:
             std::wstring modLbl = pName + L" Active Model:";
             SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), modLbl.c_str());
 
+            std::wstring selectedModel;
             HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
             if (mCombo) {
                 SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
@@ -730,8 +768,10 @@ private:
                         if (toLower(list[i]) == toLower(prof->active_model)) matchIdx = i;
                     }
                     SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
+                    selectedModel = list[static_cast<size_t>(matchIdx)];
                 }
             }
+            syncMaxTokensControl(h, pIdx, selectedModel);
         }
 
         refreshManageModelsList(h, true);
@@ -1466,14 +1506,23 @@ private:
         addCtrl(2, L"BUTTON", L"Clear Key", BS_OWNERDRAW, ix + iw - 94, 185, 94, 27, IDC_CLEAR_KEY,
             L"Clears the saved API key and cached models for this provider.");
 
-        // Row 4: Active Model + Thinking Level
-        int modelW = iw - 208;
+        // Row 4: Active Model + Per-Model Max Tokens + Thinking Level
+        int tokW = 98;
+        int thinkW = 166;
+        int modelW = iw - tokW - thinkW - 20;
         addCtrl(2, L"STATIC", L"Active Model:", 0, ix, 220, modelW, 16, IDC_AI_MODEL_LABEL);
         addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 238, modelW, 220, IDC_AI_MODEL,
             L"Enabled models for the selected provider.", true);
 
-        addCtrl(2, L"STATIC", L"Thinking Level:", 0, ix + modelW + 12, 220, 196, 16, IDC_AI_THINK_LABEL);
-        addDrop(2, ix + modelW + 12, 238, 196,
+        int tokX = ix + modelW + 10;
+        addCtrl(2, L"STATIC", L"Max Tokens:", 0, tokX, 220, tokW, 16, IDC_AI_MAXTOK_LABEL);
+        HWND tokEd = addCtrl(2, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, tokX, 238, tokW, 24, IDC_AI_MAXTOK,
+            L"Optional max output tokens per response for this specific model. Leave blank (or 0) to use the model/provider default.", true);
+        SendMessageW(tokEd, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Default"));
+
+        int thinkX = tokX + tokW + 10;
+        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 220, thinkW, 16, IDC_AI_THINK_LABEL);
+        addDrop(2, thinkX, 238, thinkW,
             { L"Minimal / Instant", L"Low (Fast)", L"Medium", L"High (Thinking)", L"XHigh (Deep)" },
             thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
             L"Reasoning depth (auto-adapted per model; non-reasoning models ignore it safely).");
@@ -1993,9 +2042,33 @@ private:
             sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
             sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            float rightReserve = isPrimary ? 82.0f : 16.0f;
+            int tokLim = draft_.getModelMaxTokens(p, modelId);
+            bool hasTok = (tokLim > 0);
+            float tokBadgeW = hasTok ? 74.0f : 0.0f;
+            float rightReserve = (isPrimary ? 82.0f : 16.0f) + (hasTok ? (tokBadgeW + 8.0f) : 0.0f);
             g.DrawString(modelId.c_str(), -1, &mFont,
                 Gdiplus::RectF(38.0f, 0.0f, std::max(80.0f, (float)bw - 38.0f - rightReserve), (float)bh), &sf, &txtBr);
+
+            Gdiplus::FontFamily uiFam(L"Segoe UI");
+            Gdiplus::StringFormat csf;
+            csf.SetAlignment(Gdiplus::StringAlignmentCenter);
+            csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+            if (hasTok) {
+                float tx = (float)bw - (isPrimary ? 78.0f : 12.0f) - tokBadgeW;
+                float ty = ((float)bh - 18.0f) * 0.5f;
+                Gdiplus::GraphicsPath tPath;
+                addRoundedRect(tPath, tx, ty, tokBadgeW, 18.0f, 5.0f);
+                Gdiplus::SolidBrush tFill(Gdiplus::Color(light ? 22 : 28, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
+                Gdiplus::Pen tPen(Gdiplus::Color(80, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.0f);
+                g.FillPath(&tFill, &tPath);
+                g.DrawPath(&tPen, &tPath);
+
+                Gdiplus::Font tFont(&uiFam, 10.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush tBr(Gdiplus::Color(225, GetRValue(mut), GetGValue(mut), GetBValue(mut)));
+                std::wstring tokLbl = std::to_wstring(tokLim) + L" tok";
+                g.DrawString(tokLbl.c_str(), -1, &tFont, Gdiplus::RectF(tx, ty, tokBadgeW, 18.0f), &csf, &tBr);
+            }
 
             if (isPrimary) {
                 float px = (float)bw - 72.0f, py = ((float)bh - 18.0f) * 0.5f;
@@ -2006,12 +2079,8 @@ private:
                 g.FillPath(&pFill, &pPath);
                 g.DrawPath(&pPen, &pPath);
 
-                Gdiplus::FontFamily uiFam(L"Segoe UI");
                 Gdiplus::Font bFont(&uiFam, 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                 Gdiplus::SolidBrush bBr(Gdiplus::Color(245, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
-                Gdiplus::StringFormat csf;
-                csf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                 g.DrawString(L"PRIMARY", -1, &bFont, Gdiplus::RectF(px, py, 60.0f, 18.0f), &csf, &bBr);
             }
         }
@@ -2282,6 +2351,34 @@ private:
                     int sel = getComboIdx(h, IDC_PROV_SELECT, self->draft_.ai_provider);
                     self->draft_.ai_provider = self->draft_.clampProviderIdx(sel);
                     self->syncActiveProviderControls(h);
+                }
+                break;
+            }
+
+            case IDC_AI_MODEL: {
+                if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
+                    int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
+                    if (auto* prof = self->draft_.getProvider(p)) {
+                        if (!self->ui_shown_model_.empty()) {
+                            self->draft_.setModelMaxTokens(p, self->ui_shown_model_, parseMaxTokensField(h));
+                        }
+                        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+                        int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
+                        std::wstring newModel;
+                        if (sel >= 0) {
+                            wchar_t buf[256]{};
+                            if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                                std::wstring cand = AppConfig::trim(buf);
+                                if (!cand.empty() && cand.front() != L'(') {
+                                    newModel = cand;
+                                    prof->active_model = cand;
+                                }
+                            }
+                        }
+                        self->syncing_ai_ui_ = true;
+                        self->syncMaxTokensControl(h, p, newModel);
+                        self->syncing_ai_ui_ = false;
+                    }
                 }
                 break;
             }

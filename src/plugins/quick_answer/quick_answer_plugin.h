@@ -1107,6 +1107,7 @@ class QuickAnswerPlugin : public IPlugin {
                                               bool showReasoning,
                                               bool webSearch = false,
                                               bool codeExec = false,
+                                              int maxTokens = 0,
                                               bool minimalPayload = false,
                                               bool useStream = true) {
         const std::wstring lowModel = toLower(model);
@@ -1153,6 +1154,17 @@ class QuickAnswerPlugin : public IPlugin {
             if (lowUrl.find(L"groq.com") != std::wstring::npos && lowModel.find(L"qwen3") != std::wstring::npos) {
                 body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
             }
+        }
+
+        // Optional per-model output token cap (omitted when 0/unset so provider/model default applies)
+        if (!minimalPayload && maxTokens > 0) {
+            const bool useCompletionTokensKey =
+                (lowUrl.find(L"openai.com") != std::wstring::npos ||
+                 lowUrl.find(L"groq.com") != std::wstring::npos ||
+                 lowUrl.find(L"googleapis.com") != std::wstring::npos);
+            body += useCompletionTokensKey
+                ? (",\"max_completion_tokens\":" + std::to_string(maxTokens))
+                : (",\"max_tokens\":" + std::to_string(maxTokens));
         }
 
         // Groq GPT-OSS built-in tools: browser_search & code_interpreter
@@ -1461,9 +1473,10 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     const bool nonStream = useNonStreamFallback;
+                    const int targetMaxTokens = cfgSnapshot.getModelMaxTokensById(target.provider_id, target.model);
                     const std::string body = buildOpenAiRequestJson(
                         snapshot, target.base_url, target.model, thinkingLevel,
-                        showReasoning, webSearch, codeExec, useMinimalRetry, !nonStream
+                        showReasoning, webSearch, codeExec, targetMaxTokens, useMinimalRetry, !nonStream
                     );
 
                     std::string repContent;
