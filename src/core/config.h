@@ -99,6 +99,14 @@ struct AppConfig {
     int clipboard_max_items = 30;
     bool clipboard_persist = true;
 
+    // [Voice] — Offline SAPI 5.4 + Hybrid UIA & Windows.Media.Ocr
+    bool voice_enabled = true;
+    int voice_ctrl_hold_ms = 300;
+    bool voice_bare_click = true;
+    bool voice_ocr_enabled = true;
+    bool voice_show_badges = true;
+    int voice_min_confidence = 62;
+
     // [Appearance] — Surface, Geometry & Typography
     int win_width = 680;
     int header_height = 56;
@@ -544,6 +552,13 @@ struct AppConfig {
         clipboard_max_items = 30;
         clipboard_persist = true;
 
+        voice_enabled = true;
+        voice_ctrl_hold_ms = 300;
+        voice_bare_click = true;
+        voice_ocr_enabled = true;
+        voice_show_badges = true;
+        voice_min_confidence = 62;
+
         win_width = 680;
         header_height = 56;
         row_height = 46;
@@ -722,6 +737,13 @@ struct AppConfig {
                 if (key == L"enabled") clipboard_enabled = parseBool(val);
                 else if (key == L"max_items") clipboard_max_items = std::clamp(_wtoi(val.c_str()), 5, 100);
                 else if (key == L"persist") clipboard_persist = parseBool(val);
+            } else if (section == L"Voice") {
+                if (key == L"enabled") voice_enabled = parseBool(val);
+                else if (key == L"ctrl_hold_ms") voice_ctrl_hold_ms = std::clamp(_wtoi(val.c_str()), 150, 900);
+                else if (key == L"bare_click") voice_bare_click = parseBool(val);
+                else if (key == L"ocr_enabled") voice_ocr_enabled = parseBool(val);
+                else if (key == L"show_badges") voice_show_badges = parseBool(val);
+                else if (key == L"min_confidence") voice_min_confidence = std::clamp(_wtoi(val.c_str()), 30, 95);
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
@@ -930,6 +952,14 @@ struct AppConfig {
         f << "enabled=" << bStr(clipboard_enabled) << "\n";
         f << "max_items=" << clipboard_max_items << "\n";
         f << "persist=" << bStr(clipboard_persist) << "\n\n";
+
+        f << "[Voice]\n";
+        f << "enabled=" << bStr(voice_enabled) << "\n";
+        f << "ctrl_hold_ms=" << voice_ctrl_hold_ms << "\n";
+        f << "bare_click=" << bStr(voice_bare_click) << "\n";
+        f << "ocr_enabled=" << bStr(voice_ocr_enabled) << "\n";
+        f << "show_badges=" << bStr(voice_show_badges) << "\n";
+        f << "min_confidence=" << voice_min_confidence << "\n\n";
 
         f << "[Appearance]\n";
         f << "width=" << win_width << "\n";

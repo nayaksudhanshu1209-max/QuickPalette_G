@@ -91,6 +91,14 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ANIM_HEIGHT,
         IDC_ANIM_SEL,
         IDC_ANIM_SCROLL,
+        IDC_VOICE_ENABLE,
+        IDC_VOICE_OCR,
+        IDC_VOICE_BARE,
+        IDC_VOICE_BADGES,
+        IDC_SLD_VOICE_HOLD,
+        IDC_VAL_VOICE_HOLD,
+        IDC_SLD_VOICE_CONF,
+        IDC_VAL_VOICE_CONF,
 
         // Tab 1: Appearance
         IDC_THEME_BASE = 430, // 430..437
@@ -1022,6 +1030,8 @@ private:
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
         draft_.icon_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
         draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
+        draft_.voice_ctrl_hold_ms  = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_VOICE_HOLD), TBM_GETPOS, 0, 0), 150, 900);
+        draft_.voice_min_confidence = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_VOICE_CONF), TBM_GETPOS, 0, 0), 30, 95);
 
         draft_.bg_color     = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
         draft_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), draft_.accent_color);
@@ -1076,6 +1086,8 @@ private:
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
         setVal(IDC_VAL_ICONSZ,    std::to_wstring(draft_.icon_size) + L"px");
         setVal(IDC_VAL_CHATH,     std::to_wstring(draft_.chat_max_height_pct) + L"%");
+        setVal(IDC_VAL_VOICE_HOLD, std::to_wstring(draft_.voice_ctrl_hold_ms) + L"ms");
+        setVal(IDC_VAL_VOICE_CONF, std::to_wstring(draft_.voice_min_confidence) + L"%");
     }
 
     void showLivePreview(HWND h, int autoHideMs = 0) {
@@ -1396,6 +1408,24 @@ private:
 
         addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'cb' for Clipboard.", 0, ix, 328, iw, 18, 0);
 
+        // Card 3 (y=376, h=180): Offline Voice Control (Hold Ctrl + SAPI 5.4 + Hybrid Screen OCR)
+        setChk(addCtrl(0, L"BUTTON", L"Enable Hold-Ctrl Push-to-Talk Voice", BS_AUTOCHECKBOX, ix, 408, 250, 22, IDC_VOICE_ENABLE,
+            L"Hold Ctrl past threshold to speak commands offline via Windows SAPI 5.4. Short Ctrl chords (Ctrl+C/V/Space) stay normal."), draft_.voice_enabled);
+        setChk(addCtrl(0, L"BUTTON", L"Screen OCR + Symbols", BS_AUTOCHECKBOX, ix + 260, 408, 165, 22, IDC_VOICE_OCR,
+            L"Captures foreground window offline via UI Automation + Windows.Media.Ocr and auto re-scans when the screen refreshes."), draft_.voice_ocr_enabled);
+        setChk(addCtrl(0, L"BUTTON", L"Bare-Word Click", BS_AUTOCHECKBOX, ix + 432, 408, 130, 22, IDC_VOICE_BARE,
+            L"Allows saying visible screen text immediately without saying 'click' first."), draft_.voice_bare_click);
+        setChk(addCtrl(0, L"BUTTON", L"1..9 Badges", BS_AUTOCHECKBOX, ix + 566, 408, 100, 22, IDC_VOICE_BADGES,
+            L"Shows numbered badges when duplicate words appear on screen."), draft_.voice_show_badges);
+
+        addCompactSlider(0, ix,       446, L"Hold Time:",  150, 900, draft_.voice_ctrl_hold_ms,   IDC_SLD_VOICE_HOLD, IDC_VAL_VOICE_HOLD,
+            L"Milliseconds to hold solo Ctrl before voice listening starts (default 300ms).");
+        addCompactSlider(0, ix + 324, 446, L"Confidence:",  30,  95, draft_.voice_min_confidence, IDC_SLD_VOICE_CONF, IDC_VAL_VOICE_CONF,
+            L"Minimum SAPI confidence threshold (higher = fewer accidental clicks).");
+
+        addCtrl(0, L"STATIC", L"Hold Ctrl -> say screen text directly (or 'click/open/right click <text>'), 'open <app>', or 'open file <name>'.", 0, ix, 486, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Keep holding Ctrl after an action: screen auto re-scans on refresh so you can chain the next click immediately.", 0, ix, 510, iw, 18, 0);
+
         // ==================== TAB 1: APPEARANCE ====================
         // Card 1 (y=52, h=142): Themes & Colors
         const auto& themes = AppConfig::getBuiltInThemes();
@@ -1710,6 +1740,10 @@ private:
         draft_.anim_height = (SendMessageW(GetDlgItem(h, IDC_ANIM_HEIGHT), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.voice_enabled     = (SendMessageW(GetDlgItem(h, IDC_VOICE_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.voice_ocr_enabled = (SendMessageW(GetDlgItem(h, IDC_VOICE_OCR), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.voice_bare_click  = (SendMessageW(GetDlgItem(h, IDC_VOICE_BARE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.voice_show_badges = (SendMessageW(GetDlgItem(h, IDC_VOICE_BADGES), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
         // Tab 2: AI (validate HTTPS URLs & commit dynamic providers)
         stashActiveProviderEdits(h);
@@ -1911,6 +1945,7 @@ private:
             if (active_tab_ == 0) {
                 drawCard(52, 156, L"LAUNCH & SHORTCUT");
                 drawCard(220, 144, L"MOTION & ANIMATIONS");
+                drawCard(376, 180, L"OFFLINE VOICE CONTROL (HOLD CTRL + SCREEN OCR)");
             } else if (active_tab_ == 1) {
                 drawCard(52, 142, L"THEMES & COLORS");
                 drawCard(204, 222, L"WINDOW & LAYOUT");
