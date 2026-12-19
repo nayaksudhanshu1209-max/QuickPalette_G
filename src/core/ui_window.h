@@ -2439,29 +2439,7 @@ private:
             }
         }
 
-        // 4. Built-in tool toggles (Web Search for Groq gpt-oss & Gemini Native; Python Exec for Groq gpt-oss)
-        if (activeProf && AiModels::supportsWebSearch(activeProf->format, activeProf->base_url, curModel)) {
-            menu_items.push_back({
-                std::wstring(L"Web Search: ") + (config->ai_web_search ? L"On" : L"Off"),
-                [this]() {
-                    config->ai_web_search = !config->ai_web_search;
-                    config->save();
-                    openAiModelPickerMenu();
-                }
-            });
-        }
-        if (activeProf && activeProf->format == 0 && AiModels::isGroqToolModel(activeProf->base_url, curModel)) {
-            menu_items.push_back({
-                std::wstring(L"Python Exec: ") + (config->ai_code_exec ? L"On" : L"Off"),
-                [this]() {
-                    config->ai_code_exec = !config->ai_code_exec;
-                    config->save();
-                    openAiModelPickerMenu();
-                }
-            });
-        }
-
-        // 5. Quick Manage Providers link at bottom
+        // 4. Quick Manage Providers link at bottom
         menu_items.push_back({
             L"Manage Providers & Models...",
             [this]() { openSettingsDirectly(); }

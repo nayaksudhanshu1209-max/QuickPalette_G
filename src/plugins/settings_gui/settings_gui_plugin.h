@@ -157,8 +157,6 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_AI_THINK_LABEL,
         IDC_AI_THINKING,
         IDC_AI_FAILOVER,
-        IDC_AI_WEB_SEARCH,
-        IDC_AI_CODE_EXEC,
         IDC_SHOW_THINK,
         IDC_MODEL_STATUS,
         IDC_MGR_SUBTITLE,
@@ -666,7 +664,7 @@ private:
             IDC_PROV_URL_LABEL, IDC_PROV_URL,
             IDC_AI_KEY_LABEL, IDC_API_KEY, IDC_CLEAR_KEY,
             IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_MAXTOK_LABEL, IDC_AI_MAXTOK, IDC_AI_THINK_LABEL, IDC_AI_THINKING,
-            IDC_AI_FAILOVER, IDC_AI_WEB_SEARCH, IDC_AI_CODE_EXEC, IDC_SHOW_THINK, IDC_MODEL_STATUS,
+            IDC_AI_FAILOVER, IDC_SHOW_THINK, IDC_MODEL_STATUS,
             IDC_AI_INPUT_POS, IDC_CHAT_STYLE, IDC_CHAT_SPACING, IDC_CHAT_SCROLLBAR,
             IDC_SLD_CHATH, IDC_VAL_CHATH, IDC_CHAT_SHOW_MODEL, IDC_OPEN_HISTORY, IDC_CLEAR_HISTORY
         };
@@ -1527,16 +1525,12 @@ private:
             thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
             L"Reasoning depth (auto-adapted per model; non-reasoning models ignore it safely).");
 
-        // Row 5: Auto Failover + Web Search + Code Exec + Show Thinking + Model Fetch Status
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix,       282, 102, 22, IDC_AI_FAILOVER,
+        // Row 5: Auto Failover + Show Thinking + Model Fetch Status
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix,       282, 114, 22, IDC_AI_FAILOVER,
             L"Automatically switches across enabled models & configured providers on 429/503/timeout."), draft_.ai_auto_failover);
-        setChk(addCtrl(2, L"BUTTON", L"Web Search",    BS_AUTOCHECKBOX, ix + 106, 282, 92,  22, IDC_AI_WEB_SEARCH,
-            L"Enables built-in web browsing (browser_search) on Groq GPT-OSS models."), draft_.ai_web_search);
-        setChk(addCtrl(2, L"BUTTON", L"Python Exec",   BS_AUTOCHECKBOX, ix + 202, 282, 96,  22, IDC_AI_CODE_EXEC,
-            L"Enables built-in Python code execution (code_interpreter) on Groq GPT-OSS models."), draft_.ai_code_exec);
-        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 302, 282, 112, 22, IDC_SHOW_THINK,
+        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 282, 122, 22, IDC_SHOW_THINK,
             L"Displays reasoning trace above answers for reasoning models."), draft_.ai_show_thinking);
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 418, 285, iw - 418, 18, IDC_MODEL_STATUS);
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 250, 285, iw - 250, 18, IDC_MODEL_STATUS);
 
         // Sub-view 1: Manage Models per provider (Enable All / Disable All + Custom Model ID + Checklist)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
@@ -1743,8 +1737,6 @@ private:
         }
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_web_search    = (SendMessageW(GetDlgItem(h, IDC_AI_WEB_SEARCH), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_code_exec     = (SendMessageW(GetDlgItem(h, IDC_AI_CODE_EXEC), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         AiModels::Registry::instance().syncToConfig(draft_);
         AiModels::ensureValidActiveProvider(draft_);

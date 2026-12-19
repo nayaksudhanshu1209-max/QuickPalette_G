@@ -435,53 +435,10 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    // Strips OpenAI/Groq browser_search inline citation markers like 【1†L61-L63】 (UTF-8: E3 80 90 ... E2 80 A0 ... E3 80 91)
-    static std::string stripGroqCitations(const std::string& raw) {
-        static const std::string kOpen   = "\xE3\x80\x90"; // 【
-        static const std::string kClose  = "\xE3\x80\x91"; // 】
-        static const std::string kDagger = "\xE2\x80\xA0"; // †
-
-        std::string out;
-        out.reserve(raw.size());
-        size_t pos = 0;
-        while (pos < raw.size()) {
-            size_t open = raw.find(kOpen, pos);
-            if (open == std::string::npos) {
-                out.append(raw, pos, std::string::npos);
-                break;
-            }
-            out.append(raw, pos, open - pos);
-            size_t close = raw.find(kClose, open + kOpen.size());
-            if (close == std::string::npos) {
-                // Incomplete citation tag still streaming at end of buffer — hold back cleanly
-                size_t rem = raw.size() - open;
-                if (rem <= 40) break;
-                out.append(raw, open, std::string::npos);
-                break;
-            }
-            std::string inner = raw.substr(open + kOpen.size(), close - (open + kOpen.size()));
-            bool looksLikeCitation = (inner.find(kDagger) != std::string::npos) ||
-                                     (!inner.empty() && inner.size() <= 16 &&
-                                      inner.find_first_not_of("0123456789L-,: ") == std::string::npos);
-            if (looksLikeCitation) {
-                // Trim a single leftover space before punctuation if citation sat between word and punctuation
-                pos = close + kClose.size();
-                if (!out.empty() && out.back() == ' ' && pos < raw.size() &&
-                    (raw[pos] == '.' || raw[pos] == ',' || raw[pos] == ';' || raw[pos] == ':' || raw[pos] == ')' || raw[pos] == ']')) {
-                    out.pop_back();
-                }
-            } else {
-                out.append(raw, open, (close + kClose.size()) - open);
-                pos = close + kClose.size();
-            }
-        }
-        return out;
-    }
-
     static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content,
                                               bool showReasoning, bool fallbackReasoningIfEmpty = false) {
-        std::string cleanContent = stripGroqCitations(showReasoning ? content : stripThinkTags(content));
-        std::string cleanReason = stripGroqCitations(reasoning);
+        std::string cleanContent = showReasoning ? content : stripThinkTags(content);
+        std::string cleanReason = reasoning;
         if (!showReasoning) {
             if (!cleanContent.empty() || !fallbackReasoningIfEmpty || cleanReason.empty()) {
                 return cleanContent;
@@ -1105,8 +1062,6 @@ class QuickAnswerPlugin : public IPlugin {
                                               const std::wstring& model,
                                               const std::wstring& requestedThinkingLevel,
                                               bool showReasoning,
-                                              bool webSearch = false,
-                                              bool codeExec = false,
                                               int maxTokens = 0,
                                               bool minimalPayload = false,
                                               bool useStream = true) {
@@ -1165,19 +1120,6 @@ class QuickAnswerPlugin : public IPlugin {
             body += useCompletionTokensKey
                 ? (",\"max_completion_tokens\":" + std::to_string(maxTokens))
                 : (",\"max_tokens\":" + std::to_string(maxTokens));
-        }
-
-        // Groq GPT-OSS built-in tools: browser_search & code_interpreter
-        if (!minimalPayload && (webSearch || codeExec) && AiModels::isGroqToolModel(baseUrl, model)) {
-            std::string tools;
-            if (webSearch) tools += "{\"type\":\"browser_search\"}";
-            if (codeExec) {
-                if (!tools.empty()) tools += ",";
-                tools += "{\"type\":\"code_interpreter\"}";
-            }
-            if (!tools.empty()) {
-                body += ",\"tools\":[" + tools + "]";
-            }
         }
 
         body += ",\"messages\":[";
@@ -1257,8 +1199,6 @@ class QuickAnswerPlugin : public IPlugin {
         const bool autoFailover = cfgSnapshot.ai_auto_failover;
         const std::wstring thinkingLevel = cfgSnapshot.ai_thinking_level.empty() ? L"low" : cfgSnapshot.ai_thinking_level;
         const bool showReasoning = cfgSnapshot.ai_show_thinking;
-        const bool webSearch = cfgSnapshot.ai_web_search;
-        const bool codeExec = cfgSnapshot.ai_code_exec;
 
         std::wstring storedText;
         if (!quote.empty()) {
@@ -1346,7 +1286,7 @@ class QuickAnswerPlugin : public IPlugin {
         );
 
         std::thread([this, storedText, savedImages, cfgSnapshot, primaryProviderIdx,
-                     autoFailover, thinkingLevel, showReasoning, webSearch, codeExec,
+                     autoFailover, thinkingLevel, showReasoning,
                      hasImages, chatId, myReqId, snapshot, cancelFlag]() {
 
             auto isCancelled = [&]() -> bool {
@@ -1476,7 +1416,7 @@ class QuickAnswerPlugin : public IPlugin {
                     const int targetMaxTokens = cfgSnapshot.getModelMaxTokensById(target.provider_id, target.model);
                     const std::string body = buildOpenAiRequestJson(
                         snapshot, target.base_url, target.model, thinkingLevel,
-                        showReasoning, webSearch, codeExec, targetMaxTokens, useMinimalRetry, !nonStream
+                        showReasoning, targetMaxTokens, useMinimalRetry, !nonStream
                     );
 
                     std::string repContent;

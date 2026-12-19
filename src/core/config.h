@@ -83,8 +83,6 @@ struct AppConfig {
     bool ai_auto_failover = true;
     std::wstring ai_thinking_level = L"low";
     bool ai_show_thinking = false;
-    bool ai_web_search = false; // Groq browser_search (gpt-oss)
-    bool ai_code_exec = false;  // Groq code_interpreter (gpt-oss)
     std::vector<AiProviderProfile> ai_providers;
     int ai_input_pos = 1;
     int chat_style = 0;
@@ -561,8 +559,6 @@ struct AppConfig {
         ai_auto_failover = true;
         ai_thinking_level = L"low";
         ai_show_thinking = false;
-        ai_web_search = false;
-        ai_code_exec = false;
         ai_providers.clear();
         ai_input_pos = 1;
         chat_style = 0;
@@ -712,8 +708,6 @@ struct AppConfig {
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
                 else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
                 else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
-                else if (key == L"web_search" || key == L"groq_browser_search") ai_web_search = parseBool(val);
-                else if (key == L"code_exec" || key == L"groq_code_exec") ai_code_exec = parseBool(val);
                 else if (key == L"groq_reasoning_format" && !val.empty()) ai_show_thinking = (val == L"parsed");
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
@@ -959,8 +953,6 @@ struct AppConfig {
         f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
         f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
         f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
-        f << "web_search=" << bStr(ai_web_search) << "\n";
-        f << "code_exec=" << bStr(ai_code_exec) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -1162,16 +1154,6 @@ namespace AiModels {
 
     inline bool isGeminiModel(const std::wstring& model) {
         return lowerCopy(model).find(L"gemini") != std::wstring::npos;
-    }
-
-    inline bool isGroqToolModel(const std::wstring& baseUrl, const std::wstring& model) {
-        std::wstring lu = lowerCopy(baseUrl);
-        std::wstring lm = lowerCopy(model);
-        return (lu.find(L"groq.com") != std::wstring::npos && lm.find(L"gpt-oss") != std::wstring::npos);
-    }
-
-    inline bool supportsWebSearch(int /*format*/, const std::wstring& baseUrl, const std::wstring& model) {
-        return isGroqToolModel(baseUrl, model);
     }
 
     inline bool isVisionModel(int /*format*/, const std::wstring& model) {
