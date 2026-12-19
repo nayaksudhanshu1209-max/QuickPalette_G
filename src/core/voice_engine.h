@@ -366,7 +366,7 @@ private:
                 g.FillEllipse(&dotBr, 13.0f, 12.0f, 10.0f, 10.0f);
 
                 Gdiplus::FontFamily fam(L"Segoe UI");
-                Gdiplus::Font font(&fam, 13.0f, Gdiplus::FontStyleSemiBold, Gdiplus::UnitPixel);
+                Gdiplus::Font font(&fam, 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                 Gdiplus::SolidBrush txtBr(Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg)));
                 Gdiplus::StringFormat sf;
                 sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
