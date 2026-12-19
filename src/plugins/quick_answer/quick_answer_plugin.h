@@ -43,7 +43,7 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring provider_id;
         std::wstring provider_name;
         std::wstring base_url;
-        int format = 0; // 0 = OpenAI-Compatible, 1 = Gemini Native
+        int format = 0; // Unified OpenAI-Compatible
         std::wstring api_key;
         std::wstring model;
     };
@@ -344,46 +344,6 @@ class QuickAnswerPlugin : public IPlugin {
         return readJsonStringAt(json, pos);
     }
 
-    static std::string extractGeminiReplyText(const std::string& json) {
-        std::string text;
-        size_t candPos = json.find("\"candidates\"");
-        size_t partsPos = json.find("\"parts\"", candPos == std::string::npos ? 0 : candPos);
-        if (partsPos == std::string::npos) {
-            return extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
-        }
-        size_t arrStart = json.find('[', partsPos);
-        if (arrStart == std::string::npos) {
-            return extractJsonStringField(json, "text", partsPos);
-        }
-
-        bool skippedThought = false;
-        size_t pos = arrStart + 1;
-        while (pos < json.size()) {
-            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
-                pos++;
-            if (pos >= json.size() || json[pos] == ']') break;
-            if (json[pos] != '{') { pos++; continue; }
-
-            size_t objStart = pos;
-            skipJsonValue(json, pos);
-            std::string partObj = json.substr(objStart, pos - objStart);
-
-            size_t thPos = 0;
-            if (findTopLevelFieldPos(partObj, "thought", thPos) && partObj.compare(thPos, 4, "true") == 0) {
-                skippedThought = true;
-                continue;
-            }
-
-            std::string txt = extractTopLevelString(partObj, "text");
-            if (!txt.empty()) text += txt;
-        }
-
-        if (text.empty() && !skippedThought) {
-            text = extractJsonStringField(json, "text", candPos == std::string::npos ? 0 : candPos);
-        }
-        return text;
-    }
-
     // Extracts text whether the field is a plain JSON string OR a list of {"text": "..."} / string chunks (e.g. Kimi K2.6 on NIM)
     static std::string extractTopLevelStringOrParts(const std::string& obj, const std::string& targetKey) {
         size_t valPos = 0;
@@ -631,46 +591,8 @@ class QuickAnswerPlugin : public IPlugin {
         DWORD status = 0;
         std::wstring err;
 
-        if (prof.isGeminiNative()) {
-            std::wstring path = HttpUtils::joinPath(url.base_path, L"/models?pageSize=200");
-            std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(key) };
-            if (!HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 12, resp, status, err) || status != 200) {
-                return {};
-            }
-
-            size_t modelsPos = resp.find("\"models\"");
-            if (modelsPos == std::string::npos) return {};
-            size_t arrStart = resp.find('[', modelsPos);
-            if (arrStart == std::string::npos) return {};
-
-            std::vector<std::wstring> out;
-            size_t pos = arrStart + 1;
-            while (pos < resp.size() && out.size() < 80) {
-                while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
-                    pos++;
-                if (pos >= resp.size() || resp[pos] == ']') break;
-                if (resp[pos] != '{') { pos++; continue; }
-
-                size_t objStart = pos;
-                skipJsonValue(resp, pos);
-                std::string obj = resp.substr(objStart, pos - objStart);
-                if (obj.find("\"generateContent\"") == std::string::npos) continue;
-
-                std::string name = extractTopLevelString(obj, "name");
-                if (name.rfind("models/", 0) == 0) name = name.substr(7);
-                if (name.empty()) continue;
-                std::string low = toLowerAscii(name);
-                if (isExcludedNonChatModel(low) || low.find("image") != std::string::npos) continue;
-
-                std::wstring wName = AppConfig::fromUtf8(name);
-                bool dup = false;
-                for (const auto& e : out) if (toLower(e) == toLower(wName)) { dup = true; break; }
-                if (!dup) out.push_back(std::move(wName));
-            }
-            return out;
-        }
-
-        // Standard OpenAI-Compatible GET {base_url}/models
+        // Unified OpenAI-Compatible GET {base_url}/models (works for Google Gemini, Groq, OpenRouter, NVIDIA NIM, OpenAI, etc.)
+        const bool isGoogleHost = (toLower(url.host).find(L"googleapis.com") != std::wstring::npos);
         std::wstring path = HttpUtils::joinPath(url.base_path, L"/models");
         std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
         if (!HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 12, resp, status, err) || status != 200) {
@@ -698,8 +620,11 @@ class QuickAnswerPlugin : public IPlugin {
                 continue;
             }
             std::string id = extractTopLevelString(obj, "id");
+            if (id.rfind("models/", 0) == 0 && id.size() > 7) id = id.substr(7);
             if (id.empty()) continue;
-            if (isExcludedNonChatModel(toLowerAscii(id))) continue;
+            std::string low = toLowerAscii(id);
+            if (isExcludedNonChatModel(low)) continue;
+            if (isGoogleHost && low.find("image") != std::string::npos) continue;
 
             std::wstring wId = AppConfig::fromUtf8(id);
             bool dup = false;
@@ -1174,79 +1099,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    // ==================== REQUEST JSON BUILDERS ====================
-    static std::string buildGeminiContentsJson(const std::vector<ChatTurn>& list) {
-        std::string contents = "[";
-        size_t imgStartIdx = (list.size() > 3) ? (list.size() - 3) : 0;
-        bool wroteTurn = false;
-
-        for (size_t i = 0; i < list.size(); ++i) {
-            const auto& t = list[i];
-            std::string partsJson;
-            bool firstPart = true;
-
-            if (i >= imgStartIdx && !t.images.empty()) {
-                for (const auto& imgPath : t.images) {
-                    std::string b64 = readFileAsBase64(imgPath);
-                    if (b64.empty()) continue;
-                    if (!firstPart) partsJson += ",";
-                    firstPart = false;
-                    partsJson += "{\"inlineData\":{\"mimeType\":\"" + mimeFromPath(imgPath) +
-                                 "\",\"data\":\"" + b64 + "\"}}";
-                }
-            }
-
-            std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
-            if (contentW.empty() && t.is_user && !t.images.empty()) {
-                contentW = L"Describe.";
-            }
-
-            if (!contentW.empty()) {
-                if (!firstPart) partsJson += ",";
-                firstPart = false;
-                partsJson += "{\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
-            }
-
-            if (partsJson.empty()) continue;
-            if (wroteTurn) contents += ",";
-            wroteTurn = true;
-            std::string role = t.is_user ? "user" : "model";
-            contents += "{\"role\":\"" + role + "\",\"parts\":[" + partsJson + "]}";
-        }
-
-        contents += "]";
-        return contents;
-    }
-
-    static std::string buildGeminiRequestJson(const std::string& contentsJson,
-                                              const std::wstring& model,
-                                              const std::wstring& requestedThinkingLevel,
-                                              bool webSearch = false,
-                                              bool minimalPayload = false) {
-        const std::wstring lowModel = toLower(model);
-        const std::wstring effThink = AiModels::clampThinkingLevel(1, model, requestedThinkingLevel);
-        const bool isGemma = AiModels::isGemmaModel(model);
-
-        std::string body = "{";
-        if (!minimalPayload && !isGemma) {
-            const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
-            body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
-        }
-
-        if (!minimalPayload && webSearch && !isGemma) {
-            body += "\"tools\":[{\"google_search\":{}}],";
-        }
-
-        bool isFlashLiteNativeMinimal = (lowModel.find(L"flash-lite") != std::wstring::npos && effThink == L"minimal");
-        if (!minimalPayload && effThink != L"off" && !isFlashLiteNativeMinimal) {
-            std::string lvlUpper = toUpperAscii(AppConfig::toUtf8(effThink));
-            body += "\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"" + lvlUpper + "\"}},";
-        }
-
-        body += "\"contents\":" + contentsJson + "}";
-        return body;
-    }
-
+    // ==================== UNIFIED OPENAI-COMPATIBLE REQUEST JSON BUILDER ====================
     static std::string buildOpenAiRequestJson(const std::vector<ChatTurn>& list,
                                               const std::wstring& baseUrl,
                                               const std::wstring& model,
@@ -1262,6 +1115,8 @@ class QuickAnswerPlugin : public IPlugin {
         const bool isReasoner = AiModels::isReasoningModel(0, model);
         const bool visionOk = AiModels::isVisionModel(0, model);
         const bool isNim = (lowUrl.find(L"nvidia.com") != std::wstring::npos);
+        const bool isGemini = (lowUrl.find(L"googleapis.com") != std::wstring::npos || AiModels::isGeminiModel(model));
+        const bool isGemma = AiModels::isGemmaModel(model);
 
         std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                            "\",\"stream\":" + (useStream ? "true" : "false");
@@ -1277,6 +1132,17 @@ class QuickAnswerPlugin : public IPlugin {
             } else if (isNim && lowModel.find(L"minimax-m3") != std::wstring::npos) {
                 std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
                 body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
+            } else if (isGemini) {
+                // Google Gemini OpenAI-compatible reasoning_effort mapping:
+                // - Gemini 2.5 (non-Pro): "none" disables thinking cleanly for instant responses
+                // - Gemini 3 Flash / 3.1 Flash-Lite / Helium: supports "minimal" directly (rejects "none")
+                // - Gemini 4 Hydrogen / Neon / Helium: natively supports "xhigh"
+                std::string effApi = AppConfig::toUtf8(effThink);
+                if (effThink == L"minimal" && lowModel.find(L"gemini-2.5") != std::wstring::npos &&
+                    lowModel.find(L"pro") == std::wstring::npos) {
+                    effApi = "none";
+                }
+                body += ",\"reasoning_effort\":\"" + effApi + "\"";
             } else {
                 std::string effApi = (effThink == L"minimal") ? "none" : ((effThink == L"xhigh") ? "high" : AppConfig::toUtf8(effThink));
                 if (effApi == "none" && (lowModel.find(L"gpt-oss") != std::wstring::npos || lowModel.find(L"kimi-k3") != std::wstring::npos)) {
@@ -1302,8 +1168,13 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
-        body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
+        body += ",\"messages\":[";
+        bool wroteMsg = false;
+        if (!isGemma) {
+            const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
+            body += "{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
+            wroteMsg = true;
+        }
 
         size_t startIdx = list.size();
         size_t budgetChars = 0;
@@ -1338,10 +1209,14 @@ class QuickAnswerPlugin : public IPlugin {
                     added++;
                 }
                 parts += "]";
-                body += ",{\"role\":\"user\",\"content\":" + parts + "}";
+                if (wroteMsg) body += ",";
+                body += "{\"role\":\"user\",\"content\":" + parts + "}";
+                wroteMsg = true;
             } else {
                 if (contentW.empty()) continue;
-                body += ",{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+                if (wroteMsg) body += ",";
+                body += "{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+                wroteMsg = true;
             }
         }
 
@@ -1356,7 +1231,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (!ctx_->config->hasAnyConfiguredProvider()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"No AI provider configured yet. Open QuickPalette Settings (gear icon or Ctrl+,) -> AI -> click + Add to configure any OpenAI-Compatible or Gemini Native provider (see ? Guide inside Settings).");
+                L"No AI provider configured yet. Open QuickPalette Settings (gear icon or Ctrl+,) -> AI -> click + Add to configure any OpenAI-Compatible cloud provider (Google Gemini, Groq, OpenRouter, etc.).");
             ctx_->show_answer_card(L"Add AI Provider", msg);
             return;
         }
@@ -1542,10 +1417,6 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            bool needGeminiContents = false;
-            for (const auto& c : candidates) if (c.format == 1) { needGeminiContents = true; break; }
-            const std::string geminiContentsJson = needGeminiContents ? buildGeminiContentsJson(snapshot) : "";
-
             std::vector<std::wstring> triedKeys;
             std::set<std::wstring> refreshedProvIds;
 
@@ -1589,12 +1460,11 @@ class QuickAnswerPlugin : public IPlugin {
                         publishJobUpdate(pillLabel, L"Switching...", routeMsg);
                     }
 
-                    const bool isOpenAiCompat = (target.format == 0);
-                    const bool nonStream = (isOpenAiCompat && useNonStreamFallback);
-                    const std::string body = isOpenAiCompat
-                        ? buildOpenAiRequestJson(snapshot, target.base_url, target.model, thinkingLevel,
-                                                 showReasoning, webSearch, codeExec, useMinimalRetry, !nonStream)
-                        : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, webSearch, useMinimalRetry);
+                    const bool nonStream = useNonStreamFallback;
+                    const std::string body = buildOpenAiRequestJson(
+                        snapshot, target.base_url, target.model, thinkingLevel,
+                        showReasoning, webSearch, codeExec, useMinimalRetry, !nonStream
+                    );
 
                     std::string repContent;
                     std::string repReasoning;
@@ -1604,17 +1474,13 @@ class QuickAnswerPlugin : public IPlugin {
                     int retryAfterSec = 0;
                     bool sseEmbeddedError = false;
 
-                    std::wstring path = isOpenAiCompat
-                        ? HttpUtils::joinPath(urlParts.base_path, L"/chat/completions")
-                        : HttpUtils::joinPath(urlParts.base_path, L"/models/" + target.model + L":streamGenerateContent?alt=sse");
+                    std::wstring path = HttpUtils::joinPath(urlParts.base_path, L"/chat/completions");
 
                     std::vector<std::string> headers = {
                         "Content-Type: application/json",
                         nonStream ? "Accept: application/json" : "Accept: text/event-stream",
                         "Cache-Control: no-cache",
-                        isOpenAiCompat
-                            ? ("Authorization: Bearer " + AppConfig::toUtf8(target.api_key))
-                            : ("x-goog-api-key: " + AppConfig::toUtf8(target.api_key))
+                        "Authorization: Bearer " + AppConfig::toUtf8(target.api_key)
                     };
 
                     std::string sseBuf;
@@ -1642,15 +1508,10 @@ class QuickAnswerPlugin : public IPlugin {
 
                         bool changed = false;
                         bool reasonArrived = false;
-                        if (isOpenAiCompat) {
-                            std::string dc, dr;
-                            extractGroqDelta(payload, dc, dr);
-                            if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
-                            if (!dc.empty()) { repContent += dc; changed = true; }
-                        } else {
-                            std::string delta = extractGeminiReplyText(payload);
-                            if (!delta.empty()) { repContent += delta; changed = true; }
-                        }
+                        std::string dc, dr;
+                        extractGroqDelta(payload, dc, dr);
+                        if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
+                        if (!dc.empty()) { repContent += dc; changed = true; }
 
                         if ((changed || reasonArrived) && !ttftRecorded) {
                             ttftRecorded = true;
@@ -1659,9 +1520,7 @@ class QuickAnswerPlugin : public IPlugin {
                         }
 
                         if (changed) {
-                            std::string disp = isOpenAiCompat
-                                ? composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, false)
-                                : repContent;
+                            std::string disp = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, false);
                             if (!disp.empty()) {
                                 ULONGLONG now = GetTickCount64();
                                 if (lastUiTick == 0 || (now - lastUiTick) >= 33ULL) {
@@ -1715,14 +1574,12 @@ class QuickAnswerPlugin : public IPlugin {
 
                     if (lastNetOk && lastStatus == 200) {
                         if (!nonStream && !sseBuf.empty()) processSseLine(sseBuf);
-                        if (isOpenAiCompat && repContent.empty() && repReasoning.empty() &&
+                        if (repContent.empty() && repReasoning.empty() &&
                             !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
                             rawRespAccum.find("data:") == std::string::npos) {
                             extractGroqDelta(rawRespAccum, repContent, repReasoning);
                         }
-                        std::string finalCandidate = isOpenAiCompat
-                            ? composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, true)
-                            : repContent;
+                        std::string finalCandidate = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, true);
                         if (!finalCandidate.empty()) {
                             finalAnswerUtf8 = std::move(finalCandidate);
                             usedProvIdx = target.provider_idx;
@@ -1734,7 +1591,7 @@ class QuickAnswerPlugin : public IPlugin {
                             lastStatus = 503;
                         } else if (attempt + 1 < maxTries) {
                             useMinimalRetry = true;
-                            if (isOpenAiCompat) useNonStreamFallback = true;
+                            useNonStreamFallback = true;
                             continue;
                         }
                     }

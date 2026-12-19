@@ -91,14 +91,6 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ANIM_HEIGHT,
         IDC_ANIM_SEL,
         IDC_ANIM_SCROLL,
-        IDC_VOICE_ENABLE,
-        IDC_VOICE_OCR,
-        IDC_VOICE_BARE,
-        IDC_VOICE_BADGES,
-        IDC_SLD_VOICE_HOLD,
-        IDC_VAL_VOICE_HOLD,
-        IDC_SLD_VOICE_IDLE,
-        IDC_VAL_VOICE_IDLE,
 
         // Tab 1: Appearance
         IDC_THEME_BASE = 430, // 430..437
@@ -149,8 +141,6 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_REFRESH_MODELS,
         IDC_PROV_NAME_LABEL,
         IDC_PROV_NAME,
-        IDC_PROV_FORMAT_LABEL,
-        IDC_PROV_FORMAT,
         IDC_PROV_URL_LABEL,
         IDC_PROV_URL,
         IDC_AI_KEY_LABEL,
@@ -433,37 +423,7 @@ private:
         return false;
     }
 
-    static std::vector<std::wstring> parseGeminiNativeModels(const std::string& json) {
-        std::vector<std::wstring> out;
-        size_t pos = json.find("\"models\"");
-        if (pos == std::string::npos) return out;
-        pos = json.find('[', pos);
-        if (pos == std::string::npos) return out;
-        pos++;
-        while (pos < json.size() && out.size() < 80) {
-            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ',')) pos++;
-            if (pos >= json.size() || json[pos] == ']') break;
-            if (json[pos] != '{') { pos++; continue; }
-            size_t objStart = pos;
-            skipJsonValue(json, pos);
-            std::string obj = json.substr(objStart, pos - objStart);
-            if (obj.find("\"generateContent\"") == std::string::npos) continue;
-
-            std::string name = extractTopLevelStr(obj, "name");
-            if (name.rfind("models/", 0) == 0) name = name.substr(7);
-            if (name.empty()) continue;
-            std::string low = toLowerAscii(name);
-            if (isExcludedNonChatModel(low) || low.find("image") != std::string::npos) continue;
-
-            std::wstring w = AppConfig::fromUtf8(name);
-            bool dup = false;
-            for (const auto& ex : out) if (toLower(ex) == toLower(w)) { dup = true; break; }
-            if (!dup) out.push_back(std::move(w));
-        }
-        return out;
-    }
-
-    static std::vector<std::wstring> parseOpenAiCompatModels(const std::string& json) {
+    static std::vector<std::wstring> parseOpenAiCompatModels(const std::string& json, bool isGoogleHost = false) {
         std::vector<std::wstring> out;
         size_t dataPos = json.find("\"data\"");
         size_t arrStart = (dataPos != std::string::npos) ? json.find('[', dataPos) : json.find('[');
@@ -481,8 +441,11 @@ private:
                 continue;
             }
             std::string id = extractTopLevelStr(obj, "id");
+            if (id.rfind("models/", 0) == 0 && id.size() > 7) id = id.substr(7);
             if (id.empty()) continue;
-            if (isExcludedNonChatModel(toLowerAscii(id))) continue;
+            std::string low = toLowerAscii(id);
+            if (isExcludedNonChatModel(low)) continue;
+            if (isGoogleHost && low.find("image") != std::string::npos) continue;
 
             std::wstring w = AppConfig::fromUtf8(id);
             bool dup = false;
@@ -517,14 +480,13 @@ private:
         return
             L"HOW TO ADD ANY CLOUD AI PROVIDER TO QUICKPALETTE\r\n"
             L"=====================================================\r\n\r\n"
-            L"QuickPalette works with any cloud AI provider that exposes either:\r\n"
-            L"  1. OpenAI-Compatible HTTPS API (/models & /chat/completions)\r\n"
-            L"  2. Gemini Native HTTPS API (generativelanguage.googleapis.com)\r\n"
-            L"  (Cloud HTTPS only - local http:// / localhost endpoints are not used.)\r\n\r\n"
+            L"QuickPalette uses the unified OpenAI-Compatible HTTPS API (/models &\r\n"
+            L"/chat/completions) for every cloud provider, including Google Gemini.\r\n"
+            L"(Cloud HTTPS only - local http:// / localhost endpoints are not used.)\r\n\r\n"
             L"STEP-BY-STEP SETUP:\r\n"
-            L"  1. Click [+ Add] on the AI tab and pick either a quick-fill template\r\n"
-            L"     or 'Custom (OpenAI-Compatible)' / 'Custom (Gemini Native)'.\r\n"
-            L"  2. Fill in the Provider Name, API Format, and Base URL (https://...).\r\n"
+            L"  1. Click [+ Add] on the AI tab and pick a quick-fill template\r\n"
+            L"     (Google Gemini, Groq, OpenRouter, etc.) or 'Custom (OpenAI-Compatible)'.\r\n"
+            L"  2. Fill in the Provider Name and Base URL (https://...).\r\n"
             L"     Do NOT include /chat/completions at the end (QuickPalette appends it).\r\n"
             L"  3. Paste your API Key (stored encrypted locally with Windows DPAPI).\r\n"
             L"  4. Click [Save & Apply], then click [Refresh] to fetch live models.\r\n"
@@ -533,15 +495,15 @@ private:
             L"         (like OpenRouter), then check only the models you want in ? mode.\r\n"
             L"       - If a provider doesn't list models via /models, type any exact\r\n"
             L"         model ID in the box at the top of [Models] and click [+ Add Model].\r\n\r\n"
-            L"COMMON CLOUD BASE URL EXAMPLES:\r\n"
-            L"  - Google Gemini (Gemini Native):    https://generativelanguage.googleapis.com/v1beta\r\n"
-            L"  - OpenRouter (OpenAI-Compatible):   https://openrouter.ai/api/v1\r\n"
-            L"  - Groq (OpenAI-Compatible):         https://api.groq.com/openai/v1\r\n"
-            L"  - NVIDIA NIM (OpenAI-Compatible):   https://integrate.api.nvidia.com/v1\r\n"
-            L"  - OpenAI (OpenAI-Compatible):       https://api.openai.com/v1\r\n"
-            L"  - DeepSeek (OpenAI-Compatible):     https://api.deepseek.com/v1\r\n"
-            L"  - Together AI (OpenAI-Compatible):  https://api.together.xyz/v1\r\n"
-            L"  - Fireworks AI (OpenAI-Compatible): https://api.fireworks.ai/inference/v1\r\n\r\n"
+            L"COMMON OPENAI-COMPATIBLE CLOUD BASE URLS:\r\n"
+            L"  - Google Gemini: https://generativelanguage.googleapis.com/v1beta/openai\r\n"
+            L"  - OpenRouter:    https://openrouter.ai/api/v1\r\n"
+            L"  - Groq:          https://api.groq.com/openai/v1\r\n"
+            L"  - NVIDIA NIM:    https://integrate.api.nvidia.com/v1\r\n"
+            L"  - OpenAI:        https://api.openai.com/v1\r\n"
+            L"  - DeepSeek:      https://api.deepseek.com/v1\r\n"
+            L"  - Together AI:   https://api.together.xyz/v1\r\n"
+            L"  - Fireworks AI:  https://api.fireworks.ai/inference/v1\r\n\r\n"
             L"TIPS:\r\n"
             L"  - Enable 'Auto Failover' to automatically hop across your enabled models\r\n"
             L"    and providers if one returns HTTP 429/503 or times out.\r\n"
@@ -565,8 +527,7 @@ private:
 
         prof->base_url = AppConfig::trim(getEditText(GetDlgItem(h, IDC_PROV_URL)));
 
-        int fmtSel = getComboIdx(h, IDC_PROV_FORMAT, prof->format);
-        prof->format = (fmtSel == 1) ? 1 : 0;
+        prof->format = 0;
 
         std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         pending_keys_[prof->id] = typedKey;
@@ -668,7 +629,7 @@ private:
         static const int kNormalIds[] = {
             IDC_PROV_SELECT, IDC_PROV_ADD, IDC_PROV_REMOVE, IDC_PROV_GUIDE,
             IDC_MANAGE_MODELS, IDC_REFRESH_MODELS,
-            IDC_PROV_NAME_LABEL, IDC_PROV_NAME, IDC_PROV_FORMAT_LABEL, IDC_PROV_FORMAT,
+            IDC_PROV_NAME_LABEL, IDC_PROV_NAME,
             IDC_PROV_URL_LABEL, IDC_PROV_URL,
             IDC_AI_KEY_LABEL, IDC_API_KEY, IDC_CLEAR_KEY,
             IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_THINK_LABEL, IDC_AI_THINKING,
@@ -704,7 +665,7 @@ private:
         }
 
         for (int cid : { IDC_PROV_REMOVE, IDC_MANAGE_MODELS, IDC_REFRESH_MODELS,
-                         IDC_PROV_NAME, IDC_PROV_FORMAT, IDC_PROV_URL,
+                         IDC_PROV_NAME, IDC_PROV_URL,
                          IDC_API_KEY, IDC_CLEAR_KEY, IDC_AI_MODEL }) {
             if (HWND cw = GetDlgItem(h, cid)) EnableWindow(cw, hasProv ? TRUE : FALSE);
         }
@@ -724,7 +685,6 @@ private:
         if (!prof) {
             SetWindowTextW(GetDlgItem(h, IDC_PROV_NAME), L"");
             SetWindowTextW(GetDlgItem(h, IDC_PROV_URL), L"");
-            SendMessageW(GetDlgItem(h, IDC_PROV_FORMAT), CB_SETCURSEL, 0, 0);
             SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), L"API Key  (Click + Add above to configure your first cloud AI provider)");
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
             SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), L"Active Model:");
@@ -738,7 +698,6 @@ private:
             AiModels::ensurePrimaryModelEnabled(draft_, pIdx);
             SetWindowTextW(GetDlgItem(h, IDC_PROV_NAME), prof->name.c_str());
             SetWindowTextW(GetDlgItem(h, IDC_PROV_URL), prof->base_url.c_str());
-            SendMessageW(GetDlgItem(h, IDC_PROV_FORMAT), CB_SETCURSEL, prof->isGeminiNative() ? 1 : 0, 0);
 
             bool hasSaved = !prof->api_key.empty();
             std::wstring pName = prof->name.empty() ? prof->id : prof->name;
@@ -785,7 +744,7 @@ private:
         HMENU menu = CreatePopupMenu();
         const auto& tmpls = AiModels::getProviderTemplates();
         for (size_t i = 0; i < tmpls.size(); ++i) {
-            if (i == 2) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            if (i == 1) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), tmpls[i].menu_label);
         }
         RECT rc{};
@@ -816,14 +775,13 @@ private:
             std::wstring id;
             std::wstring name;
             std::wstring base_url;
-            int format = 0;
             std::wstring key;
         };
         std::vector<FetchJob> jobs;
         for (const auto& p : draft_.ai_providers) {
             std::wstring k = effectiveKeyForProvider(p);
             if (!k.empty() && !p.base_url.empty()) {
-                jobs.push_back({ p.id, p.name.empty() ? p.id : p.name, p.base_url, p.format, k });
+                jobs.push_back({ p.id, p.name.empty() ? p.id : p.name, p.base_url, k });
             }
         }
         if (jobs.empty()) {
@@ -847,23 +805,17 @@ private:
                 std::string resp;
                 DWORD sc = 0;
                 std::wstring err;
-                bool ok = false;
-                if (j.format == 1) {
-                    std::wstring path = HttpUtils::joinPath(url.base_path, L"/models?pageSize=200");
-                    std::vector<std::string> headers = { "x-goog-api-key: " + AppConfig::toUtf8(j.key) };
-                    ok = HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 15, resp, sc, err);
-                } else {
-                    std::wstring path = HttpUtils::joinPath(url.base_path, L"/models");
-                    std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(j.key) };
-                    ok = HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 15, resp, sc, err);
-                }
+                bool isGoogleHost = (toLower(url.host).find(L"googleapis.com") != std::wstring::npos);
+                std::wstring path = HttpUtils::joinPath(url.base_path, L"/models");
+                std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(j.key) };
+                bool ok = HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 15, resp, sc, err);
 
                 if (!ok) {
                     msgs.push_back(j.name + L": err");
                 } else if (sc != 200) {
                     msgs.push_back(j.name + L": HTTP " + std::to_wstring(sc));
                 } else {
-                    auto parsed = (j.format == 1) ? parseGeminiNativeModels(resp) : parseOpenAiCompatModels(resp);
+                    auto parsed = parseOpenAiCompatModels(resp, isGoogleHost);
                     if (!parsed.empty()) AiModels::Registry::instance().setModels(j.id, parsed);
                     msgs.push_back(j.name + L": " + std::to_wstring(parsed.size()));
                 }
@@ -1032,8 +984,6 @@ private:
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
         draft_.icon_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
         draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
-        draft_.voice_ctrl_hold_ms   = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_VOICE_HOLD), TBM_GETPOS, 0, 0), 150, 900);
-        draft_.voice_worker_idle_sec = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_VOICE_IDLE), TBM_GETPOS, 0, 0), 15, 300);
 
         draft_.bg_color     = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
         draft_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), draft_.accent_color);
@@ -1088,8 +1038,6 @@ private:
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
         setVal(IDC_VAL_ICONSZ,    std::to_wstring(draft_.icon_size) + L"px");
         setVal(IDC_VAL_CHATH,     std::to_wstring(draft_.chat_max_height_pct) + L"%");
-        setVal(IDC_VAL_VOICE_HOLD, std::to_wstring(draft_.voice_ctrl_hold_ms) + L"ms");
-        setVal(IDC_VAL_VOICE_IDLE, std::to_wstring(draft_.voice_worker_idle_sec) + L"s");
     }
 
     void showLivePreview(HWND h, int autoHideMs = 0) {
@@ -1410,49 +1358,6 @@ private:
 
         addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'cb' for Clipboard.", 0, ix, 328, iw, 18, 0);
 
-        // Card 3 (y=376, h=180): Offline Voice Control (0 MB Idle whisper.cpp + SAPI Fallback + Screen OCR)
-        setChk(addCtrl(0, L"BUTTON", L"Enable Hold Right-Ctrl Voice", BS_AUTOCHECKBOX, ix, 408, 225, 22, IDC_VOICE_ENABLE,
-            L"Hold Right Ctrl past threshold to speak offline (Left Ctrl stays completely normal). Uses whisper.cpp (0 MB idle) if voice\\ exists, else SAPI."), draft_.voice_enabled);
-        setChk(addCtrl(0, L"BUTTON", L"Screen OCR + Symbols", BS_AUTOCHECKBOX, ix + 240, 408, 165, 22, IDC_VOICE_OCR,
-            L"Captures foreground window offline via UI Automation + Windows.Media.Ocr and auto re-scans when the screen refreshes."), draft_.voice_ocr_enabled);
-        setChk(addCtrl(0, L"BUTTON", L"Bare-Word Click", BS_AUTOCHECKBOX, ix + 416, 408, 130, 22, IDC_VOICE_BARE,
-            L"Allows saying visible screen text immediately without saying 'click' first."), draft_.voice_bare_click);
-        setChk(addCtrl(0, L"BUTTON", L"1..9 Badges", BS_AUTOCHECKBOX, ix + 556, 408, 100, 22, IDC_VOICE_BADGES,
-            L"Shows numbered badges when duplicate words appear on screen."), draft_.voice_show_badges);
-
-        addCompactSlider(0, ix,       446, L"Hold Time:",   150, 900, draft_.voice_ctrl_hold_ms,   IDC_SLD_VOICE_HOLD, IDC_VAL_VOICE_HOLD,
-            L"Milliseconds to hold solo Right Ctrl before voice listening starts (default 300ms).");
-        addCompactSlider(0, ix + 324, 446, L"Idle Unload:",  15, 300, draft_.voice_worker_idle_sec, IDC_SLD_VOICE_IDLE, IDC_VAL_VOICE_IDLE,
-            L"Seconds after releasing Right Ctrl before whisper-server.exe exits completely (reclaims 100% RAM -> 0 MB idle).");
-
-        std::wstring voiceEngineNote = L"Engine: Windows SAPI fallback. For whisper.cpp (0 MB idle), put whisper-server.exe (+ DLLs) & a ggml-*.bin model in voice\\ next to .exe.";
-        {
-            std::filesystem::path vdir = std::filesystem::path(AppConfig::getExeDir()) / L"voice";
-            std::error_code vec;
-            if (std::filesystem::exists(vdir, vec)) {
-                bool hasSrv = false, hasCli = false;
-                std::wstring foundBin;
-                for (auto it = std::filesystem::recursive_directory_iterator(vdir, std::filesystem::directory_options::skip_permission_denied, vec);
-                     !vec && it != std::filesystem::recursive_directory_iterator(); it.increment(vec)) {
-                    if (it.depth() > 2 || !it->is_regular_file(vec)) continue;
-                    std::wstring fn = toLower(it->path().filename().wstring());
-                    if (fn == L"whisper-server.exe" || fn == L"server.exe") hasSrv = true;
-                    else if (fn == L"whisper-cli.exe" || fn == L"main.exe") hasCli = true;
-                    else if (fn.size() > 4 && fn.substr(fn.size() - 4) == L".bin" &&
-                             fn.find(L"silero") == std::wstring::npos && fn.find(L"vad") == std::wstring::npos &&
-                             foundBin.empty()) {
-                        foundBin = it->path().filename().wstring();
-                    }
-                }
-                if ((hasSrv || hasCli) && !foundBin.empty()) {
-                    voiceEngineNote = std::wstring(L"Engine: whisper.cpp ") + (hasSrv ? L"server" : L"CLI") +
-                        L" (" + foundBin + L", 0 MB idle). Hold Right Ctrl -> speak screen text, 'open <app>', or 'open file <name>'.";
-                }
-            }
-        }
-        addCtrl(0, L"STATIC", voiceEngineNote.c_str(), 0, ix, 486, iw, 18, 0);
-        addCtrl(0, L"STATIC", L"Keep holding Right Ctrl after a click/open: screen auto re-scans on refresh so you can chain the next click immediately.", 0, ix, 510, iw, 18, 0);
-
         // ==================== TAB 1: APPEARANCE ====================
         // Card 1 (y=52, h=142): Themes & Colors
         const auto& themes = AppConfig::getBuiltInThemes();
@@ -1533,30 +1438,26 @@ private:
         addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 81, 186, 220, IDC_PROV_SELECT,
             L"Select which cloud AI provider to configure or use as primary.");
         addCtrl(2, L"BUTTON", L"+ Add",   BS_OWNERDRAW, ix + 192, 80, 62, 28, IDC_PROV_ADD,
-            L"Add a custom cloud AI provider (OpenAI-Compatible or Gemini Native) or quick-fill a template.");
+            L"Add a custom OpenAI-Compatible cloud AI provider or quick-fill a template (Google Gemini, Groq, OpenRouter, etc.).");
         addCtrl(2, L"BUTTON", L"Remove",  BS_OWNERDRAW, ix + 260, 80, 68, 28, IDC_PROV_REMOVE,
             L"Deletes the currently selected AI provider profile.");
         addCtrl(2, L"BUTTON", L"? Guide", BS_OWNERDRAW, ix + 334, 80, 68, 28, IDC_PROV_GUIDE,
-            L"Step-by-step guide to adding any OpenAI-Compatible or Gemini Native cloud AI provider.");
+            L"Step-by-step guide to adding any OpenAI-Compatible cloud AI provider.");
         addCtrl(2, L"BUTTON", L"Models",  BS_OWNERDRAW, ix + iw - 208, 80, 114, 28, IDC_MANAGE_MODELS,
             L"Enable or disable individual models for this provider, or add custom model IDs.");
         addCtrl(2, L"BUTTON", L"Refresh", BS_OWNERDRAW, ix + iw - 88,  80, 88,  28, IDC_REFRESH_MODELS,
             L"Fetches live models via HTTPS /models for all configured providers.");
 
-        // Row 2: Provider Name | API Format | Base URL (Cloud HTTPS)
-        addCtrl(2, L"STATIC", L"Provider Name:", 0, ix, 116, 156, 16, IDC_PROV_NAME_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 134, 156, 25, IDC_PROV_NAME,
-            L"Display name for this provider (e.g. OpenRouter, Gemini, Groq).");
+        // Row 2: Provider Name | Base URL (OpenAI-Compatible Cloud HTTPS)
+        addCtrl(2, L"STATIC", L"Provider Name:", 0, ix, 116, 186, 16, IDC_PROV_NAME_LABEL);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 134, 186, 25, IDC_PROV_NAME,
+            L"Display name for this provider (e.g. Google Gemini, OpenRouter, Groq).");
 
-        addCtrl(2, L"STATIC", L"API Format:", 0, ix + 164, 116, 148, 16, IDC_PROV_FORMAT_LABEL);
-        addDrop(2, ix + 164, 134, 148, { L"OpenAI-Compatible", L"Gemini Native" }, 0, IDC_PROV_FORMAT,
-            L"Choose OpenAI-Compatible for /chat/completions APIs, or Gemini Native for Google AI Studio.");
-
-        int urlX = ix + 320;
-        int urlW = iw - 320;
-        addCtrl(2, L"STATIC", L"Base URL (Cloud HTTPS):", 0, urlX, 116, urlW, 16, IDC_PROV_URL_LABEL);
+        int urlX = ix + 196;
+        int urlW = iw - 196;
+        addCtrl(2, L"STATIC", L"Base URL (OpenAI-Compatible HTTPS):", 0, urlX, 116, urlW, 16, IDC_PROV_URL_LABEL);
         addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, urlX, 134, urlW, 25, IDC_PROV_URL,
-            L"Cloud HTTPS base URL (e.g. https://openrouter.ai/api/v1). Local http:// is not supported.", true);
+            L"Cloud HTTPS base URL (e.g. https://generativelanguage.googleapis.com/v1beta/openai). Local http:// is not supported.", true);
 
         // Row 3: API Key (DPAPI encrypted) + Clear Key
         addCtrl(2, L"STATIC", L"API Key:", 0, ix, 168, iw, 16, IDC_AI_KEY_LABEL);
@@ -1581,7 +1482,7 @@ private:
         setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix,       282, 102, 22, IDC_AI_FAILOVER,
             L"Automatically switches across enabled models & configured providers on 429/503/timeout."), draft_.ai_auto_failover);
         setChk(addCtrl(2, L"BUTTON", L"Web Search",    BS_AUTOCHECKBOX, ix + 106, 282, 92,  22, IDC_AI_WEB_SEARCH,
-            L"Enables built-in web browsing on Groq GPT-OSS models (browser_search) and Google Search on Gemini Native."), draft_.ai_web_search);
+            L"Enables built-in web browsing (browser_search) on Groq GPT-OSS models."), draft_.ai_web_search);
         setChk(addCtrl(2, L"BUTTON", L"Python Exec",   BS_AUTOCHECKBOX, ix + 202, 282, 96,  22, IDC_AI_CODE_EXEC,
             L"Enables built-in Python code execution (code_interpreter) on Groq GPT-OSS models."), draft_.ai_code_exec);
         setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 302, 282, 112, 22, IDC_SHOW_THINK,
@@ -1608,7 +1509,7 @@ private:
             L"Returns to AI provider settings.");
         addCtrl(2, L"EDIT", buildProviderGuideText().c_str(),
             WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-            ix, 118, iw, 424, IDC_GUIDE_EDIT, L"Guide for adding OpenAI-Compatible and Gemini Native cloud providers.", true);
+            ix, 118, iw, 424, IDC_GUIDE_EDIT, L"Guide for adding OpenAI-Compatible cloud providers.", true);
 
         // Card 2 (y=360, h=196): Chat Display & History
         int cW = (iw - 30) / 4;
@@ -1771,10 +1672,6 @@ private:
         draft_.anim_height = (SendMessageW(GetDlgItem(h, IDC_ANIM_HEIGHT), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.voice_enabled     = (SendMessageW(GetDlgItem(h, IDC_VOICE_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.voice_ocr_enabled = (SendMessageW(GetDlgItem(h, IDC_VOICE_OCR), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.voice_bare_click  = (SendMessageW(GetDlgItem(h, IDC_VOICE_BARE), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.voice_show_badges = (SendMessageW(GetDlgItem(h, IDC_VOICE_BADGES), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
         // Tab 2: AI (validate HTTPS URLs & commit dynamic providers)
         stashActiveProviderEdits(h);
@@ -1978,7 +1875,6 @@ private:
             if (active_tab_ == 0) {
                 drawCard(52, 156, L"LAUNCH & SHORTCUT");
                 drawCard(220, 144, L"MOTION & ANIMATIONS");
-                drawCard(376, 180, L"OFFLINE VOICE CONTROL (HOLD RIGHT CTRL + SCREEN OCR)");
             } else if (active_tab_ == 1) {
                 drawCard(52, 142, L"THEMES & COLORS");
                 drawCard(204, 222, L"WINDOW & LAYOUT");

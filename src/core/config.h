@@ -36,21 +36,19 @@ struct FrecencyEntry {
 };
 
 enum class AiApiFormat {
-    OpenAiCompat = 0, // Standard OpenAI-Compatible HTTPS (/models, /chat/completions, Bearer auth)
-    GeminiNative = 1  // Google Gemini Native HTTPS (/models, /models/{m}:streamGenerateContent?alt=sse)
+    OpenAiCompat = 0  // Unified OpenAI-Compatible HTTPS (/models, /chat/completions, Bearer auth)
 };
 
 struct AiProviderProfile {
     std::wstring id;        // Stable unique lowercase ID used for config & per-provider disabled_models
-    std::wstring name;      // Display name (e.g. "OpenRouter", "Google Gemini", "Groq")
-    std::wstring base_url;  // Cloud HTTPS base URL (e.g. "https://openrouter.ai/api/v1")
-    int format = 0;         // 0 = OpenAI-Compatible, 1 = Gemini Native
+    std::wstring name;      // Display name (e.g. "Google Gemini", "OpenRouter", "Groq")
+    std::wstring base_url;  // Cloud HTTPS base URL (e.g. "https://generativelanguage.googleapis.com/v1beta/openai")
+    int format = 0;         // Unified 0 = OpenAI-Compatible across all cloud providers (including Google Gemini)
     std::wstring api_key;   // Decrypted in memory; stored DPAPI-encrypted in config.ini
     std::wstring active_model;
     std::vector<std::wstring> fetched_models;
     std::vector<std::wstring> custom_models;
 
-    bool isGeminiNative() const { return format == 1; }
     bool isConfigured() const { return !api_key.empty() && !base_url.empty(); }
 };
 
@@ -85,7 +83,7 @@ struct AppConfig {
     bool ai_auto_failover = true;
     std::wstring ai_thinking_level = L"low";
     bool ai_show_thinking = false;
-    bool ai_web_search = false; // Groq browser_search (gpt-oss) & Gemini Native Google Search
+    bool ai_web_search = false; // Groq browser_search (gpt-oss)
     bool ai_code_exec = false;  // Groq code_interpreter (gpt-oss)
     std::vector<AiProviderProfile> ai_providers;
     int ai_input_pos = 1;
@@ -100,15 +98,6 @@ struct AppConfig {
     bool clipboard_enabled = true;
     int clipboard_max_items = 30;
     bool clipboard_persist = true;
-
-    // [Voice] — Offline Sherpa-ONNX (0 MB idle worker) + SAPI 5.4 fallback + Hybrid UIA & Windows.Media.Ocr
-    bool voice_enabled = true;
-    int voice_ctrl_hold_ms = 300;
-    bool voice_bare_click = true;
-    bool voice_ocr_enabled = true;
-    bool voice_show_badges = true;
-    int voice_min_confidence = 62;
-    int voice_worker_idle_sec = 60; // Worker auto-exits after N idle seconds -> 0 MB RAM
 
     // [Appearance] — Surface, Geometry & Typography
     int win_width = 680;
@@ -557,14 +546,6 @@ struct AppConfig {
         clipboard_max_items = 30;
         clipboard_persist = true;
 
-        voice_enabled = true;
-        voice_ctrl_hold_ms = 300;
-        voice_bare_click = true;
-        voice_ocr_enabled = true;
-        voice_show_badges = true;
-        voice_min_confidence = 62;
-        voice_worker_idle_sec = 60;
-
         win_width = 680;
         header_height = 56;
         row_height = 46;
@@ -732,9 +713,7 @@ struct AppConfig {
                     if (key == L"name" && !val.empty()) prof.name = val;
                     else if (key == L"base_url") prof.base_url = trim(val);
                     else if (key == L"format") {
-                        std::wstring lv = val;
-                        for (auto& c : lv) c = static_cast<wchar_t>(towlower(c));
-                        prof.format = (lv == L"gemini" || lv == L"gemini_native" || lv == L"1") ? 1 : 0;
+                        prof.format = 0; // Unified OpenAI-Compatible (auto-migrated below for Google Gemini URLs)
                     }
                     else if (key == L"api_key_enc") prof.api_key = decryptSecret(val);
                     else if (key == L"active_model") prof.active_model = trim(val);
@@ -745,14 +724,6 @@ struct AppConfig {
                 if (key == L"enabled") clipboard_enabled = parseBool(val);
                 else if (key == L"max_items") clipboard_max_items = std::clamp(_wtoi(val.c_str()), 5, 100);
                 else if (key == L"persist") clipboard_persist = parseBool(val);
-            } else if (section == L"Voice") {
-                if (key == L"enabled") voice_enabled = parseBool(val);
-                else if (key == L"ctrl_hold_ms") voice_ctrl_hold_ms = std::clamp(_wtoi(val.c_str()), 150, 900);
-                else if (key == L"bare_click") voice_bare_click = parseBool(val);
-                else if (key == L"ocr_enabled") voice_ocr_enabled = parseBool(val);
-                else if (key == L"show_badges") voice_show_badges = parseBool(val);
-                else if (key == L"min_confidence") voice_min_confidence = std::clamp(_wtoi(val.c_str()), 30, 95);
-                else if (key == L"worker_idle_sec") voice_worker_idle_sec = std::clamp(_wtoi(val.c_str()), 15, 300);
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
@@ -850,15 +821,15 @@ struct AppConfig {
 
         if (!sawDockSection) setDefaultDock();
 
-        // Auto-migrate legacy Gemini / Groq / NVIDIA keys into dynamic AIProvider profiles
+        // Auto-migrate legacy Gemini / Groq / NVIDIA keys into dynamic OpenAI-Compatible profiles
         bool migratedLegacy = false;
         if (ai_providers.empty() && (!legGemKey.empty() || !legGroqKey.empty() || !legNimKey.empty())) {
             if (!legGemKey.empty()) {
                 AiProviderProfile p;
                 p.id = L"gemini";
                 p.name = L"Google Gemini";
-                p.base_url = L"https://generativelanguage.googleapis.com/v1beta";
-                p.format = 1;
+                p.base_url = L"https://generativelanguage.googleapis.com/v1beta/openai";
+                p.format = 0;
                 p.api_key = legGemKey;
                 p.active_model = legGemModel;
                 p.fetched_models = legGemFetched;
@@ -892,8 +863,23 @@ struct AppConfig {
             migratedLegacy = true;
         }
 
-        // Drop cached fetched models for any provider without a saved key
+        // Auto-migrate any existing Gemini Native base URL to Google's OpenAI-Compatible endpoint & clean models/ prefix
+        auto stripModelsPref = [](std::wstring& s) {
+            if (s.rfind(L"models/", 0) == 0 && s.size() > 7) s = s.substr(7);
+        };
         for (auto& p : ai_providers) {
+            if (p.format != 0) { p.format = 0; migratedLegacy = true; }
+            std::wstring lowUrl = p.base_url;
+            for (auto& c : lowUrl) c = static_cast<wchar_t>(towlower(c));
+            if (lowUrl.find(L"generativelanguage.googleapis.com") != std::wstring::npos &&
+                lowUrl.find(L"/openai") == std::wstring::npos) {
+                while (!p.base_url.empty() && p.base_url.back() == L'/') p.base_url.pop_back();
+                p.base_url += L"/openai";
+                migratedLegacy = true;
+            }
+            stripModelsPref(p.active_model);
+            for (auto& m : p.fetched_models) stripModelsPref(m);
+            for (auto& m : p.custom_models) stripModelsPref(m);
             if (p.api_key.empty()) p.fetched_models.clear();
         }
 
@@ -945,7 +931,7 @@ struct AppConfig {
             f << "[AIProvider:" << toUtf8(p.id) << "]\n";
             f << "name=" << toUtf8(p.name) << "\n";
             f << "base_url=" << toUtf8(p.base_url) << "\n";
-            f << "format=" << (p.isGeminiNative() ? "gemini" : "openai") << "\n";
+            f << "format=openai\n";
             if (!p.api_key.empty())
                 f << "api_key_enc=" << toUtf8(encryptSecret(p.api_key)) << "\n";
             if (!p.active_model.empty())
@@ -963,15 +949,6 @@ struct AppConfig {
         f << "enabled=" << bStr(clipboard_enabled) << "\n";
         f << "max_items=" << clipboard_max_items << "\n";
         f << "persist=" << bStr(clipboard_persist) << "\n\n";
-
-        f << "[Voice]\n";
-        f << "enabled=" << bStr(voice_enabled) << "\n";
-        f << "ctrl_hold_ms=" << voice_ctrl_hold_ms << "\n";
-        f << "bare_click=" << bStr(voice_bare_click) << "\n";
-        f << "ocr_enabled=" << bStr(voice_ocr_enabled) << "\n";
-        f << "show_badges=" << bStr(voice_show_badges) << "\n";
-        f << "min_confidence=" << voice_min_confidence << "\n";
-        f << "worker_idle_sec=" << voice_worker_idle_sec << "\n\n";
 
         f << "[Appearance]\n";
         f << "width=" << win_width << "\n";
@@ -1093,26 +1070,25 @@ namespace AiModels {
         std::wstring model;
     };
 
-    // Quick-fill templates ONLY for Settings "+ Add" menu (nothing hardcoded in the runtime engine)
+    // Quick-fill templates ONLY for Settings "+ Add" menu (all unified OpenAI-Compatible HTTPS)
     struct ProviderTemplate {
         const wchar_t* menu_label;
         const wchar_t* default_name;
         const wchar_t* base_url;
-        int format; // 0 = OpenAI-Compatible, 1 = Gemini Native
+        int format; // Always 0 = OpenAI-Compatible
     };
 
     inline const std::vector<ProviderTemplate>& getProviderTemplates() {
         static const std::vector<ProviderTemplate> list = {
-            { L"Custom (OpenAI-Compatible)", L"Custom AI",       L"https://",                                        0 },
-            { L"Custom (Gemini Native)",     L"Custom Gemini",   L"https://generativelanguage.googleapis.com/v1beta", 1 },
-            { L"Google Gemini",              L"Google Gemini",   L"https://generativelanguage.googleapis.com/v1beta", 1 },
-            { L"OpenRouter",                 L"OpenRouter",      L"https://openrouter.ai/api/v1",                    0 },
-            { L"Groq",                       L"Groq",            L"https://api.groq.com/openai/v1",                  0 },
-            { L"NVIDIA NIM",                 L"NVIDIA NIM",      L"https://integrate.api.nvidia.com/v1",             0 },
-            { L"OpenAI",                     L"OpenAI",          L"https://api.openai.com/v1",                       0 },
-            { L"DeepSeek",                   L"DeepSeek",        L"https://api.deepseek.com/v1",                     0 },
-            { L"Together AI",                L"Together AI",     L"https://api.together.xyz/v1",                     0 },
-            { L"Fireworks AI",               L"Fireworks AI",    L"https://api.fireworks.ai/inference/v1",           0 }
+            { L"Custom (OpenAI-Compatible)", L"Custom AI",       L"https://",                                               0 },
+            { L"Google Gemini",              L"Google Gemini",   L"https://generativelanguage.googleapis.com/v1beta/openai", 0 },
+            { L"OpenRouter",                 L"OpenRouter",      L"https://openrouter.ai/api/v1",                           0 },
+            { L"Groq",                       L"Groq",            L"https://api.groq.com/openai/v1",                         0 },
+            { L"NVIDIA NIM",                 L"NVIDIA NIM",      L"https://integrate.api.nvidia.com/v1",                    0 },
+            { L"OpenAI",                     L"OpenAI",          L"https://api.openai.com/v1",                              0 },
+            { L"DeepSeek",                   L"DeepSeek",        L"https://api.deepseek.com/v1",                            0 },
+            { L"Together AI",                L"Together AI",     L"https://api.together.xyz/v1",                            0 },
+            { L"Fireworks AI",               L"Fireworks AI",    L"https://api.fireworks.ai/inference/v1",                  0 }
         };
         return list;
     }
@@ -1131,7 +1107,12 @@ namespace AiModels {
     }
 
     inline bool isGemmaModel(const std::wstring& model) {
-        return lowerCopy(model).rfind(L"gemma-", 0) == 0;
+        std::wstring low = lowerCopy(model);
+        return low.rfind(L"gemma-", 0) == 0 || low.find(L"/gemma-") != std::wstring::npos;
+    }
+
+    inline bool isGeminiModel(const std::wstring& model) {
+        return lowerCopy(model).find(L"gemini") != std::wstring::npos;
     }
 
     inline bool isGroqToolModel(const std::wstring& baseUrl, const std::wstring& model) {
@@ -1140,14 +1121,12 @@ namespace AiModels {
         return (lu.find(L"groq.com") != std::wstring::npos && lm.find(L"gpt-oss") != std::wstring::npos);
     }
 
-    inline bool supportsWebSearch(int format, const std::wstring& baseUrl, const std::wstring& model) {
-        if (format == 1) return !model.empty() && !isGemmaModel(model);
+    inline bool supportsWebSearch(int /*format*/, const std::wstring& baseUrl, const std::wstring& model) {
         return isGroqToolModel(baseUrl, model);
     }
 
-    inline bool isVisionModel(int format, const std::wstring& model) {
+    inline bool isVisionModel(int /*format*/, const std::wstring& model) {
         if (model.empty()) return false;
-        if (format == 1) return true; // Gemini Native models support inlineData vision
         std::wstring low = lowerCopy(model);
         return (low.find(L"-vl") != std::wstring::npos ||
                 low.find(L"vl-") != std::wstring::npos ||
@@ -1160,6 +1139,7 @@ namespace AiModels {
                 low.find(L"claude-3") != std::wstring::npos ||
                 low.find(L"claude-4") != std::wstring::npos ||
                 low.find(L"gemini") != std::wstring::npos ||
+                low.find(L"gemma-3") != std::wstring::npos ||
                 low.find(L"llama-4") != std::wstring::npos ||
                 low.find(L"maverick") != std::wstring::npos ||
                 low.find(L"scout") != std::wstring::npos ||
@@ -1172,11 +1152,17 @@ namespace AiModels {
                 low.find(L"pixtral") != std::wstring::npos);
     }
 
-    inline bool isReasoningModel(int format, const std::wstring& model) {
+    inline bool isReasoningModel(int /*format*/, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
-        if (format == 1) {
-            if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return false;
+        if (isGemmaModel(model)) return false;
+        if (low.find(L"gemini") != std::wstring::npos) {
+            // Gemini 2.5, Gemini 3, Gemini 4, and Gemini Helium support OpenAI-compatible reasoning_effort
+            if (low.find(L"gemini-1.") != std::wstring::npos ||
+                low.find(L"gemini-2.0") != std::wstring::npos ||
+                low.find(L"-image") != std::wstring::npos) {
+                return false;
+            }
             return true;
         }
         return (low.find(L"gpt-oss") != std::wstring::npos ||
@@ -1203,19 +1189,27 @@ namespace AiModels {
     }
 
     inline std::vector<std::wstring> validThinkingLevels(int format, const std::wstring& model) {
-        if (model.empty()) return {};
+        if (model.empty() || !isReasoningModel(format, model)) return {};
         std::wstring low = lowerCopy(model);
-        if (format == 1) {
-            if (low.rfind(L"gemma-", 0) == 0 || low.rfind(L"gemini-2.", 0) == 0) return {};
-            if (low.rfind(L"gemini-4-hydrogen", 0) == 0 || low.rfind(L"gemini-4-neon", 0) == 0) {
+        if (low.find(L"gemini") != std::wstring::npos) {
+            if (low.find(L"gemini-helium") != std::wstring::npos) {
+                return { L"minimal", L"low", L"medium", L"high", L"xhigh" };
+            }
+            if (low.find(L"gemini-4-hydrogen") != std::wstring::npos ||
+                low.find(L"gemini-4-neon") != std::wstring::npos) {
                 return { L"low", L"medium", L"high", L"xhigh" };
             }
-            if (low.rfind(L"gemini-4-", 0) == 0 || low.rfind(L"gemini-3.8-", 0) == 0) {
+            if (low.find(L"gemini-4-") != std::wstring::npos ||
+                low.find(L"gemini-3.8-") != std::wstring::npos ||
+                low.find(L"gemini-2.5-pro") != std::wstring::npos) {
                 return { L"low", L"medium", L"high" };
+            }
+            if (low.find(L"gemini-3-pro") != std::wstring::npos ||
+                low.find(L"gemini-3.0-pro") != std::wstring::npos) {
+                return { L"low", L"high" };
             }
             return { L"minimal", L"low", L"medium", L"high" };
         }
-        if (!isReasoningModel(format, model)) return {};
         if (low.find(L"gpt-oss") != std::wstring::npos || low.find(L"kimi-k3") != std::wstring::npos) {
             return { L"low", L"medium", L"high" };
         }

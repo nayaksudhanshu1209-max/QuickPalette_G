@@ -6,7 +6,6 @@
 #include <memory>
 #include "core/config.h"
 #include "core/ui_window.h"
-#include "core/voice_engine.h"
 #include "plugins/register_plugins.h"
 
 static constexpr int HOTKEY_ID = 1;
@@ -20,13 +19,7 @@ static constexpr UINT WM_NOFOCUS_WHEEL      = WM_APP + 7;
 static constexpr UINT WM_TOGGLE_AI          = WM_APP + 8;
 static constexpr UINT WM_TOGGLE_CLIPBOARD   = WM_APP + 9;
 static constexpr UINT WM_TOGGLE_FILES       = WM_APP + 12;
-static constexpr UINT WM_VOICE_CTRL_DOWN    = WM_APP + 13;
-static constexpr UINT WM_VOICE_CTRL_CANCEL  = WM_APP + 14;
-static constexpr UINT WM_VOICE_CTRL_UP      = WM_APP + 15;
-static constexpr UINT WM_VOICE_OVERLAY      = WM_APP + 16;
-static constexpr UINT WM_VOICE_EXEC_CORE    = WM_APP + 17;
 static constexpr UINT_PTR TIMER_TOPMOST     = 99;
-static constexpr UINT_PTR TIMER_VOICE_HOLD  = 100;
 static constexpr int IDI_APP_ICON = 101;
 static constexpr WORD VK_MASK_DUMMY = 0xE8;
 
@@ -49,35 +42,6 @@ static bool g_winVRepeat = false;
 static bool g_suppressFUp = false;
 static bool g_winFRepeat = false;
 static bool g_topmostTimerOn = false;
-static VoiceCommandEngine g_voice;
-static bool g_ctrlDown = false;
-static bool g_ctrlChorded = false;
-static bool g_ctrlHoldActive = false;
-static DWORD g_ctrlVk = 0;
-static bool g_voiceHoldTimerOn = false;
-
-static void sendVirtualCtrlKeyUp(DWORD vk) {
-    INPUT in{};
-    in.type = INPUT_KEYBOARD;
-    in.ki.wVk = static_cast<WORD>(vk);
-    in.ki.dwFlags = KEYEVENTF_KEYUP | ((vk == VK_RCONTROL) ? KEYEVENTF_EXTENDEDKEY : 0);
-    SendInput(1, &in, sizeof(INPUT));
-}
-
-static void switchWindowsPowerPlanByVoice(const std::wstring& planKey) {
-    static constexpr GUID kBalanced = { 0x381B4222, 0xF694, 0x41F0, { 0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E } };
-    static constexpr GUID kHighPerf = { 0x8C5E7FDA, 0xE8BF, 0x4A96, { 0x9A, 0x85, 0xA6, 0xE2, 0x3A, 0x8C, 0x63, 0x5C } };
-    static constexpr GUID kSaver    = { 0xA1841308, 0x3541, 0x4FAB, { 0xBC, 0x81, 0xF7, 0x15, 0x56, 0xF2, 0x0B, 0x4A } };
-    const GUID* target = &kBalanced;
-    if (planKey == L"high") target = &kHighPerf;
-    else if (planKey == L"saver") target = &kSaver;
-    using FnPowerSetActive = DWORD(WINAPI*)(HKEY, const GUID*);
-    if (HMODULE mod = LoadLibraryW(L"powrprof.dll")) {
-        if (auto fn = reinterpret_cast<FnPowerSetActive>(GetProcAddress(mod, "PowerSetActiveScheme"))) {
-            fn(nullptr, target);
-        }
-    }
-}
 
 static void sendWinChordMask() {
     INPUT mask[2]{};
@@ -246,39 +210,6 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 }
             }
 
-            // 3b. Push-to-Talk Hold Right-Ctrl Voice Mode (Left Ctrl is completely untouched)
-            bool isRightCtrlKey = (vk == VK_RCONTROL);
-            bool leftCtrlDown = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
-            if (isRightCtrlKey) {
-                if (isDown) {
-                    if (g_ctrlHoldActive && vk == g_ctrlVk) {
-                        return 1; // Swallow Right-Ctrl key-repeats while voice mode is active so clicks stay unmodified!
-                    }
-                    if (!g_ctrlDown && g_config.voice_enabled && !leftCtrlDown && !altDown && !shiftDown && !winHeld) {
-                        g_ctrlDown = true;
-                        g_ctrlChorded = false;
-                        g_ctrlVk = VK_RCONTROL;
-                        if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_DOWN, 0, 0);
-                    }
-                } else if (isUp && g_ctrlDown && vk == g_ctrlVk) {
-                    bool wasVoiceActive = g_ctrlHoldActive;
-                    g_ctrlDown = false;
-                    g_ctrlChorded = false;
-                    g_ctrlHoldActive = false;
-                    g_ctrlVk = 0;
-                    if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_UP, 0, 0);
-                    if (wasVoiceActive) {
-                        return 1; // Synthetic KEYUP was already sent when voice session started
-                    }
-                }
-            } else if (g_ctrlDown && isDown) {
-                // Any Right-Ctrl+<other key> chord immediately cancels pending voice hold
-                if (!g_ctrlHoldActive && !g_ctrlChorded) {
-                    g_ctrlChorded = true;
-                    if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_CANCEL, 0, 0);
-                }
-            }
-
             // 4. Track Windows key state (solo Win tap opens/toggles main Palette if enabled)
             bool isWin = (vk == VK_LWIN || vk == VK_RWIN);
             if (isWin) {
@@ -309,14 +240,8 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(g_winHook, nCode, wp, lp);
 }
 
-// Active while no-focus Clipboard is visible OR while a Ctrl-hold threshold is pending (cancels on Ctrl+Click/Scroll)
+// Active only while no-focus Clipboard is visible
 static LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode == HC_ACTION && g_ctrlDown && !g_ctrlHoldActive && !g_ctrlChorded) {
-        if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN || wp == WM_MOUSEWHEEL) {
-            g_ctrlChorded = true;
-            if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_CANCEL, 0, 0);
-        }
-    }
     if (nCode == HC_ACTION && g_cbWin.isNoFocusClipboardActive()) {
         const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
         RECT wr{};
@@ -345,7 +270,7 @@ static void syncHooks() {
         g_winHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
     }
 
-    bool needMouseHook = g_cbWin.isNoFocusClipboardActive() || (g_ctrlDown && !g_ctrlHoldActive && g_voiceHoldTimerOn);
+    bool needMouseHook = g_cbWin.isNoFocusClipboardActive();
     if (needMouseHook) {
         if (!g_mouseHook) {
             g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelMouseProc, GetModuleHandleW(nullptr), 0);
@@ -389,7 +314,6 @@ static void reloadConfigAcrossAllWindows() {
     g_aiWin.applyAppearance();
     g_cbWin.applyAppearance();
     for (auto& p : g_plugins) p->onConfigReload(g_palette.ctx);
-    g_voice.onConfigReload();
     refreshAllVisibleWindows();
     syncHooks();
 }
@@ -452,54 +376,6 @@ static void wireCrossWindowRouting() {
 static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TIMER && wp == TIMER_TOPMOST) {
         reassertTopmostAll();
-        return 0;
-    }
-    if (msg == WM_TIMER && wp == TIMER_VOICE_HOLD) {
-        KillTimer(h, TIMER_VOICE_HOLD);
-        g_voiceHoldTimerOn = false;
-        syncHooks();
-        bool stillHeld = g_ctrlDown && !g_ctrlChorded && !g_ctrlHoldActive && g_config.voice_enabled &&
-            ((GetAsyncKeyState(static_cast<int>(g_ctrlVk)) & 0x8000) != 0);
-        if (stillHeld) {
-            g_ctrlHoldActive = true;
-            sendVirtualCtrlKeyUp(g_ctrlVk); // Release logical Ctrl so mid-hold voice clicks are pure clicks!
-            g_voice.beginHoldSession();
-        }
-        return 0;
-    }
-    if (msg == WM_VOICE_CTRL_DOWN) {
-        if (g_config.voice_enabled && g_ctrlDown && !g_ctrlChorded && !g_ctrlHoldActive) {
-            UINT ms = static_cast<UINT>(std::clamp(g_config.voice_ctrl_hold_ms, 150, 900));
-            SetTimer(h, TIMER_VOICE_HOLD, ms, nullptr);
-            g_voiceHoldTimerOn = true;
-            syncHooks();
-        }
-        return 0;
-    }
-    if (msg == WM_VOICE_CTRL_CANCEL) {
-        if (g_voiceHoldTimerOn) {
-            KillTimer(h, TIMER_VOICE_HOLD);
-            g_voiceHoldTimerOn = false;
-            syncHooks();
-        }
-        return 0;
-    }
-    if (msg == WM_VOICE_CTRL_UP) {
-        if (g_voiceHoldTimerOn) {
-            KillTimer(h, TIMER_VOICE_HOLD);
-            g_voiceHoldTimerOn = false;
-        }
-        g_voice.endHoldSession();
-        syncHooks();
-        return 0;
-    }
-    if (msg == WM_VOICE_OVERLAY) {
-        g_voice.handleOverlayUiMessage(wp);
-        return 0;
-    }
-    if (msg == WM_VOICE_EXEC_CORE) {
-        g_voice.handleCoreCommandOnUiThread(static_cast<uint32_t>(lp));
-        syncHooks();
         return 0;
     }
     if ((msg == WM_HOTKEY && wp == HOTKEY_ID) || msg == WM_TOGGLE_PALETTE) {
@@ -585,11 +461,6 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
-    // Self-spawning 0 MB idle offline Sherpa-ONNX STT worker mode (exits cleanly after idle timeout)
-    if (cmdLine && wcsstr(cmdLine, L"--voice-worker") != nullptr) {
-        return VoiceCommandEngine::runVoiceWorkerProcess();
-    }
-
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"QuickPaletteSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
@@ -617,18 +488,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     g_cbWin.create(hInst, &g_config, &g_plugins, PaletteWindow::WindowRole::Clipboard, false);
     wireCrossWindowRouting();
 
-    VoiceCommandEngine::HostCallbacks vcb;
-    vcb.open_palette   = []() { if (!g_palette.is_visible) g_palette.show(); else g_palette.ensureTopmost(); };
-    vcb.close_palette  = []() { g_palette.hide(false); g_aiWin.hide(false); g_cbWin.hide(false); };
-    vcb.open_clipboard = []() { if (!g_cbWin.is_visible) g_cbWin.show(); else g_cbWin.ensureTopmost(); };
-    vcb.open_files     = []() { g_palette.showDirectChip(L"f"); };
-    vcb.open_ai        = []() { if (!g_aiWin.is_visible) g_aiWin.show(); else { SetForegroundWindow(g_aiWin.hwnd); SetFocus(g_aiWin.hwnd); g_aiWin.ensureTopmost(); } };
-    vcb.open_settings  = []() { g_palette.openSettingsDirectly(); };
-    vcb.refresh_index  = []() { reloadConfigAcrossAllWindows(); };
-    vcb.set_power_plan = [](const std::wstring& k) { switchWindowsPowerPlanByVoice(k); };
-    vcb.launch_action  = [](const std::wstring& a) { ShellUtils::launchActionString(a); };
-    g_voice.init(hInst, hostHwnd, &g_config, WM_VOICE_OVERLAY, WM_VOICE_EXEC_CORE, std::move(vcb));
-
     registerConfiguredHotkey(hostHwnd);
 
     g_nid.cbSize = sizeof(g_nid);
@@ -652,11 +511,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         DispatchMessageW(&msg);
     }
 
-    if (g_voiceHoldTimerOn) {
-        KillTimer(hostHwnd, TIMER_VOICE_HOLD);
-        g_voiceHoldTimerOn = false;
-    }
-    g_voice.shutdown();
     if (g_topmostTimerOn) {
         KillTimer(hostHwnd, TIMER_TOPMOST);
         g_topmostTimerOn = false;
