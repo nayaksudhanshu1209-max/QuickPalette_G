@@ -1221,6 +1221,7 @@ class QuickAnswerPlugin : public IPlugin {
     static std::string buildGeminiRequestJson(const std::string& contentsJson,
                                               const std::wstring& model,
                                               const std::wstring& requestedThinkingLevel,
+                                              bool webSearch = false,
                                               bool minimalPayload = false) {
         const std::wstring lowModel = toLower(model);
         const std::wstring effThink = AiModels::clampThinkingLevel(1, model, requestedThinkingLevel);
@@ -1230,6 +1231,10 @@ class QuickAnswerPlugin : public IPlugin {
         if (!minimalPayload && !isGemma) {
             const std::string sysPrompt = "Direct, accurate. Use only basic Markdown (headings, bold, lists, tables, code blocks) and $...$/$$...$$ for math/chem. ASCII punctuation only; no emojis or filler.";
             body += "\"systemInstruction\":{\"parts\":[{\"text\":\"" + jsonEscape(sysPrompt) + "\"}]},";
+        }
+
+        if (!minimalPayload && webSearch && !isGemma) {
+            body += "\"tools\":[{\"google_search\":{}}],";
         }
 
         bool isFlashLiteNativeMinimal = (lowModel.find(L"flash-lite") != std::wstring::npos && effThink == L"minimal");
@@ -1247,6 +1252,8 @@ class QuickAnswerPlugin : public IPlugin {
                                               const std::wstring& model,
                                               const std::wstring& requestedThinkingLevel,
                                               bool showReasoning,
+                                              bool webSearch = false,
+                                              bool codeExec = false,
                                               bool minimalPayload = false,
                                               bool useStream = true) {
         const std::wstring lowModel = toLower(model);
@@ -1279,6 +1286,19 @@ class QuickAnswerPlugin : public IPlugin {
             }
             if (lowUrl.find(L"groq.com") != std::wstring::npos && lowModel.find(L"qwen3") != std::wstring::npos) {
                 body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
+            }
+        }
+
+        // Groq GPT-OSS built-in tools: browser_search & code_interpreter
+        if (!minimalPayload && (webSearch || codeExec) && AiModels::isGroqToolModel(baseUrl, model)) {
+            std::string tools;
+            if (webSearch) tools += "{\"type\":\"browser_search\"}";
+            if (codeExec) {
+                if (!tools.empty()) tools += ",";
+                tools += "{\"type\":\"code_interpreter\"}";
+            }
+            if (!tools.empty()) {
+                body += ",\"tools\":[" + tools + "]";
             }
         }
 
@@ -1350,6 +1370,8 @@ class QuickAnswerPlugin : public IPlugin {
         const bool autoFailover = cfgSnapshot.ai_auto_failover;
         const std::wstring thinkingLevel = cfgSnapshot.ai_thinking_level.empty() ? L"low" : cfgSnapshot.ai_thinking_level;
         const bool showReasoning = cfgSnapshot.ai_show_thinking;
+        const bool webSearch = cfgSnapshot.ai_web_search;
+        const bool codeExec = cfgSnapshot.ai_code_exec;
 
         std::wstring storedText;
         if (!quote.empty()) {
@@ -1437,7 +1459,7 @@ class QuickAnswerPlugin : public IPlugin {
         );
 
         std::thread([this, storedText, savedImages, cfgSnapshot, primaryProviderIdx,
-                     autoFailover, thinkingLevel, showReasoning,
+                     autoFailover, thinkingLevel, showReasoning, webSearch, codeExec,
                      hasImages, chatId, myReqId, snapshot, cancelFlag]() {
 
             auto isCancelled = [&]() -> bool {
@@ -1571,8 +1593,8 @@ class QuickAnswerPlugin : public IPlugin {
                     const bool nonStream = (isOpenAiCompat && useNonStreamFallback);
                     const std::string body = isOpenAiCompat
                         ? buildOpenAiRequestJson(snapshot, target.base_url, target.model, thinkingLevel,
-                                                 showReasoning, useMinimalRetry, !nonStream)
-                        : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, useMinimalRetry);
+                                                 showReasoning, webSearch, codeExec, useMinimalRetry, !nonStream)
+                        : buildGeminiRequestJson(geminiContentsJson, target.model, thinkingLevel, webSearch, useMinimalRetry);
 
                     std::string repContent;
                     std::string repReasoning;

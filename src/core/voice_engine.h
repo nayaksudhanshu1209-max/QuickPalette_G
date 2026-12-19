@@ -21,6 +21,9 @@
 #include <cmath>
 #include <cstdint>
 #include "config.h"
+#include <mmsystem.h>
+#include <deque>
+#include "plugin_api.h"
 #include "shell_utils.h"
 
 #if defined(__has_include)
@@ -1237,7 +1240,706 @@ private:
         file_catalog_ = std::move(files);
     }
 
-    // ==================== SAPI 5.4 WORKER THREAD (3 SEPARATE GRAMMARS) ====================
+    // ==================== 0 MB IDLE SHERPA-ONNX WORKER IPC & DYNAMIC WINMM MIC ====================
+    static constexpr uint8_t kIpcBegin    = 1;
+    static constexpr uint8_t kIpcAudio    = 2;
+    static constexpr uint8_t kIpcEnd      = 3;
+    static constexpr uint8_t kIpcHotwords = 4;
+    static constexpr uint8_t kIpcShutdown = 5;
+    static constexpr uint8_t kIpcReady    = 10;
+    static constexpr uint8_t kIpcPartial  = 11;
+    static constexpr uint8_t kIpcFinal    = 12;
+    static constexpr uint8_t kIpcError    = 13;
+
+    static bool writeAllPipe(HANDLE hPipe, const void* data, DWORD bytes) {
+        const uint8_t* ptr = static_cast<const uint8_t*>(data);
+        DWORD total = 0;
+        while (total < bytes) {
+            DWORD written = 0;
+            if (!WriteFile(hPipe, ptr + total, bytes - total, &written, nullptr) || written == 0) {
+                return false;
+            }
+            total += written;
+        }
+        return true;
+    }
+
+    static bool readAllPipe(HANDLE hPipe, void* data, DWORD bytes) {
+        uint8_t* ptr = static_cast<uint8_t*>(data);
+        DWORD total = 0;
+        while (total < bytes) {
+            DWORD got = 0;
+            if (!ReadFile(hPipe, ptr + total, bytes - total, &got, nullptr) || got == 0) {
+                return false;
+            }
+            total += got;
+        }
+        return true;
+    }
+
+    static bool sendIpcFrame(HANDLE hPipe, uint8_t type, const void* payload, uint32_t len) {
+        if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return false;
+        uint8_t hdr[5];
+        hdr[0] = type;
+        hdr[1] = static_cast<uint8_t>(len & 0xFFu);
+        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFFu);
+        hdr[3] = static_cast<uint8_t>((len >> 16) & 0xFFu);
+        hdr[4] = static_cast<uint8_t>((len >> 24) & 0xFFu);
+        if (!writeAllPipe(hPipe, hdr, 5)) return false;
+        if (len > 0 && payload) {
+            if (!writeAllPipe(hPipe, payload, len)) return false;
+        }
+        return true;
+    }
+
+    static bool recvIpcFrame(HANDLE hPipe, uint8_t& outType, std::vector<uint8_t>& outPayload) {
+        if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return false;
+        uint8_t hdr[5]{};
+        if (!readAllPipe(hPipe, hdr, 5)) return false;
+        outType = hdr[0];
+        uint32_t len = static_cast<uint32_t>(hdr[1]) |
+                       (static_cast<uint32_t>(hdr[2]) << 8) |
+                       (static_cast<uint32_t>(hdr[3]) << 16) |
+                       (static_cast<uint32_t>(hdr[4]) << 24);
+        if (len > 4 * 1024 * 1024) return false;
+        outPayload.resize(len);
+        if (len > 0) {
+            if (!readAllPipe(hPipe, outPayload.data(), len)) return false;
+        }
+        return true;
+    }
+
+    static std::string extractJsonTextField(const std::string& json) {
+        size_t pos = json.find("\"text\"");
+        if (pos == std::string::npos) return "";
+        pos = json.find(':', pos + 6);
+        if (pos == std::string::npos) return "";
+        pos = json.find('"', pos + 1);
+        if (pos == std::string::npos) return "";
+        pos++;
+        std::string out;
+        while (pos < json.size()) {
+            char c = json[pos++];
+            if (c == '"') break;
+            if (c == '\\' && pos < json.size()) {
+                char e = json[pos++];
+                if (e == 'n' || e == 'r' || e == 't') out.push_back(' ');
+                else out.push_back(e);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    struct SherpaModelFiles {
+        std::wstring voice_dir;
+        std::wstring dll_path;
+        std::string encoder;
+        std::string decoder;
+        std::string joiner;
+        std::string tokens;
+        std::string bpe_vocab;
+
+        bool valid() const {
+            return !dll_path.empty() && !encoder.empty() && !decoder.empty() && !joiner.empty() && !tokens.empty();
+        }
+    };
+
+    static SherpaModelFiles discoverSherpaModelFiles() {
+        SherpaModelFiles m;
+        std::filesystem::path vdir = std::filesystem::path(AppConfig::getExeDir()) / L"voice";
+        std::error_code ec;
+        if (!std::filesystem::exists(vdir, ec)) return m;
+
+        std::filesystem::path dll = vdir / L"sherpa-onnx-c-api.dll";
+        if (!std::filesystem::exists(dll, ec)) return m;
+        m.voice_dir = vdir.wstring();
+        m.dll_path = dll.wstring();
+
+        std::wstring bestEnc, bestDec, bestJoin, bestTok, bestBpe;
+        bool encInt8 = false, decInt8 = false, joinInt8 = false;
+
+        auto scanDir = [&](const std::filesystem::path& cur, int depth, auto& selfRef) -> void {
+            if (depth > 2) return;
+            std::error_code iec;
+            for (const auto& entry : std::filesystem::directory_iterator(cur, std::filesystem::directory_options::skip_permission_denied, iec)) {
+                auto ep = entry.path();
+                if (entry.is_directory(iec)) {
+                    if (depth < 2) selfRef(ep, depth + 1, selfRef);
+                    continue;
+                }
+                if (!entry.is_regular_file(iec)) continue;
+                std::wstring fn = toLowerW(ep.filename().wstring());
+                if (fn == L"tokens.txt" && bestTok.empty()) {
+                    bestTok = ep.wstring();
+                } else if (fn == L"bpe.vocab" && bestBpe.empty()) {
+                    bestBpe = ep.wstring();
+                } else if (fn.size() > 5 && fn.substr(fn.size() - 5) == L".onnx") {
+                    bool isInt8 = (fn.find(L"int8") != std::wstring::npos);
+                    if (fn.rfind(L"encoder", 0) == 0 && (bestEnc.empty() || (isInt8 && !encInt8))) {
+                        bestEnc = ep.wstring(); encInt8 = isInt8;
+                    } else if (fn.rfind(L"decoder", 0) == 0 && (bestDec.empty() || (isInt8 && !decInt8))) {
+                        bestDec = ep.wstring(); decInt8 = isInt8;
+                    } else if (fn.rfind(L"joiner", 0) == 0 && (bestJoin.empty() || (isInt8 && !joinInt8))) {
+                        bestJoin = ep.wstring(); joinInt8 = isInt8;
+                    }
+                }
+            }
+        };
+        scanDir(vdir, 0, scanDir);
+
+        m.encoder   = AppConfig::toUtf8(bestEnc);
+        m.decoder   = AppConfig::toUtf8(bestDec);
+        m.joiner    = AppConfig::toUtf8(bestJoin);
+        m.tokens    = AppConfig::toUtf8(bestTok);
+        m.bpe_vocab = AppConfig::toUtf8(bestBpe);
+        return m;
+    }
+
+    // Dynamic winmm.dll 16 kHz mono PCM microphone capture (zero CMakeLists.txt link edits!)
+    class WaveMicRecorder {
+        using FnWaveInOpen  = MMRESULT(WINAPI*)(LPHWAVEIN, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
+        using FnWaveInPrep  = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInAdd   = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInStart = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInStop  = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInReset = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInUnprep= MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInClose = MMRESULT(WINAPI*)(HWAVEIN);
+
+        static constexpr int kBufCount = 6;
+        static constexpr int kSamplesPerBuf = 1600; // 100 ms @ 16 kHz
+
+        HMODULE winmm_ = nullptr;
+        FnWaveInOpen   pOpen_   = nullptr;
+        FnWaveInPrep   pPrep_   = nullptr;
+        FnWaveInAdd    pAdd_    = nullptr;
+        FnWaveInStart  pStart_  = nullptr;
+        FnWaveInStop   pStop_   = nullptr;
+        FnWaveInReset  pReset_  = nullptr;
+        FnWaveInUnprep pUnprep_ = nullptr;
+        FnWaveInClose  pClose_  = nullptr;
+
+        HWAVEIN hwi_ = nullptr;
+        WAVEHDR hdrs_[kBufCount]{};
+        std::vector<int16_t> bufs_[kBufCount];
+        std::atomic<bool> active_{ false };
+        std::function<void(const int16_t*, size_t)> cb_;
+
+        bool ensureLoaded() {
+            if (pOpen_) return true;
+            winmm_ = LoadLibraryW(L"winmm.dll");
+            if (!winmm_) return false;
+            pOpen_   = reinterpret_cast<FnWaveInOpen>(GetProcAddress(winmm_, "waveInOpen"));
+            pPrep_   = reinterpret_cast<FnWaveInPrep>(GetProcAddress(winmm_, "waveInPrepareHeader"));
+            pAdd_    = reinterpret_cast<FnWaveInAdd>(GetProcAddress(winmm_, "waveInAddBuffer"));
+            pStart_  = reinterpret_cast<FnWaveInStart>(GetProcAddress(winmm_, "waveInStart"));
+            pStop_   = reinterpret_cast<FnWaveInStop>(GetProcAddress(winmm_, "waveInStop"));
+            pReset_  = reinterpret_cast<FnWaveInReset>(GetProcAddress(winmm_, "waveInReset"));
+            pUnprep_ = reinterpret_cast<FnWaveInUnprep>(GetProcAddress(winmm_, "waveInUnprepareHeader"));
+            pClose_  = reinterpret_cast<FnWaveInClose>(GetProcAddress(winmm_, "waveInClose"));
+            return (pOpen_ && pPrep_ && pAdd_ && pStart_ && pStop_ && pReset_ && pUnprep_ && pClose_);
+        }
+
+        static void CALLBACK waveInProc(HWAVEIN hwi, UINT uMsg, DWORD_PTR dwInstance, DWORD_PTR dwParam1, DWORD_PTR) {
+            if (uMsg != WIM_DATA) return;
+            auto* self = reinterpret_cast<WaveMicRecorder*>(dwInstance);
+            auto* hdr = reinterpret_cast<WAVEHDR*>(dwParam1);
+            if (!self || !hdr) return;
+            if (self->active_.load(std::memory_order_relaxed)) {
+                if (hdr->dwBytesRecorded >= 2 && self->cb_) {
+                    self->cb_(reinterpret_cast<const int16_t*>(hdr->lpData), hdr->dwBytesRecorded / sizeof(int16_t));
+                }
+                if (self->active_.load(std::memory_order_relaxed) && self->pAdd_) {
+                    self->pAdd_(hwi, hdr, sizeof(WAVEHDR));
+                }
+            }
+        }
+
+    public:
+        ~WaveMicRecorder() { stop(); }
+
+        bool start(std::function<void(const int16_t*, size_t)> onSamples) {
+            stop();
+            if (!ensureLoaded()) return false;
+            cb_ = std::move(onSamples);
+
+            WAVEFORMATEX wfx{};
+            wfx.wFormatTag = WAVE_FORMAT_PCM;
+            wfx.nChannels = 1;
+            wfx.nSamplesPerSec = 16000;
+            wfx.wBitsPerSample = 16;
+            wfx.nBlockAlign = 2;
+            wfx.nAvgBytesPerSec = 32000;
+
+            if (pOpen_(&hwi_, WAVE_MAPPER, &wfx,
+                       reinterpret_cast<DWORD_PTR>(waveInProc),
+                       reinterpret_cast<DWORD_PTR>(this),
+                       CALLBACK_FUNCTION) != MMSYSERR_NOERROR || !hwi_) {
+                hwi_ = nullptr;
+                return false;
+            }
+
+            active_.store(true, std::memory_order_relaxed);
+            for (int i = 0; i < kBufCount; ++i) {
+                bufs_[i].assign(kSamplesPerBuf, 0);
+                memset(&hdrs_[i], 0, sizeof(WAVEHDR));
+                hdrs_[i].lpData = reinterpret_cast<LPSTR>(bufs_[i].data());
+                hdrs_[i].dwBufferLength = static_cast<DWORD>(kSamplesPerBuf * sizeof(int16_t));
+                pPrep_(hwi_, &hdrs_[i], sizeof(WAVEHDR));
+                pAdd_(hwi_, &hdrs_[i], sizeof(WAVEHDR));
+            }
+            if (pStart_(hwi_) != MMSYSERR_NOERROR) {
+                stop();
+                return false;
+            }
+            return true;
+        }
+
+        void stop() {
+            active_.store(false, std::memory_order_relaxed);
+            if (!hwi_) return;
+            if (pReset_) pReset_(hwi_);
+            for (int i = 0; i < kBufCount; ++i) {
+                if (pUnprep_ && (hdrs_[i].dwFlags & WHDR_PREPARED)) {
+                    pUnprep_(hwi_, &hdrs_[i], sizeof(WAVEHDR));
+                }
+                bufs_[i].clear();
+                bufs_[i].shrink_to_fit();
+            }
+            if (pClose_) pClose_(hwi_);
+            hwi_ = nullptr;
+            cb_ = nullptr;
+        }
+    };
+
+    // ==================== ABI-SAFE SHERPA-ONNX C-API STRUCTS (v1.11 / v1.12+) ====================
+    struct SherpaFeatCfg {
+        int32_t sample_rate;
+        int32_t feature_dim;
+    };
+    struct SherpaTransducerCfg {
+        const char* encoder;
+        const char* decoder;
+        const char* joiner;
+    };
+    struct SherpaParaformerCfg {
+        const char* encoder;
+        const char* decoder;
+    };
+    struct SherpaZipformer2CtcCfg {
+        const char* model;
+    };
+    struct SherpaNemoCtcCfg {
+        const char* model;
+    };
+    struct SherpaToneCtcCfg {
+        const char* model;
+    };
+    struct SherpaCtcFstCfg {
+        const char* graph;
+        int32_t max_active;
+    };
+    struct SherpaHrCfg {
+        const char* dict_dir;
+        const char* lexicon;
+        const char* rule_fsts;
+    };
+
+    struct SherpaOnlineModelCfgV12 {
+        SherpaTransducerCfg transducer;
+        SherpaParaformerCfg paraformer;
+        SherpaZipformer2CtcCfg zipformer2_ctc;
+        const char* tokens;
+        int32_t num_threads;
+        const char* provider;
+        int32_t debug;
+        const char* model_type;
+        const char* modeling_unit;
+        const char* bpe_vocab;
+        const char* tokens_buf;
+        int32_t tokens_buf_size;
+        SherpaNemoCtcCfg nemo_ctc;
+        SherpaToneCtcCfg t_one_ctc;
+    };
+    struct SherpaOnlineRecognizerCfgV12 {
+        SherpaFeatCfg feat_config;
+        SherpaOnlineModelCfgV12 model_config;
+        const char* decoding_method;
+        int32_t max_active_paths;
+        int32_t enable_endpoint;
+        float rule1_min_trailing_silence;
+        float rule2_min_trailing_silence;
+        float rule3_min_utterance_length;
+        const char* hotwords_file;
+        float hotwords_score;
+        SherpaCtcFstCfg ctc_fst_decoder_config;
+        const char* rule_fsts;
+        const char* rule_fars;
+        float blank_penalty;
+        const char* hotwords_buf;
+        int32_t hotwords_buf_size;
+        SherpaHrCfg hr;
+        uint8_t zero_tail_pad[256]; // Future-proof zero tail if newer DLL reads extra trailing optional fields
+    };
+
+    struct SherpaOnlineModelCfgV11 {
+        SherpaTransducerCfg transducer;
+        SherpaParaformerCfg paraformer;
+        SherpaZipformer2CtcCfg zipformer2_ctc;
+        const char* tokens;
+        int32_t num_threads;
+        const char* provider;
+        int32_t debug;
+        const char* model_type;
+        const char* modeling_unit;
+        const char* bpe_vocab;
+        const char* tokens_buf;
+        int32_t tokens_buf_size;
+        SherpaNemoCtcCfg nemo_ctc;
+    };
+    struct SherpaOnlineRecognizerCfgV11 {
+        SherpaFeatCfg feat_config;
+        SherpaOnlineModelCfgV11 model_config;
+        const char* decoding_method;
+        int32_t max_active_paths;
+        int32_t enable_endpoint;
+        float rule1_min_trailing_silence;
+        float rule2_min_trailing_silence;
+        float rule3_min_utterance_length;
+        const char* hotwords_file;
+        float hotwords_score;
+        SherpaCtcFstCfg ctc_fst_decoder_config;
+        const char* rule_fsts;
+        const char* rule_fars;
+        float blank_penalty;
+        const char* hotwords_buf;
+        int32_t hotwords_buf_size;
+        SherpaHrCfg hr;
+        uint8_t zero_tail_pad[256];
+    };
+
+    struct SherpaOnlineResultLegacy {
+        const char* text;
+        const char* tokens;
+        const char* const* tokens_arr;
+        float* timestamps;
+        int32_t count;
+        const char* json;
+    };
+
+public:
+    // ==================== STANDALONE 0 MB IDLE WORKER ENTRY POINT (`--voice-worker`) ====================
+    static int runVoiceWorkerProcess() {
+        HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!hIn || !hOut || hIn == INVALID_HANDLE_VALUE || hOut == INVALID_HANDLE_VALUE) {
+            return 1;
+        }
+
+        auto failWorker = [&](const std::string& msg) -> int {
+            sendIpcFrame(hOut, kIpcError, msg.data(), static_cast<uint32_t>(msg.size()));
+            return 1;
+        };
+
+        SherpaModelFiles mf = discoverSherpaModelFiles();
+        if (!mf.valid()) {
+            return failWorker("Missing sherpa-onnx-c-api.dll or Zipformer ONNX model files in voice\\ folder.");
+        }
+
+        // Pin DLL search order strictly to voice\ so Windows' built-in onnxruntime.dll can never clash!
+        SetDllDirectoryW(mf.voice_dir.c_str());
+        HMODULE dll = LoadLibraryExW(mf.dll_path.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!dll) dll = LoadLibraryW(mf.dll_path.c_str());
+        if (!dll) {
+            return failWorker("Failed to load voice\\sherpa-onnx-c-api.dll (check onnxruntime.dll in voice\\).");
+        }
+
+        using FnGetVer          = const char* (*)();
+        using FnCreateReco      = void* (*)(const void*);
+        using FnDestroyReco     = void (*)(void*);
+        using FnCreateStream    = void* (*)(const void*);
+        using FnCreateStreamHw  = void* (*)(const void*, const char*);
+        using FnDestroyStream   = void (*)(void*);
+        using FnAcceptWave      = void (*)(void*, int32_t, const float*, int32_t);
+        using FnInputFinished   = void (*)(void*);
+        using FnIsReady         = int32_t (*)(const void*, void*);
+        using FnDecode          = void (*)(const void*, void*);
+        using FnGetResJson      = const char* (*)(const void*, void*);
+        using FnDestroyResJson  = void (*)(const char*);
+        using FnGetRes          = const SherpaOnlineResultLegacy* (*)(const void*, void*);
+        using FnDestroyRes      = void (*)(const SherpaOnlineResultLegacy*);
+        using FnIsEndpoint      = int32_t (*)(const void*, void*);
+        using FnReset           = void (*)(const void*, void*);
+
+        auto pGetVer         = reinterpret_cast<FnGetVer>(GetProcAddress(dll, "SherpaOnnxGetVersionStr"));
+        auto pCreateReco     = reinterpret_cast<FnCreateReco>(GetProcAddress(dll, "SherpaOnnxCreateOnlineRecognizer"));
+        auto pDestroyReco    = reinterpret_cast<FnDestroyReco>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineRecognizer"));
+        auto pCreateStream   = reinterpret_cast<FnCreateStream>(GetProcAddress(dll, "SherpaOnnxCreateOnlineStream"));
+        auto pCreateStreamHw = reinterpret_cast<FnCreateStreamHw>(GetProcAddress(dll, "SherpaOnnxCreateOnlineStreamWithHotwords"));
+        auto pDestroyStream  = reinterpret_cast<FnDestroyStream>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStream"));
+        auto pAcceptWave     = reinterpret_cast<FnAcceptWave>(GetProcAddress(dll, "SherpaOnnxOnlineStreamAcceptWaveform"));
+        auto pInputFinished  = reinterpret_cast<FnInputFinished>(GetProcAddress(dll, "SherpaOnnxOnlineStreamInputFinished"));
+        auto pIsReady        = reinterpret_cast<FnIsReady>(GetProcAddress(dll, "SherpaOnnxIsOnlineStreamReady"));
+        auto pDecode         = reinterpret_cast<FnDecode>(GetProcAddress(dll, "SherpaOnnxDecodeOnlineStream"));
+        auto pGetResJson     = reinterpret_cast<FnGetResJson>(GetProcAddress(dll, "SherpaOnnxGetOnlineStreamResultAsJson"));
+        auto pDestroyResJson = reinterpret_cast<FnDestroyResJson>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStreamResultJson"));
+        auto pGetRes         = reinterpret_cast<FnGetRes>(GetProcAddress(dll, "SherpaOnnxGetOnlineStreamResult"));
+        auto pDestroyRes     = reinterpret_cast<FnDestroyRes>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStreamResult"));
+        auto pIsEndpoint     = reinterpret_cast<FnIsEndpoint>(GetProcAddress(dll, "SherpaOnnxOnlineStreamIsEndpoint"));
+        auto pReset          = reinterpret_cast<FnReset>(GetProcAddress(dll, "SherpaOnnxOnlineStreamReset"));
+
+        if (!pCreateReco || !pDestroyReco || !pCreateStream || !pDestroyStream ||
+            !pAcceptWave || !pIsReady || !pDecode || (!pGetResJson && !pGetRes)) {
+            return failWorker("Incompatible sherpa-onnx-c-api.dll exports.");
+        }
+
+        // Check DLL version to match OnlineModelConfig layout (v1.12+ includes t_one_ctc)
+        std::string verStr = pGetVer ? std::string(pGetVer()) : "1.12.0";
+        bool useV12 = true;
+        {
+            int maj = 1, min = 12;
+            if (sscanf_s(verStr.c_str(), "%d.%d", &maj, &min) >= 2) {
+                useV12 = (maj > 1) || (maj == 1 && min >= 12);
+            }
+        }
+
+        const bool canHotwords = !mf.bpe_vocab.empty() && (pCreateStreamHw != nullptr);
+        const char* decMethod = canHotwords ? "modified_beam_search" : "greedy_search";
+
+        void* reco = nullptr;
+        auto tryCreateV12 = [&]() -> void* {
+            SherpaOnlineRecognizerCfgV12 c{};
+            c.feat_config.sample_rate = 16000;
+            c.feat_config.feature_dim = 80;
+            c.model_config.transducer.encoder = mf.encoder.c_str();
+            c.model_config.transducer.decoder = mf.decoder.c_str();
+            c.model_config.transducer.joiner  = mf.joiner.c_str();
+            c.model_config.tokens = mf.tokens.c_str();
+            c.model_config.num_threads = 2;
+            c.model_config.provider = "cpu";
+            c.model_config.debug = 0;
+            c.model_config.modeling_unit = canHotwords ? "bpe" : "";
+            c.model_config.bpe_vocab = canHotwords ? mf.bpe_vocab.c_str() : "";
+            c.decoding_method = decMethod;
+            c.max_active_paths = 4;
+            c.enable_endpoint = 1;
+            c.rule1_min_trailing_silence = 1.2f;
+            c.rule2_min_trailing_silence = 0.50f;
+            c.rule3_min_utterance_length = 12.0f;
+            c.hotwords_score = 1.8f;
+            return pCreateReco(&c);
+        };
+        auto tryCreateV11 = [&]() -> void* {
+            SherpaOnlineRecognizerCfgV11 c{};
+            c.feat_config.sample_rate = 16000;
+            c.feat_config.feature_dim = 80;
+            c.model_config.transducer.encoder = mf.encoder.c_str();
+            c.model_config.transducer.decoder = mf.decoder.c_str();
+            c.model_config.transducer.joiner  = mf.joiner.c_str();
+            c.model_config.tokens = mf.tokens.c_str();
+            c.model_config.num_threads = 2;
+            c.model_config.provider = "cpu";
+            c.model_config.debug = 0;
+            c.model_config.modeling_unit = canHotwords ? "bpe" : "";
+            c.model_config.bpe_vocab = canHotwords ? mf.bpe_vocab.c_str() : "";
+            c.decoding_method = decMethod;
+            c.max_active_paths = 4;
+            c.enable_endpoint = 1;
+            c.rule1_min_trailing_silence = 1.2f;
+            c.rule2_min_trailing_silence = 0.50f;
+            c.rule3_min_utterance_length = 12.0f;
+            c.hotwords_score = 1.8f;
+            return pCreateReco(&c);
+        };
+
+        reco = useV12 ? tryCreateV12() : tryCreateV11();
+        if (!reco) reco = useV12 ? tryCreateV11() : tryCreateV12();
+        if (!reco) {
+            return failWorker("Failed to initialize Sherpa-ONNX recognizer (check model files in voice\\).");
+        }
+
+        std::string readyMsg = "sherpa-onnx " + verStr;
+        sendIpcFrame(hOut, kIpcReady, readyMsg.data(), static_cast<uint32_t>(readyMsg.size()));
+
+        auto getStreamText = [&](void* stream) -> std::string {
+            if (!stream) return "";
+            if (pGetResJson && pDestroyResJson) {
+                const char* js = pGetResJson(reco, stream);
+                if (!js) return "";
+                std::string txt = extractJsonTextField(js);
+                pDestroyResJson(js);
+                return txt;
+            }
+            if (pGetRes && pDestroyRes) {
+                const auto* r = pGetRes(reco, stream);
+                if (!r) return "";
+                std::string txt = r->text ? std::string(r->text) : "";
+                pDestroyRes(r);
+                return txt;
+            }
+            return "";
+        };
+
+        void* stream = nullptr;
+        std::string lastPartial;
+        std::vector<float> floatBuf;
+        std::vector<uint8_t> payload;
+        uint8_t msgType = 0;
+
+        auto openFreshStream = [&](const std::string& hw) {
+            if (stream) { pDestroyStream(stream); stream = nullptr; }
+            if (canHotwords && !hw.empty()) {
+                stream = pCreateStreamHw(reco, hw.c_str());
+            }
+            if (!stream) stream = pCreateStream(reco);
+            lastPartial.clear();
+        };
+
+        while (recvIpcFrame(hIn, msgType, payload)) {
+            if (msgType == kIpcShutdown) {
+                break;
+            } else if (msgType == kIpcBegin || msgType == kIpcHotwords) {
+                std::string hw(reinterpret_cast<const char*>(payload.data()), payload.size());
+                openFreshStream(hw);
+            } else if (msgType == kIpcAudio) {
+                if (!stream) openFreshStream("");
+                if (stream && payload.size() >= 2) {
+                    size_t nSamp = payload.size() / 2;
+                    floatBuf.resize(nSamp);
+                    const int16_t* s16 = reinterpret_cast<const int16_t*>(payload.data());
+                    constexpr float kInv = 1.0f / 32768.0f;
+                    for (size_t i = 0; i < nSamp; ++i) floatBuf[i] = static_cast<float>(s16[i]) * kInv;
+
+                    pAcceptWave(stream, 16000, floatBuf.data(), static_cast<int32_t>(nSamp));
+                    while (pIsReady(reco, stream)) {
+                        pDecode(reco, stream);
+                    }
+
+                    std::string txt = getStreamText(stream);
+                    // Trim whitespace
+                    size_t a = txt.find_first_not_of(" \t\r\n");
+                    size_t b = txt.find_last_not_of(" \t\r\n");
+                    txt = (a == std::string::npos) ? "" : txt.substr(a, b - a + 1);
+
+                    bool isEnd = pIsEndpoint && (pIsEndpoint(reco, stream) != 0);
+                    if (isEnd) {
+                        if (!txt.empty()) {
+                            sendIpcFrame(hOut, kIpcFinal, txt.data(), static_cast<uint32_t>(txt.size()));
+                        }
+                        if (pReset) pReset(reco, stream);
+                        lastPartial.clear();
+                    } else if (!txt.empty() && txt != lastPartial) {
+                        lastPartial = txt;
+                        sendIpcFrame(hOut, kIpcPartial, txt.data(), static_cast<uint32_t>(txt.size()));
+                    }
+                }
+            } else if (msgType == kIpcEnd) {
+                if (stream) {
+                    // Flush 0.45s tail silence so quick Hold-Speak-Release commands decode cleanly with 0 ms VAD wait
+                    std::vector<float> tail(7200, 0.0f);
+                    pAcceptWave(stream, 16000, tail.data(), static_cast<int32_t>(tail.size()));
+                    if (pInputFinished) pInputFinished(stream);
+                    while (pIsReady(reco, stream)) {
+                        pDecode(reco, stream);
+                    }
+                    std::string txt = getStreamText(stream);
+                    size_t a = txt.find_first_not_of(" \t\r\n");
+                    size_t b = txt.find_last_not_of(" \t\r\n");
+                    txt = (a == std::string::npos) ? "" : txt.substr(a, b - a + 1);
+                    if (!txt.empty()) {
+                        sendIpcFrame(hOut, kIpcFinal, txt.data(), static_cast<uint32_t>(txt.size()));
+                    }
+                    // Destroy stream immediately after Ctrl release so feature memory never accumulates!
+                    pDestroyStream(stream);
+                    stream = nullptr;
+                    lastPartial.clear();
+                }
+            }
+        }
+
+        if (stream) pDestroyStream(stream);
+        pDestroyReco(reco);
+        ExitProcess(0); // Immediately returns 100% of ONNX Runtime arenas & DLL mappings to Windows!
+    }
+
+private:
+    // ==================== TRANSCRIPT COMMAND ROUTER (SHERPA-ONNX -> CORE / APPS / FILES / SCREEN) ====================
+    static std::wstring normalizeTranscriptText(const std::wstring& raw) {
+        std::wstring s = sanitizeSpokenPhrase(raw, 10);
+        return s;
+    }
+
+    static int parseSpokenDigit1To9(const std::wstring& norm) {
+        std::wstring t = norm;
+        if (t.rfind(L"click ", 0) == 0) t = AppConfig::trim(t.substr(6));
+        if (t == L"1" || t == L"one" || t == L"won") return 0;
+        if (t == L"2" || t == L"two" || t == L"to" || t == L"too") return 1;
+        if (t == L"3" || t == L"three") return 2;
+        if (t == L"4" || t == L"four" || t == L"for") return 3;
+        if (t == L"5" || t == L"five") return 4;
+        if (t == L"6" || t == L"six") return 5;
+        if (t == L"7" || t == L"seven") return 6;
+        if (t == L"8" || t == L"eight") return 7;
+        if (t == L"9" || t == L"nine") return 8;
+        return -1;
+    }
+
+    static int matchBestScreenGroup(const std::vector<ScreenTargetGroup>& groups,
+                                    const std::wstring& queryNorm,
+                                    int minFuzzyScore) {
+        if (queryNorm.empty() || groups.empty()) return -1;
+        // 1. Exact spoken match
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].spoken_phrase == queryNorm) return static_cast<int>(i);
+        }
+        // 2. Fuzzy match (handles minor STT slips gracefully)
+        int bestIdx = -1;
+        int bestScore = minFuzzyScore - 1;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            int sc = fuzzyScore(queryNorm, groups[i].spoken_phrase);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        return bestIdx;
+    }
+
+    static int matchBestCatalogEntry(const std::vector<IndexedEntry>& entries,
+                                     const std::wstring& queryNorm,
+                                     int minFuzzyScore) {
+        if (queryNorm.empty() || entries.empty()) return -1;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].spoken == queryNorm) return static_cast<int>(i);
+        }
+        int bestIdx = -1;
+        int bestScore = minFuzzyScore - 1;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            int sc = fuzzyScore(queryNorm, entries[i].spoken);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        return bestIdx;
+    }
+
+    static std::string buildHotwordsPayload(const std::vector<ScreenTargetGroup>& groups) {
+        std::string out;
+        size_t cap = std::min<size_t>(groups.size(), 60);
+        for (size_t i = 0; i < cap; ++i) {
+            if (groups[i].spoken_phrase.size() < 2) continue;
+            std::string u = AppConfig::toUtf8(groups[i].spoken_phrase);
+            for (char& c : u) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            out += u + "\n";
+        }
+        return out;
+    }
+
+    // ==================== SAPI 5.4 FALLBACK + SHERPA-ONNX 0 MB IDLE HOST LOOP ====================
     static constexpr ULONG kGramCoreApps = 1;
     static constexpr ULONG kGramFiles    = 2;
     static constexpr ULONG kGramScreen   = 3;
@@ -1272,7 +1974,6 @@ private:
             return false;
         }
 
-        // Bind default speech recognizer engine (with fallback to first enumerated token for Windows 11)
         outLangId = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
         {
             ISpObjectTokenCategory* recCat = nullptr;
@@ -1301,9 +2002,7 @@ private:
                             LPWSTR langHex = nullptr;
                             if (SUCCEEDED(attrs->GetStringValue(L"Language", &langHex)) && langHex) {
                                 unsigned int lid = 0;
-                                if (swscanf_s(langHex, L"%x", &lid) == 1 && lid > 0) {
-                                    outLangId = static_cast<LANGID>(lid);
-                                }
+                                if (swscanf_s(langHex, L"%x", &lid) == 1 && lid > 0) outLangId = static_cast<LANGID>(lid);
                                 CoTaskMemFree(langHex);
                             }
                             attrs->Release();
@@ -1315,7 +2014,6 @@ private:
             }
         }
 
-        // Bind default microphone audio input token
         {
             ISpObjectTokenCategory* audCat = nullptr;
             if (SUCCEEDED(CoCreateInstance(kClsidSpObjectTokenCategory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&audCat))) && audCat) {
@@ -1324,9 +2022,7 @@ private:
                     if (SUCCEEDED(audCat->GetDefaultTokenId(&audId)) && audId) {
                         ISpObjectToken* audTok = nullptr;
                         if (SUCCEEDED(CoCreateInstance(kClsidSpObjectToken, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&audTok))) && audTok) {
-                            if (SUCCEEDED(audTok->SetId(nullptr, audId, FALSE))) {
-                                outReco->SetInput(audTok, TRUE);
-                            }
+                            if (SUCCEEDED(audTok->SetId(nullptr, audId, FALSE))) outReco->SetInput(audTok, TRUE);
                             audTok->Release();
                         }
                         CoTaskMemFree(audId);
@@ -1336,14 +2032,9 @@ private:
             }
         }
 
-        // Keep recognizer inactive until user actually holds Ctrl
         outReco->SetRecoState(SPRST_INACTIVE);
-
         hr = outReco->CreateRecoContext(&outCtx);
-        if (FAILED(hr) || !outCtx) {
-            outErr = L"No Windows Speech Recognizer pack installed.";
-            return false;
-        }
+        if (FAILED(hr) || !outCtx) { outErr = L"No Windows Speech Recognizer pack installed."; return false; }
 
         const ULONGLONG interest = SPFEI(SPEI_RECOGNITION);
         outCtx->SetInterest(interest, interest);
@@ -1356,7 +2047,6 @@ private:
             outErr = L"Failed to create SAPI grammars.";
             return false;
         }
-
         outGramCore->ResetGrammar(outLangId);
         outGramFiles->ResetGrammar(outLangId);
         outGramScreen->ResetGrammar(outLangId);
@@ -1370,46 +2060,28 @@ private:
             gram->ClearRule(hCore);
             struct CoreDef { const wchar_t* phrase; uint32_t id; };
             static const CoreDef kCore[] = {
-                { L"open palette",               1 },
-                { L"show palette",               1 },
-                { L"close palette",              2 },
-                { L"hide palette",               2 },
-                { L"open clipboard",             3 },
-                { L"show clipboard",             3 },
-                { L"open file search",           4 },
-                { L"find files",                 4 },
-                { L"ask ai",                     5 },
-                { L"open ai",                    5 },
-                { L"open settings",              6 },
-                { L"lock computer",              7 },
-                { L"sleep computer",             8 },
-                { L"hibernate computer",         9 },
-                { L"refresh index",             10 },
-                { L"power plan balanced",       11 },
-                { L"power plan high performance",12 },
-                { L"power plan power saver",    13 }
+                { L"open palette", 1 }, { L"show palette", 1 }, { L"close palette", 2 }, { L"hide palette", 2 },
+                { L"open clipboard", 3 }, { L"show clipboard", 3 }, { L"open file search", 4 }, { L"find files", 4 },
+                { L"ask ai", 5 }, { L"open ai", 5 }, { L"open settings", 6 },
+                { L"lock computer", 7 }, { L"sleep computer", 8 }, { L"hibernate computer", 9 },
+                { L"refresh index", 10 }, { L"power plan balanced", 11 },
+                { L"power plan high performance", 12 }, { L"power plan power saver", 13 }
             };
-            for (const auto& c : kCore) {
-                addPhraseToRule(gram, hCore, c.phrase, ActionKind::CoreCmd, c.id);
-            }
+            for (const auto& c : kCore) addPhraseToRule(gram, hCore, c.phrase, ActionKind::CoreCmd, c.id);
         }
-
         SPSTATEHANDLE hApps = nullptr;
         if (SUCCEEDED(gram->GetRule(L"apps", 2, SPRAF_TopLevel | SPRAF_Active | SPRAF_Dynamic, TRUE, &hApps)) && hApps) {
             gram->ClearRule(hApps);
             std::lock_guard<std::mutex> lk(catalog_mtx_);
             for (uint32_t i = 0; i < static_cast<uint32_t>(app_catalog_.size()); ++i) {
-                const auto& a = app_catalog_[i];
-                addPhraseToRule(gram, hApps, L"open " + a.spoken, ActionKind::AppLaunch, i);
-                addPhraseToRule(gram, hApps, L"launch " + a.spoken, ActionKind::AppLaunch, i);
+                addPhraseToRule(gram, hApps, L"open " + app_catalog_[i].spoken, ActionKind::AppLaunch, i);
+                addPhraseToRule(gram, hApps, L"launch " + app_catalog_[i].spoken, ActionKind::AppLaunch, i);
             }
         }
-
         gram->Commit(0);
         gram->SetRuleState(nullptr, nullptr, SPRS_ACTIVE);
     }
 
-    // Files grammar: STRICTLY ONLY "open file <name>" (never triggers on bare words or plain "open <name>")
     void buildStaticFilesGrammar(ISpRecoGrammar* gram) {
         if (!gram) return;
         SPSTATEHANDLE hFiles = nullptr;
@@ -1432,11 +2104,8 @@ private:
         SPSTATEHANDLE hScreen = nullptr;
         if (SUCCEEDED(gram->GetRule(L"screen", 4, SPRAF_TopLevel | SPRAF_Active | SPRAF_Dynamic, TRUE, &hScreen)) && hScreen) {
             gram->ClearRule(hScreen);
-
             if (disambigActive) {
-                static const wchar_t* kNums[9] = {
-                    L"one", L"two", L"three", L"four", L"five", L"six", L"seven", L"eight", L"nine"
-                };
+                static const wchar_t* kNums[9] = { L"one", L"two", L"three", L"four", L"five", L"six", L"seven", L"eight", L"nine" };
                 for (uint32_t i = 0; i < 9; ++i) {
                     addPhraseToRule(gram, hScreen, kNums[i], ActionKind::DisambigChoice, i);
                     addPhraseToRule(gram, hScreen, std::wstring(L"click ") + kNums[i], ActionKind::DisambigChoice, i);
@@ -1446,10 +2115,7 @@ private:
                 for (uint32_t i = 0; i < static_cast<uint32_t>(groups.size()); ++i) {
                     const std::wstring& sp = groups[i].spoken_phrase;
                     if (sp.empty()) continue;
-                    // Bare-word clicking works IMMEDIATELY as soon as Ctrl is held!
-                    if (bareClickEnabled) {
-                        addPhraseToRule(gram, hScreen, sp, ActionKind::ScreenClick, i);
-                    }
+                    if (bareClickEnabled) addPhraseToRule(gram, hScreen, sp, ActionKind::ScreenClick, i);
                     addPhraseToRule(gram, hScreen, L"click " + sp, ActionKind::ScreenClick, i);
                     addPhraseToRule(gram, hScreen, L"open " + sp, ActionKind::ScreenOpen, i);
                     addPhraseToRule(gram, hScreen, L"double click " + sp, ActionKind::ScreenDoubleClick, i);
@@ -1478,9 +2144,176 @@ private:
         synthesizeMouseClick(hit.rc, clickMode);
     }
 
+    // ==================== SHERPA-ONNX CHILD WORKER LIFECYCLE (0 MB IDLE!) ====================
+    HANDLE child_proc_ = nullptr;
+    HANDLE child_stdin_w_ = nullptr;
+    HANDLE child_stdout_r_ = nullptr;
+    std::thread child_reader_thread_;
+    std::atomic<bool> child_ready_{ false };
+    std::atomic<bool> child_alive_{ false };
+    std::mutex child_io_mtx_;
+    std::mutex audio_q_mtx_;
+    std::deque<std::vector<uint8_t>> pending_pcm_;
+    std::mutex transcript_mtx_;
+    std::deque<std::pair<bool, std::wstring>> transcript_q_; // (isFinal, text)
+    HANDLE h_transcript_evt_ = nullptr;
+    WaveMicRecorder mic_;
+
+    void shutdownSherpaWorker() {
+        child_ready_.store(false, std::memory_order_relaxed);
+        child_alive_.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(child_io_mtx_);
+            if (child_stdin_w_) {
+                sendIpcFrame(child_stdin_w_, kIpcShutdown, nullptr, 0);
+                CloseHandle(child_stdin_w_);
+                child_stdin_w_ = nullptr;
+            }
+        }
+        if (child_proc_) {
+            if (WaitForSingleObject(child_proc_, 600) == WAIT_TIMEOUT) {
+                TerminateProcess(child_proc_, 0);
+            }
+            CloseHandle(child_proc_);
+            child_proc_ = nullptr;
+        }
+        if (child_stdout_r_) {
+            CloseHandle(child_stdout_r_);
+            child_stdout_r_ = nullptr;
+        }
+        if (child_reader_thread_.joinable()) {
+            child_reader_thread_.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(audio_q_mtx_);
+            pending_pcm_.clear();
+        }
+    }
+
+    bool ensureSherpaWorkerRunning() {
+        if (child_alive_.load(std::memory_order_relaxed) && child_proc_) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(child_proc_, &code) && code == STILL_ACTIVE) return true;
+        }
+        shutdownSherpaWorker();
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE hInR = nullptr, hInW = nullptr, hOutR = nullptr, hOutW = nullptr;
+        if (!CreatePipe(&hInR, &hInW, &sa, 65536) || !CreatePipe(&hOutR, &hOutW, &sa, 16384)) {
+            if (hInR) CloseHandle(hInR);
+            if (hInW) CloseHandle(hInW);
+            if (hOutR) CloseHandle(hOutR);
+            if (hOutW) CloseHandle(hOutW);
+            return false;
+        }
+        SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
+
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring cmdLine = std::wstring(L"\"") + exePath + L"\" --voice-worker";
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput  = hInR;
+        si.hStdOutput = hOutW;
+        si.hStdError  = hOutW;
+
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
+
+        CloseHandle(hInR);
+        CloseHandle(hOutW);
+
+        if (!ok) {
+            CloseHandle(hInW);
+            CloseHandle(hOutR);
+            return false;
+        }
+        CloseHandle(pi.hThread);
+
+        child_proc_ = pi.hProcess;
+        child_stdin_w_ = hInW;
+        child_stdout_r_ = hOutR;
+        child_ready_.store(false, std::memory_order_relaxed);
+        child_alive_.store(true, std::memory_order_relaxed);
+
+        child_reader_thread_ = std::thread([this]() {
+            uint8_t type = 0;
+            std::vector<uint8_t> payload;
+            while (child_alive_.load(std::memory_order_relaxed) && recvIpcFrame(child_stdout_r_, type, payload)) {
+                std::string utf8(reinterpret_cast<const char*>(payload.data()), payload.size());
+                std::wstring wtxt = AppConfig::fromUtf8(utf8);
+                if (type == kIpcReady) {
+                    child_ready_.store(true, std::memory_order_relaxed);
+                    flushPendingAudioToWorker();
+                    if (h_transcript_evt_) SetEvent(h_transcript_evt_);
+                } else if (type == kIpcPartial || type == kIpcFinal) {
+                    {
+                        std::lock_guard<std::mutex> lk(transcript_mtx_);
+                        transcript_q_.push_back({ type == kIpcFinal, std::move(wtxt) });
+                    }
+                    if (h_transcript_evt_) SetEvent(h_transcript_evt_);
+                } else if (type == kIpcError) {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Voice: " + wtxt, true, false);
+                    break;
+                }
+            }
+            child_alive_.store(false, std::memory_order_relaxed);
+            child_ready_.store(false, std::memory_order_relaxed);
+        });
+        return true;
+    }
+
+    void flushPendingAudioToWorker() {
+        if (!child_ready_.load(std::memory_order_relaxed)) return;
+        std::deque<std::vector<uint8_t>> batch;
+        {
+            std::lock_guard<std::mutex> lk(audio_q_mtx_);
+            batch.swap(pending_pcm_);
+        }
+        std::lock_guard<std::mutex> ioLk(child_io_mtx_);
+        if (!child_stdin_w_) return;
+        for (const auto& chunk : batch) {
+            if (!sendIpcFrame(child_stdin_w_, kIpcAudio, chunk.data(), static_cast<uint32_t>(chunk.size()))) break;
+        }
+    }
+
+    void pushMicAudio(const int16_t* samples, size_t count) {
+        if (!samples || count == 0) return;
+        const size_t bytes = count * sizeof(int16_t);
+        if (child_ready_.load(std::memory_order_relaxed)) {
+            flushPendingAudioToWorker();
+            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
+            if (child_stdin_w_) {
+                sendIpcFrame(child_stdin_w_, kIpcAudio, samples, static_cast<uint32_t>(bytes));
+            }
+            return;
+        }
+        // Worker still warming up (~250-450ms cold start) -> buffer PCM so ZERO first syllables are clipped!
+        std::lock_guard<std::mutex> lk(audio_q_mtx_);
+        if (pending_pcm_.size() < 40) { // Cap at 4s buffer
+            std::vector<uint8_t> buf(bytes);
+            memcpy(buf.data(), samples, bytes);
+            pending_pcm_.push_back(std::move(buf));
+        }
+    }
+
+    // Main host control loop (automatically uses 0 MB Idle Sherpa-ONNX if voice\ exists, else SAPI 5.4 fallback!)
     void workerLoop() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        rebuildAppAndFileCatalogs();
 
+        // Check if Sherpa-ONNX DLL + Zipformer model exist in voice\ (zero DLLs loaded in main .exe!)
+        bool useSherpa = discoverSherpaModelFiles().valid();
+
+        // Lazy SAPI fallback handles (only initialized if voice\ Sherpa-ONNX isn't present)
         ISpRecognizer* reco = nullptr;
         ISpRecoContext* ctx = nullptr;
         ISpRecoGrammar* gramCore = nullptr;
@@ -1489,31 +2322,27 @@ private:
         LANGID langId = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
         HANDLE hSapiEvt = nullptr;
         std::wstring initErr;
+        bool sapiOk = false;
 
-        bool sapiOk = initSapiOnWorker(reco, ctx, gramCore, gramFiles, gramScreen, langId, hSapiEvt, initErr);
-        if (sapiOk) {
-            rebuildAppAndFileCatalogs();
-            buildStaticCoreAndAppsGrammar(gramCore);
-            buildStaticFilesGrammar(gramFiles);
-        }
-        {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            sapi_ready_ = sapiOk;
-            sapi_error_ = initErr;
+        if (!useSherpa) {
+            sapiOk = initSapiOnWorker(reco, ctx, gramCore, gramFiles, gramScreen, langId, hSapiEvt, initErr);
+            if (sapiOk) {
+                buildStaticCoreAndAppsGrammar(gramCore);
+                buildStaticFilesGrammar(gramFiles);
+            }
         }
 
         bool sessionActive = false;
+        ULONGLONG lastReleaseTick = 0;
         std::vector<ScreenTargetGroup> curScreenGroups;
         std::array<uint8_t, THUMB_PIXELS> lastThumb{};
         HWND lastScannedHwnd = nullptr;
         std::wstring lastScannedTitle;
 
-        // Disambiguation state (when 2+ identical targets exist on screen)
         bool disambigActive = false;
         ActionKind disambigKind = ActionKind::ScreenClick;
         std::vector<ScreenHit> disambigHits;
 
-        // Event-driven settle & auto re-OCR watcher while Ctrl remains held
         bool watchScreenRefresh = false;
         bool sawChangeWaitingSettle = false;
         ULONGLONG watchStartTick = 0;
@@ -1521,8 +2350,170 @@ private:
         ULONGLONG changeDetectedTick = 0;
         std::array<uint8_t, THUMB_PIXELS> settleThumb{};
 
-        auto performScreenScanAndCommit = [&](const wchar_t* pillPrefix) {
-            if (!cfg_ || !sapiOk) return;
+        auto triggerActionResult = [&](bool didScreenAction) {
+            if (didScreenAction && hold_active_.load(std::memory_order_relaxed)) {
+                watchScreenRefresh = true;
+                sawChangeWaitingSettle = false;
+                watchStartTick = GetTickCount64();
+                lastPollTick = watchStartTick;
+            }
+        };
+
+        auto performScreenHit = [&](size_t idx, ActionKind kind) {
+            if (idx >= curScreenGroups.size()) return;
+            const auto& grp = curScreenGroups[idx];
+            if (grp.hits.size() == 1 || (cfg_ && !cfg_->voice_show_badges)) {
+                size_t bestIdx = 0;
+                if (grp.hits.size() > 1) {
+                    POINT mp{};
+                    GetCursorPos(&mp);
+                    double bestD = 1e18;
+                    for (size_t hi = 0; hi < grp.hits.size(); ++hi) {
+                        double dx = ((grp.hits[hi].rc.left + grp.hits[hi].rc.right) * 0.5) - mp.x;
+                        double dy = ((grp.hits[hi].rc.top + grp.hits[hi].rc.bottom) * 0.5) - mp.y;
+                        double d = dx * dx + dy * dy;
+                        if (d < bestD) { bestD = d; bestIdx = hi; }
+                    }
+                }
+                executeHitClick(grp.hits[bestIdx], kind);
+                overlay_.postPill(host_hwnd_, ui_msg_, L"Clicked: " + grp.display_label, true, false);
+                triggerActionResult(true);
+            } else if (grp.hits.size() > 1) {
+                disambigActive = true;
+                disambigKind = kind;
+                disambigHits = grp.hits;
+                overlay_.postBadges(host_hwnd_, ui_msg_, disambigHits, true);
+                if (!useSherpa && sapiOk) updateDynamicScreenGrammar(gramScreen, curScreenGroups, false, true);
+                overlay_.postPill(host_hwnd_, ui_msg_,
+                    L"Say 1-" + std::to_wstring(std::min<size_t>(disambigHits.size(), 9)) +
+                    L" for \"" + grp.display_label + L"\"", true, true);
+            }
+        };
+
+        auto dispatchSherpaTranscript = [&](const std::wstring& rawText) {
+            std::wstring norm = normalizeTranscriptText(rawText);
+            if (norm.empty()) return;
+
+            // 1. Disambiguation number selection ("one".."nine" or "cancel")
+            if (disambigActive) {
+                if (norm == L"cancel" || norm == L"stop") {
+                    disambigActive = false;
+                    disambigHits.clear();
+                    overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Listening...", true, true);
+                    return;
+                }
+                int numIdx = parseSpokenDigit1To9(norm);
+                if (numIdx >= 0 && static_cast<size_t>(numIdx) < disambigHits.size()) {
+                    ScreenHit chosen = disambigHits[static_cast<size_t>(numIdx)];
+                    ActionKind chosenKind = disambigKind;
+                    disambigActive = false;
+                    disambigHits.clear();
+                    overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
+                    executeHitClick(chosen, chosenKind);
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Clicked: " + chosen.display_label, true, false);
+                    triggerActionResult(true);
+                }
+                return;
+            }
+
+            // 2. Indexed Files — STRICTLY ONLY when user says "open file <name>"
+            if (norm.rfind(L"open file ", 0) == 0) {
+                std::wstring fname = AppConfig::trim(norm.substr(10));
+                std::wstring disp, path;
+                {
+                    std::lock_guard<std::mutex> lk(catalog_mtx_);
+                    int fIdx = matchBestCatalogEntry(file_catalog_, fname, 420);
+                    if (fIdx >= 0) {
+                        disp = file_catalog_[static_cast<size_t>(fIdx)].display;
+                        path = file_catalog_[static_cast<size_t>(fIdx)].path_or_action;
+                    }
+                }
+                if (!path.empty()) {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Opening file: " + disp, true, false);
+                    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    triggerActionResult(true);
+                } else {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"File not found: " + fname, true, true);
+                }
+                return;
+            }
+
+            // 3. Built-in QuickPalette & System Power Commands
+            struct CoreMap { const wchar_t* phrase; uint32_t id; };
+            static const CoreMap kCores[] = {
+                { L"open palette", 1 }, { L"show palette", 1 }, { L"close palette", 2 }, { L"hide palette", 2 },
+                { L"open clipboard", 3 }, { L"show clipboard", 3 }, { L"open file search", 4 }, { L"find files", 4 },
+                { L"ask ai", 5 }, { L"open ai", 5 }, { L"open settings", 6 },
+                { L"lock computer", 7 }, { L"sleep computer", 8 }, { L"hibernate computer", 9 },
+                { L"refresh index", 10 }, { L"power plan balanced", 11 },
+                { L"power plan high performance", 12 }, { L"power plan power saver", 13 }
+            };
+            for (const auto& c : kCores) {
+                if (norm == c.phrase) {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Command: " + norm, true, false);
+                    if (host_hwnd_) PostMessageW(host_hwnd_, exec_msg_, static_cast<WPARAM>(ActionKind::CoreCmd), static_cast<LPARAM>(c.id));
+                    triggerActionResult(c.id != 7 && c.id != 8 && c.id != 9);
+                    return;
+                }
+            }
+
+            // 4. Explicit screen click verbs ("double click", "right click", "click")
+            if (norm.rfind(L"double click ", 0) == 0) {
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(13)), 420);
+                if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenDoubleClick);
+                return;
+            }
+            if (norm.rfind(L"right click ", 0) == 0) {
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(12)), 420);
+                if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenRightClick);
+                return;
+            }
+            if (norm.rfind(L"click ", 0) == 0) {
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(6)), 400);
+                if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenClick);
+                return;
+            }
+
+            // 5. "open <target>" (checks live screen first, then installed apps) / "launch <app>"
+            if (norm.rfind(L"open ", 0) == 0 || norm.rfind(L"launch ", 0) == 0) {
+                bool isOpen = (norm.rfind(L"open ", 0) == 0);
+                std::wstring tgt = AppConfig::trim(norm.substr(isOpen ? 5 : 7));
+                if (isOpen) {
+                    int sIdx = matchBestScreenGroup(curScreenGroups, tgt, 520);
+                    if (sIdx >= 0) {
+                        performScreenHit(static_cast<size_t>(sIdx), ActionKind::ScreenOpen);
+                        return;
+                    }
+                }
+                std::wstring disp, act;
+                {
+                    std::lock_guard<std::mutex> lk(catalog_mtx_);
+                    int aIdx = matchBestCatalogEntry(app_catalog_, tgt, 460);
+                    if (aIdx >= 0) {
+                        disp = app_catalog_[static_cast<size_t>(aIdx)].display;
+                        act = app_catalog_[static_cast<size_t>(aIdx)].path_or_action;
+                    }
+                }
+                if (!act.empty()) {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Opening: " + disp, true, false);
+                    ShellUtils::launchActionString(act);
+                    triggerActionResult(true);
+                }
+                return;
+            }
+
+            // 6. Immediate bare-word screen click ("<text>" directly without saying "click"!)
+            if (!cfg_ || cfg_->voice_bare_click) {
+                int sIdx = matchBestScreenGroup(curScreenGroups, norm, 520);
+                if (sIdx >= 0) {
+                    performScreenHit(static_cast<size_t>(sIdx), ActionKind::ScreenClick);
+                }
+            }
+        };
+
+        auto performScreenScanAndCommit = [&](const wchar_t* pillPrefix, bool pushHotwords) {
+            if (!cfg_) return;
             overlay_.postPill(host_hwnd_, ui_msg_, pillPrefix, true, false);
             HWND fg = GetForegroundWindow();
             runHybridScreenScan(fg, cfg_->voice_ocr_enabled, cancel_scan_flag_,
@@ -1534,7 +2525,17 @@ private:
             disambigActive = false;
             disambigHits.clear();
             overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
-            updateDynamicScreenGrammar(gramScreen, curScreenGroups, cfg_->voice_bare_click, false);
+
+            if (useSherpa) {
+                if (pushHotwords && child_alive_.load(std::memory_order_relaxed)) {
+                    std::string hw = buildHotwordsPayload(curScreenGroups);
+                    std::lock_guard<std::mutex> ioLk(child_io_mtx_);
+                    if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcHotwords, hw.data(), static_cast<uint32_t>(hw.size()));
+                }
+            } else if (sapiOk) {
+                updateDynamicScreenGrammar(gramScreen, curScreenGroups, cfg_->voice_bare_click, false);
+            }
+
             std::wstring readyMsg = curScreenGroups.empty()
                 ? L"Listening..."
                 : (L"Listening (" + std::to_wstring(curScreenGroups.size()) + L" targets)");
@@ -1542,17 +2543,21 @@ private:
         };
 
         while (true) {
-            HANDLE waits[3];
+            HANDLE waits[4];
             DWORD nWaits = 0;
             waits[nWaits++] = h_stop_evt_;
             waits[nWaits++] = h_cmd_evt_;
-            if (sapiOk && hSapiEvt) waits[nWaits++] = hSapiEvt;
+            if (h_transcript_evt_) waits[nWaits++] = h_transcript_evt_;
+            if (!useSherpa && sapiOk && hSapiEvt) waits[nWaits++] = hSapiEvt;
 
-            DWORD waitMs = (sessionActive && watchScreenRefresh) ? 140 : INFINITE;
+            DWORD waitMs = INFINITE;
+            if (sessionActive && watchScreenRefresh) waitMs = 140;
+            else if (useSherpa && !sessionActive && child_alive_.load(std::memory_order_relaxed)) waitMs = 1000;
+
             DWORD wr = WaitForMultipleObjects(nWaits, waits, FALSE, waitMs);
-            if (wr == WAIT_OBJECT_0) break; // Shutdown
+            if (wr == WAIT_OBJECT_0) break;
 
-            // 1. Handle host control commands (BeginHold / EndHold / Reload)
+            // 1. Host control commands (BeginHold / EndHold / Reload)
             if (wr == WAIT_OBJECT_0 + 1) {
                 int cmd = 0;
                 {
@@ -1561,39 +2566,97 @@ private:
                     pending_cmd_ = 0;
                     ResetEvent(h_cmd_evt_);
                 }
-                if (cmd == kCmdReload && sapiOk) {
+                if (cmd == kCmdReload) {
                     rebuildAppAndFileCatalogs();
-                    buildStaticCoreAndAppsGrammar(gramCore);
-                    buildStaticFilesGrammar(gramFiles);
-                } else if (cmd == kCmdBeginHold) {
-                    if (!sapiOk) {
-                        overlay_.postPill(host_hwnd_, ui_msg_, initErr.empty() ? L"Voice unavailable" : initErr, true, false);
-                        continue;
+                    bool nowSherpa = discoverSherpaModelFiles().valid();
+                    if (nowSherpa != useSherpa) {
+                        useSherpa = nowSherpa;
+                        if (!useSherpa && !sapiOk) {
+                            sapiOk = initSapiOnWorker(reco, ctx, gramCore, gramFiles, gramScreen, langId, hSapiEvt, initErr);
+                        }
                     }
+                    if (!useSherpa && sapiOk) {
+                        buildStaticCoreAndAppsGrammar(gramCore);
+                        buildStaticFilesGrammar(gramFiles);
+                    }
+                } else if (cmd == kCmdBeginHold) {
                     sessionActive = true;
                     watchScreenRefresh = false;
                     sawChangeWaitingSettle = false;
                     disambigActive = false;
                     disambigHits.clear();
                     cancel_scan_flag_.store(false, std::memory_order_relaxed);
+                    lastReleaseTick = 0;
 
-                    // Start SAPI recognizer immediately so voice commands are active with zero dead time
-                    reco->SetRecoState(SPRST_ACTIVE);
-
-                    // Scan foreground window (Hybrid UIA + Offline OCR) & hot-commit dynamic Screen grammar
-                    performScreenScanAndCommit(L"Scanning screen...");
+                    if (useSherpa) {
+                        // Start 16 kHz mic capture IMMEDIATELY so zero first syllables are lost while worker spawns!
+                        {
+                            std::lock_guard<std::mutex> lk(audio_q_mtx_);
+                            pending_pcm_.clear();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(transcript_mtx_);
+                            transcript_q_.clear();
+                        }
+                        mic_.start([this](const int16_t* s, size_t n) { pushMicAudio(s, n); });
+                        if (ensureSherpaWorkerRunning()) {
+                            performScreenScanAndCommit(L"Scanning screen...", false);
+                            std::string hw = buildHotwordsPayload(curScreenGroups);
+                            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
+                            if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcBegin, hw.data(), static_cast<uint32_t>(hw.size()));
+                            flushPendingAudioToWorker();
+                        } else {
+                            mic_.stop();
+                            overlay_.postPill(host_hwnd_, ui_msg_, L"Voice worker failed to start", true, false);
+                        }
+                    } else {
+                        if (!sapiOk) {
+                            overlay_.postPill(host_hwnd_, ui_msg_, initErr.empty() ? L"Voice unavailable" : initErr, true, false);
+                            continue;
+                        }
+                        reco->SetRecoState(SPRST_ACTIVE);
+                        performScreenScanAndCommit(L"Scanning screen...", false);
+                    }
                 } else if (cmd == kCmdEndHold) {
                     sessionActive = false;
                     watchScreenRefresh = false;
                     sawChangeWaitingSettle = false;
-                    disambigActive = false;
-                    disambigHits.clear();
                     cancel_scan_flag_.store(true, std::memory_order_relaxed);
 
-                    if (sapiOk && reco) {
+                    if (useSherpa) {
+                        mic_.stop();
+                        flushPendingAudioToWorker();
+                        {
+                            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
+                            if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcEnd, nullptr, 0);
+                        }
+                        // Briefly wait (up to 350ms) for tail flush final utterance so single Hold-Speak-Release clicks execute!
+                        ULONGLONG waitEnd = GetTickCount64() + 350ULL;
+                        while (GetTickCount64() < waitEnd && child_alive_.load(std::memory_order_relaxed)) {
+                            std::pair<bool, std::wstring> item;
+                            bool gotFinal = false;
+                            {
+                                std::lock_guard<std::mutex> lk(transcript_mtx_);
+                                while (!transcript_q_.empty()) {
+                                    item = std::move(transcript_q_.front());
+                                    transcript_q_.pop_front();
+                                    if (item.first) { gotFinal = true; break; }
+                                }
+                            }
+                            if (gotFinal) {
+                                dispatchSherpaTranscript(item.second);
+                                break;
+                            }
+                            Sleep(15);
+                        }
+                        lastReleaseTick = GetTickCount64();
+                    } else if (sapiOk && reco) {
                         reco->SetRecoState(SPRST_INACTIVE);
                         clearDynamicScreenGrammar(gramScreen);
                     }
+
+                    disambigActive = false;
+                    disambigHits.clear();
                     curScreenGroups.clear();
                     curScreenGroups.shrink_to_fit();
                     overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
@@ -1601,120 +2664,68 @@ private:
                 }
             }
 
-            // 2. Handle SAPI speech recognition events while Ctrl is held
-            if (sapiOk && hSapiEvt && (wr == WAIT_OBJECT_0 + 2 || sessionActive)) {
+            // 2a. Handle live Sherpa-ONNX partial & final transcripts while Ctrl is held
+            if (useSherpa && sessionActive && hold_active_.load(std::memory_order_relaxed)) {
+                std::deque<std::pair<bool, std::wstring>> items;
+                {
+                    std::lock_guard<std::mutex> lk(transcript_mtx_);
+                    items.swap(transcript_q_);
+                    if (h_transcript_evt_) ResetEvent(h_transcript_evt_);
+                }
+                for (const auto& [isFinal, txt] : items) {
+                    if (isFinal) {
+                        dispatchSherpaTranscript(txt);
+                    } else if (!txt.empty() && !disambigActive) {
+                        overlay_.postPill(host_hwnd_, ui_msg_, L"\"" + txt + L"\"", true, true);
+                    }
+                }
+            }
+
+            // 2b. Handle SAPI fallback recognition events when Sherpa-ONNX isn't installed
+            if (!useSherpa && sapiOk && hSapiEvt && sessionActive) {
                 SPEVENT ev{};
                 while (ctx && ctx->GetEvents(1, &ev, nullptr) == S_OK) {
-                    if (ev.eEventId == SPEI_RECOGNITION && ev.lParam && sessionActive && hold_active_.load(std::memory_order_relaxed)) {
+                    if (ev.eEventId == SPEI_RECOGNITION && ev.lParam && hold_active_.load(std::memory_order_relaxed)) {
                         ISpRecoResult* res = reinterpret_cast<ISpRecoResult*>(ev.lParam);
                         SPPHRASE* phrase = nullptr;
                         if (SUCCEEDED(res->GetPhrase(&phrase)) && phrase) {
                             float conf = phrase->Rule.SREngineConfidence;
                             float minConf = cfg_ ? std::clamp(cfg_->voice_min_confidence, 30, 95) / 100.0f : 0.62f;
-
                             if (phrase->pProperties) {
                                 uint32_t propId = phrase->pProperties->ulId;
                                 ActionKind kind = unpackKind(propId);
                                 uint32_t idx = unpackIndex(propId);
-
-                                // Extra confidence guard for destructive power actions
-                                float reqConf = minConf;
-                                if (kind == ActionKind::CoreCmd && (idx == 7 || idx == 8 || idx == 9)) {
-                                    reqConf = std::max(reqConf, 0.80f);
-                                }
-
+                                float reqConf = (kind == ActionKind::CoreCmd && (idx == 7 || idx == 8 || idx == 9)) ? std::max(minConf, 0.80f) : minConf;
                                 if (conf >= reqConf || phrase->Rule.Confidence == SP_HIGH_CONFIDENCE) {
-                                    bool didScreenAction = false;
-
                                     if (kind == ActionKind::DisambigCancel && disambigActive) {
-                                        disambigActive = false;
-                                        disambigHits.clear();
+                                        disambigActive = false; disambigHits.clear();
                                         overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
                                         updateDynamicScreenGrammar(gramScreen, curScreenGroups, cfg_->voice_bare_click, false);
                                         overlay_.postPill(host_hwnd_, ui_msg_, L"Listening...", true, true);
                                     } else if (kind == ActionKind::DisambigChoice && disambigActive && idx < disambigHits.size()) {
                                         ScreenHit chosen = disambigHits[idx];
-                                        ActionKind chosenKind = disambigKind;
-                                        disambigActive = false;
-                                        disambigHits.clear();
+                                        ActionKind ck = disambigKind;
+                                        disambigActive = false; disambigHits.clear();
                                         overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
                                         updateDynamicScreenGrammar(gramScreen, curScreenGroups, cfg_->voice_bare_click, false);
-
-                                        executeHitClick(chosen, chosenKind);
+                                        executeHitClick(chosen, ck);
                                         overlay_.postPill(host_hwnd_, ui_msg_, L"Clicked: " + chosen.display_label, true, false);
-                                        didScreenAction = true;
-                                    } else if ((kind == ActionKind::ScreenClick || kind == ActionKind::ScreenOpen ||
-                                                kind == ActionKind::ScreenDoubleClick || kind == ActionKind::ScreenRightClick) &&
-                                               idx < curScreenGroups.size()) {
-                                        const auto& grp = curScreenGroups[idx];
-                                        if (grp.hits.size() == 1 || (cfg_ && !cfg_->voice_show_badges)) {
-                                            // Single match (or badges disabled -> pick nearest to cursor)
-                                            size_t bestIdx = 0;
-                                            if (grp.hits.size() > 1) {
-                                                POINT mp{};
-                                                GetCursorPos(&mp);
-                                                double bestD = 1e18;
-                                                for (size_t hi = 0; hi < grp.hits.size(); ++hi) {
-                                                    double dx = ((grp.hits[hi].rc.left + grp.hits[hi].rc.right) * 0.5) - mp.x;
-                                                    double dy = ((grp.hits[hi].rc.top + grp.hits[hi].rc.bottom) * 0.5) - mp.y;
-                                                    double d = dx * dx + dy * dy;
-                                                    if (d < bestD) { bestD = d; bestIdx = hi; }
-                                                }
-                                            }
-                                            executeHitClick(grp.hits[bestIdx], kind);
-                                            overlay_.postPill(host_hwnd_, ui_msg_, L"Clicked: " + grp.display_label, true, false);
-                                            didScreenAction = true;
-                                        } else if (grp.hits.size() > 1) {
-                                            // Show crisp numbered badges 1..9 & switch dynamic grammar to number selection!
-                                            disambigActive = true;
-                                            disambigKind = kind;
-                                            disambigHits = grp.hits;
-                                            overlay_.postBadges(host_hwnd_, ui_msg_, disambigHits, true);
-                                            updateDynamicScreenGrammar(gramScreen, curScreenGroups, false, true);
-                                            overlay_.postPill(host_hwnd_, ui_msg_,
-                                                L"Say 1-" + std::to_wstring(std::min<size_t>(disambigHits.size(), 9)) +
-                                                L" for \"" + grp.display_label + L"\"", true, true);
-                                        }
+                                        triggerActionResult(true);
+                                    } else if (kind == ActionKind::ScreenClick || kind == ActionKind::ScreenOpen ||
+                                               kind == ActionKind::ScreenDoubleClick || kind == ActionKind::ScreenRightClick) {
+                                        performScreenHit(idx, kind);
                                     } else if (kind == ActionKind::CoreCmd) {
                                         overlay_.postPill(host_hwnd_, ui_msg_, L"Command executed", true, false);
                                         if (host_hwnd_) PostMessageW(host_hwnd_, exec_msg_, static_cast<WPARAM>(ActionKind::CoreCmd), static_cast<LPARAM>(idx));
-                                        didScreenAction = (idx != 7 && idx != 8 && idx != 9);
+                                        triggerActionResult(idx != 7 && idx != 8 && idx != 9);
                                     } else if (kind == ActionKind::AppLaunch) {
                                         std::wstring disp, act;
-                                        {
-                                            std::lock_guard<std::mutex> lk(catalog_mtx_);
-                                            if (idx < app_catalog_.size()) {
-                                                disp = app_catalog_[idx].display;
-                                                act = app_catalog_[idx].path_or_action;
-                                            }
-                                        }
-                                        if (!act.empty()) {
-                                            overlay_.postPill(host_hwnd_, ui_msg_, L"Opening: " + disp, true, false);
-                                            ShellUtils::launchActionString(act);
-                                            didScreenAction = true;
-                                        }
+                                        { std::lock_guard<std::mutex> lk(catalog_mtx_); if (idx < app_catalog_.size()) { disp = app_catalog_[idx].display; act = app_catalog_[idx].path_or_action; } }
+                                        if (!act.empty()) { overlay_.postPill(host_hwnd_, ui_msg_, L"Opening: " + disp, true, false); ShellUtils::launchActionString(act); triggerActionResult(true); }
                                     } else if (kind == ActionKind::FileLaunch) {
                                         std::wstring disp, path;
-                                        {
-                                            std::lock_guard<std::mutex> lk(catalog_mtx_);
-                                            if (idx < file_catalog_.size()) {
-                                                disp = file_catalog_[idx].display;
-                                                path = file_catalog_[idx].path_or_action;
-                                            }
-                                        }
-                                        if (!path.empty()) {
-                                            overlay_.postPill(host_hwnd_, ui_msg_, L"Opening file: " + disp, true, false);
-                                            ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                                            didScreenAction = true;
-                                        }
-                                    }
-
-                                    // If user is STILL holding Ctrl after the action, watch for screen/window refresh -> auto re-OCR!
-                                    if (didScreenAction && hold_active_.load(std::memory_order_relaxed)) {
-                                        watchScreenRefresh = true;
-                                        sawChangeWaitingSettle = false;
-                                        watchStartTick = GetTickCount64();
-                                        lastPollTick = watchStartTick;
+                                        { std::lock_guard<std::mutex> lk(catalog_mtx_); if (idx < file_catalog_.size()) { disp = file_catalog_[idx].display; path = file_catalog_[idx].path_or_action; } }
+                                        if (!path.empty()) { overlay_.postPill(host_hwnd_, ui_msg_, L"Opening file: " + disp, true, false); ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); triggerActionResult(true); }
                                     }
                                 }
                             }
@@ -1731,7 +2742,6 @@ private:
             if (sessionActive && watchScreenRefresh && !disambigActive && hold_active_.load(std::memory_order_relaxed)) {
                 ULONGLONG now = GetTickCount64();
                 if ((now - watchStartTick) > 3500ULL) {
-                    // Timeout watching; screen didn't change further -> stay ready & listening
                     watchScreenRefresh = false;
                     sawChangeWaitingSettle = false;
                     overlay_.postPill(host_hwnd_, ui_msg_,
@@ -1739,11 +2749,10 @@ private:
                 } else if ((now - watchStartTick) >= 240ULL && (now - lastPollTick) >= 150ULL) {
                     lastPollTick = now;
                     HWND curFg = GetForegroundWindow();
-                    CaptureFrame probe = captureActiveSurface(curFg, false); // Tiny ~2KB thumbnail only!
+                    CaptureFrame probe = captureActiveSurface(curFg, false);
                     if (probe.valid) {
                         bool winChanged = (probe.target_hwnd != lastScannedHwnd || probe.window_title != lastScannedTitle);
                         float diffFromPrev = computeThumbDiff(probe.thumb, lastThumb);
-
                         if (!sawChangeWaitingSettle) {
                             if (winChanged || diffFromPrev >= 4.5f) {
                                 sawChangeWaitingSettle = true;
@@ -1754,21 +2763,30 @@ private:
                         } else {
                             float settleDiff = computeThumbDiff(probe.thumb, settleThumb);
                             if (settleDiff >= 2.2f) {
-                                // Still animating/loading; update settle snapshot
                                 settleThumb = probe.thumb;
                                 changeDetectedTick = now;
                             } else if ((now - changeDetectedTick) >= 140ULL) {
-                                // Screen settled -> run ONE fresh Hybrid UIA + Offline OCR scan & hot-swap Grammar 3!
                                 watchScreenRefresh = false;
                                 sawChangeWaitingSettle = false;
-                                performScreenScanAndCommit(L"Re-scanning screen...");
+                                performScreenScanAndCommit(L"Re-scanning screen...", true);
                             }
                         }
                     }
                 }
             }
+
+            // 4. 0 MB Idle Auto-Unload: shut down Sherpa-ONNX worker process cleanly after idle timeout!
+            if (useSherpa && !sessionActive && child_alive_.load(std::memory_order_relaxed) && lastReleaseTick > 0) {
+                ULONGLONG idleLimitMs = static_cast<ULONGLONG>(cfg_ ? std::clamp(cfg_->voice_worker_idle_sec, 15, 300) : 60) * 1000ULL;
+                if ((GetTickCount64() - lastReleaseTick) >= idleLimitMs) {
+                    shutdownSherpaWorker();
+                    lastReleaseTick = 0;
+                }
+            }
         }
 
+        mic_.stop();
+        shutdownSherpaWorker();
         if (reco) reco->SetRecoState(SPRST_INACTIVE);
         if (gramScreen) gramScreen->Release();
         if (gramFiles) gramFiles->Release();
@@ -1795,10 +2813,6 @@ private:
     std::vector<IndexedEntry> app_catalog_;
     std::vector<IndexedEntry> file_catalog_;
 
-    std::mutex state_mtx_;
-    bool sapi_ready_ = false;
-    std::wstring sapi_error_;
-
     std::atomic<bool> hold_active_{ false };
     std::atomic<bool> cancel_scan_flag_{ false };
 
@@ -1817,6 +2831,7 @@ public:
         overlay_.create(hInst, cfg_);
         h_stop_evt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         h_cmd_evt_  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        h_transcript_evt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         worker_ = std::thread([this]() { workerLoop(); });
     }
 
@@ -1827,6 +2842,7 @@ public:
         if (worker_.joinable()) worker_.join();
         if (h_stop_evt_) { CloseHandle(h_stop_evt_); h_stop_evt_ = nullptr; }
         if (h_cmd_evt_) { CloseHandle(h_cmd_evt_); h_cmd_evt_ = nullptr; }
+        if (h_transcript_evt_) { CloseHandle(h_transcript_evt_); h_transcript_evt_ = nullptr; }
         overlay_.destroy();
     }
 
@@ -1871,9 +2887,7 @@ public:
         case 8: {
             using FnSuspend = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
             if (HMODULE mod = LoadLibraryW(L"powrprof.dll")) {
-                if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(mod, "SetSuspendState"))) {
-                    fn(FALSE, FALSE, FALSE);
-                }
+                if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(mod, "SetSuspendState"))) fn(FALSE, FALSE, FALSE);
             }
             break;
         }
@@ -1881,9 +2895,7 @@ public:
             using FnSuspend = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
             bool ok = false;
             if (HMODULE mod = LoadLibraryW(L"powrprof.dll")) {
-                if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(mod, "SetSuspendState"))) {
-                    ok = fn(TRUE, FALSE, FALSE) != FALSE;
-                }
+                if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(mod, "SetSuspendState"))) ok = fn(TRUE, FALSE, FALSE) != FALSE;
             }
             if (!ok) ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/h", nullptr, SW_HIDE);
             break;

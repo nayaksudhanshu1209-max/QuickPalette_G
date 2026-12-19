@@ -85,6 +85,8 @@ struct AppConfig {
     bool ai_auto_failover = true;
     std::wstring ai_thinking_level = L"low";
     bool ai_show_thinking = false;
+    bool ai_web_search = false; // Groq browser_search (gpt-oss) & Gemini Native Google Search
+    bool ai_code_exec = false;  // Groq code_interpreter (gpt-oss)
     std::vector<AiProviderProfile> ai_providers;
     int ai_input_pos = 1;
     int chat_style = 0;
@@ -99,13 +101,14 @@ struct AppConfig {
     int clipboard_max_items = 30;
     bool clipboard_persist = true;
 
-    // [Voice] — Offline SAPI 5.4 + Hybrid UIA & Windows.Media.Ocr
+    // [Voice] — Offline Sherpa-ONNX (0 MB idle worker) + SAPI 5.4 fallback + Hybrid UIA & Windows.Media.Ocr
     bool voice_enabled = true;
     int voice_ctrl_hold_ms = 300;
     bool voice_bare_click = true;
     bool voice_ocr_enabled = true;
     bool voice_show_badges = true;
     int voice_min_confidence = 62;
+    int voice_worker_idle_sec = 60; // Worker auto-exits after N idle seconds -> 0 MB RAM
 
     // [Appearance] — Surface, Geometry & Typography
     int win_width = 680;
@@ -539,6 +542,8 @@ struct AppConfig {
         ai_auto_failover = true;
         ai_thinking_level = L"low";
         ai_show_thinking = false;
+        ai_web_search = false;
+        ai_code_exec = false;
         ai_providers.clear();
         ai_input_pos = 1;
         chat_style = 0;
@@ -558,6 +563,7 @@ struct AppConfig {
         voice_ocr_enabled = true;
         voice_show_badges = true;
         voice_min_confidence = 62;
+        voice_worker_idle_sec = 60;
 
         win_width = 680;
         header_height = 56;
@@ -693,6 +699,8 @@ struct AppConfig {
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
                 else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
                 else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
+                else if (key == L"web_search" || key == L"groq_browser_search") ai_web_search = parseBool(val);
+                else if (key == L"code_exec" || key == L"groq_code_exec") ai_code_exec = parseBool(val);
                 else if (key == L"groq_reasoning_format" && !val.empty()) ai_show_thinking = (val == L"parsed");
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
@@ -744,6 +752,7 @@ struct AppConfig {
                 else if (key == L"ocr_enabled") voice_ocr_enabled = parseBool(val);
                 else if (key == L"show_badges") voice_show_badges = parseBool(val);
                 else if (key == L"min_confidence") voice_min_confidence = std::clamp(_wtoi(val.c_str()), 30, 95);
+                else if (key == L"worker_idle_sec") voice_worker_idle_sec = std::clamp(_wtoi(val.c_str()), 15, 300);
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
@@ -921,6 +930,8 @@ struct AppConfig {
         f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
         f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
         f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
+        f << "web_search=" << bStr(ai_web_search) << "\n";
+        f << "code_exec=" << bStr(ai_code_exec) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -959,7 +970,8 @@ struct AppConfig {
         f << "bare_click=" << bStr(voice_bare_click) << "\n";
         f << "ocr_enabled=" << bStr(voice_ocr_enabled) << "\n";
         f << "show_badges=" << bStr(voice_show_badges) << "\n";
-        f << "min_confidence=" << voice_min_confidence << "\n\n";
+        f << "min_confidence=" << voice_min_confidence << "\n";
+        f << "worker_idle_sec=" << voice_worker_idle_sec << "\n\n";
 
         f << "[Appearance]\n";
         f << "width=" << win_width << "\n";
@@ -1120,6 +1132,17 @@ namespace AiModels {
 
     inline bool isGemmaModel(const std::wstring& model) {
         return lowerCopy(model).rfind(L"gemma-", 0) == 0;
+    }
+
+    inline bool isGroqToolModel(const std::wstring& baseUrl, const std::wstring& model) {
+        std::wstring lu = lowerCopy(baseUrl);
+        std::wstring lm = lowerCopy(model);
+        return (lu.find(L"groq.com") != std::wstring::npos && lm.find(L"gpt-oss") != std::wstring::npos);
+    }
+
+    inline bool supportsWebSearch(int format, const std::wstring& baseUrl, const std::wstring& model) {
+        if (format == 1) return !model.empty() && !isGemmaModel(model);
+        return isGroqToolModel(baseUrl, model);
     }
 
     inline bool isVisionModel(int format, const std::wstring& model) {

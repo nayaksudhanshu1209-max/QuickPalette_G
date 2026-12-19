@@ -246,17 +246,18 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 }
             }
 
-            // 3b. Push-to-Talk Hold-Ctrl Voice Mode (zero conflict with Ctrl+C/V/Space/Scroll)
-            bool isCtrlKey = (vk == VK_LCONTROL || vk == VK_RCONTROL);
-            if (isCtrlKey) {
+            // 3b. Push-to-Talk Hold Right-Ctrl Voice Mode (Left Ctrl is completely untouched)
+            bool isRightCtrlKey = (vk == VK_RCONTROL);
+            bool leftCtrlDown = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+            if (isRightCtrlKey) {
                 if (isDown) {
                     if (g_ctrlHoldActive && vk == g_ctrlVk) {
-                        return 1; // Swallow Ctrl key-repeats while voice mode is active so clicks stay unmodified!
+                        return 1; // Swallow Right-Ctrl key-repeats while voice mode is active so clicks stay unmodified!
                     }
-                    if (!g_ctrlDown && g_config.voice_enabled && !altDown && !shiftDown && !winHeld) {
+                    if (!g_ctrlDown && g_config.voice_enabled && !leftCtrlDown && !altDown && !shiftDown && !winHeld) {
                         g_ctrlDown = true;
                         g_ctrlChorded = false;
-                        g_ctrlVk = vk;
+                        g_ctrlVk = VK_RCONTROL;
                         if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_DOWN, 0, 0);
                     }
                 } else if (isUp && g_ctrlDown && vk == g_ctrlVk) {
@@ -271,7 +272,7 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (g_ctrlDown && isDown) {
-                // Any Ctrl+<other key> chord immediately cancels pending voice hold (keeps Ctrl+C/V/Space 100% normal)
+                // Any Right-Ctrl+<other key> chord immediately cancels pending voice hold
                 if (!g_ctrlHoldActive && !g_ctrlChorded) {
                     g_ctrlChorded = true;
                     if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_VOICE_CTRL_CANCEL, 0, 0);
@@ -584,6 +585,11 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    // Self-spawning 0 MB idle offline Sherpa-ONNX STT worker mode (exits cleanly after idle timeout)
+    if (cmdLine && wcsstr(cmdLine, L"--voice-worker") != nullptr) {
+        return VoiceCommandEngine::runVoiceWorkerProcess();
+    }
+
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"QuickPaletteSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
