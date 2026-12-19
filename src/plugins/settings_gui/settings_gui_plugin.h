@@ -1410,9 +1410,9 @@ private:
 
         addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'cb' for Clipboard.", 0, ix, 328, iw, 18, 0);
 
-        // Card 3 (y=376, h=180): Offline Voice Control (0 MB Idle Sherpa-ONNX Worker + SAPI Fallback + Screen OCR)
+        // Card 3 (y=376, h=180): Offline Voice Control (0 MB Idle whisper.cpp + SAPI Fallback + Screen OCR)
         setChk(addCtrl(0, L"BUTTON", L"Enable Hold Right-Ctrl Voice", BS_AUTOCHECKBOX, ix, 408, 225, 22, IDC_VOICE_ENABLE,
-            L"Hold Right Ctrl past threshold to speak offline (Left Ctrl stays completely normal). Uses Sherpa-ONNX (0 MB idle) if voice\\ exists, else SAPI."), draft_.voice_enabled);
+            L"Hold Right Ctrl past threshold to speak offline (Left Ctrl stays completely normal). Uses whisper.cpp (0 MB idle) if voice\\ exists, else SAPI."), draft_.voice_enabled);
         setChk(addCtrl(0, L"BUTTON", L"Screen OCR + Symbols", BS_AUTOCHECKBOX, ix + 240, 408, 165, 22, IDC_VOICE_OCR,
             L"Captures foreground window offline via UI Automation + Windows.Media.Ocr and auto re-scans when the screen refreshes."), draft_.voice_ocr_enabled);
         setChk(addCtrl(0, L"BUTTON", L"Bare-Word Click", BS_AUTOCHECKBOX, ix + 416, 408, 130, 22, IDC_VOICE_BARE,
@@ -1423,12 +1423,33 @@ private:
         addCompactSlider(0, ix,       446, L"Hold Time:",   150, 900, draft_.voice_ctrl_hold_ms,   IDC_SLD_VOICE_HOLD, IDC_VAL_VOICE_HOLD,
             L"Milliseconds to hold solo Right Ctrl before voice listening starts (default 300ms).");
         addCompactSlider(0, ix + 324, 446, L"Idle Unload:",  15, 300, draft_.voice_worker_idle_sec, IDC_SLD_VOICE_IDLE, IDC_VAL_VOICE_IDLE,
-            L"Seconds after releasing Right Ctrl before the Sherpa-ONNX worker exits completely (reclaims 100% RAM -> 0 MB idle).");
+            L"Seconds after releasing Right Ctrl before whisper-server.exe exits completely (reclaims 100% RAM -> 0 MB idle).");
 
-        bool hasSherpa = std::filesystem::exists(std::filesystem::path(AppConfig::getExeDir()) / L"voice" / L"sherpa-onnx-c-api.dll");
-        std::wstring voiceEngineNote = hasSherpa
-            ? L"Engine: Sherpa-ONNX neural STT detected in voice\\ (0 MB idle worker active). Hold Right Ctrl -> speak screen text, 'open <app>', or 'open file <name>'."
-            : L"Engine: Windows SAPI fallback. For neural accuracy (0 MB idle), put sherpa-onnx-c-api.dll, onnxruntime.dll & int8 model in voice\\ next to .exe.";
+        std::wstring voiceEngineNote = L"Engine: Windows SAPI fallback. For whisper.cpp (0 MB idle), put whisper-server.exe (+ DLLs) & a ggml-*.bin model in voice\\ next to .exe.";
+        {
+            std::filesystem::path vdir = std::filesystem::path(AppConfig::getExeDir()) / L"voice";
+            std::error_code vec;
+            if (std::filesystem::exists(vdir, vec)) {
+                bool hasSrv = false, hasCli = false;
+                std::wstring foundBin;
+                for (auto it = std::filesystem::recursive_directory_iterator(vdir, std::filesystem::directory_options::skip_permission_denied, vec);
+                     !vec && it != std::filesystem::recursive_directory_iterator(); it.increment(vec)) {
+                    if (it.depth() > 2 || !it->is_regular_file(vec)) continue;
+                    std::wstring fn = toLower(it->path().filename().wstring());
+                    if (fn == L"whisper-server.exe" || fn == L"server.exe") hasSrv = true;
+                    else if (fn == L"whisper-cli.exe" || fn == L"main.exe") hasCli = true;
+                    else if (fn.size() > 4 && fn.substr(fn.size() - 4) == L".bin" &&
+                             fn.find(L"silero") == std::wstring::npos && fn.find(L"vad") == std::wstring::npos &&
+                             foundBin.empty()) {
+                        foundBin = it->path().filename().wstring();
+                    }
+                }
+                if ((hasSrv || hasCli) && !foundBin.empty()) {
+                    voiceEngineNote = std::wstring(L"Engine: whisper.cpp ") + (hasSrv ? L"server" : L"CLI") +
+                        L" (" + foundBin + L", 0 MB idle). Hold Right Ctrl -> speak screen text, 'open <app>', or 'open file <name>'.";
+                }
+            }
+        }
         addCtrl(0, L"STATIC", voiceEngineNote.c_str(), 0, ix, 486, iw, 18, 0);
         addCtrl(0, L"STATIC", L"Keep holding Right Ctrl after a click/open: screen auto re-scans on refresh so you can chain the next click immediately.", 0, ix, 510, iw, 18, 0);
 

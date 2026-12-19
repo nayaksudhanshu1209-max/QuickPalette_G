@@ -22,6 +22,7 @@
 #include <cstdint>
 #include "config.h"
 #include <mmsystem.h>
+#include <winhttp.h>
 #include <deque>
 #include "plugin_api.h"
 #include "shell_utils.h"
@@ -43,7 +44,7 @@
   #define QP_HAS_WINRT_OCR 0
 #endif
 
-// ==================== OFFLINE SAPI 5.4 + HYBRID UIA & WINDOWS.MEDIA.OCR VOICE ENGINE ====================
+// ==================== OFFLINE WHISPER.CPP (0 MB IDLE) + PHONETIC MATCHER + HYBRID UIA & OCR ====================
 class VoiceCommandEngine {
 public:
     struct HostCallbacks {
@@ -1240,73 +1241,99 @@ private:
         file_catalog_ = std::move(files);
     }
 
-    // ==================== 0 MB IDLE SHERPA-ONNX WORKER IPC & DYNAMIC WINMM MIC ====================
-    static constexpr uint8_t kIpcBegin    = 1;
-    static constexpr uint8_t kIpcAudio    = 2;
-    static constexpr uint8_t kIpcEnd      = 3;
-    static constexpr uint8_t kIpcHotwords = 4;
-    static constexpr uint8_t kIpcShutdown = 5;
-    static constexpr uint8_t kIpcReady    = 10;
-    static constexpr uint8_t kIpcPartial  = 11;
-    static constexpr uint8_t kIpcFinal    = 12;
-    static constexpr uint8_t kIpcError    = 13;
+    // ==================== WHISPER.CPP DISCOVERY, WAV ENCODER & LOCALHOST WINHTTP ====================
+    struct WhisperFiles {
+        std::wstring voice_dir;
+        std::wstring server_exe;
+        std::wstring cli_exe;
+        std::wstring model_bin;
+        std::wstring model_name;
 
-    static bool writeAllPipe(HANDLE hPipe, const void* data, DWORD bytes) {
-        const uint8_t* ptr = static_cast<const uint8_t*>(data);
-        DWORD total = 0;
-        while (total < bytes) {
-            DWORD written = 0;
-            if (!WriteFile(hPipe, ptr + total, bytes - total, &written, nullptr) || written == 0) {
-                return false;
+        bool hasServer() const { return !server_exe.empty() && !model_bin.empty(); }
+        bool hasCli()    const { return !cli_exe.empty() && !model_bin.empty(); }
+        bool valid()     const { return hasServer() || hasCli(); }
+    };
+
+    static WhisperFiles discoverWhisperFiles() {
+        WhisperFiles wf;
+        std::filesystem::path vdir = std::filesystem::path(AppConfig::getExeDir()) / L"voice";
+        std::error_code ec;
+        if (!std::filesystem::exists(vdir, ec)) return wf;
+        wf.voice_dir = vdir.wstring();
+
+        int bestModelRank = -1;
+        auto scanDir = [&](const std::filesystem::path& cur, int depth, auto& selfRef) -> void {
+            if (depth > 2) return;
+            std::error_code iec;
+            for (const auto& entry : std::filesystem::directory_iterator(cur, std::filesystem::directory_options::skip_permission_denied, iec)) {
+                auto ep = entry.path();
+                if (entry.is_directory(iec)) {
+                    if (depth < 2) selfRef(ep, depth + 1, selfRef);
+                    continue;
+                }
+                if (!entry.is_regular_file(iec)) continue;
+                std::wstring fn = toLowerW(ep.filename().wstring());
+                if (fn == L"whisper-server.exe" || fn == L"server.exe") {
+                    if (wf.server_exe.empty() || fn == L"whisper-server.exe") wf.server_exe = ep.wstring();
+                } else if (fn == L"whisper-cli.exe" || fn == L"main.exe") {
+                    if (wf.cli_exe.empty() || fn == L"whisper-cli.exe") wf.cli_exe = ep.wstring();
+                } else if (fn.size() > 4 && fn.substr(fn.size() - 4) == L".bin") {
+                    // Ignore Silero VAD models when choosing the main Whisper ASR model
+                    if (fn.find(L"silero") != std::wstring::npos || fn.find(L"vad") != std::wstring::npos) continue;
+                    int rank = 10;
+                    if (fn.find(L"ggml") != std::wstring::npos) rank += 20;
+                    if (fn.find(L".en") != std::wstring::npos) rank += 15;
+                    if (fn.find(L"q5_1") != std::wstring::npos || fn.find(L"q5_0") != std::wstring::npos) rank += 12;
+                    else if (fn.find(L"q8_0") != std::wstring::npos) rank += 10;
+                    if (fn.find(L"base") != std::wstring::npos) rank += 8;
+                    else if (fn.find(L"small") != std::wstring::npos) rank += 7;
+                    else if (fn.find(L"tiny") != std::wstring::npos) rank += 6;
+                    else if (fn.find(L"turbo") != std::wstring::npos) rank += 9;
+                    if (rank > bestModelRank) {
+                        bestModelRank = rank;
+                        wf.model_bin = ep.wstring();
+                        wf.model_name = ep.filename().wstring();
+                    }
+                }
             }
-            total += written;
-        }
-        return true;
+        };
+        scanDir(vdir, 0, scanDir);
+        return wf;
     }
 
-    static bool readAllPipe(HANDLE hPipe, void* data, DWORD bytes) {
-        uint8_t* ptr = static_cast<uint8_t*>(data);
-        DWORD total = 0;
-        while (total < bytes) {
-            DWORD got = 0;
-            if (!ReadFile(hPipe, ptr + total, bytes - total, &got, nullptr) || got == 0) {
-                return false;
-            }
-            total += got;
-        }
-        return true;
-    }
+    static std::vector<uint8_t> buildWav16kMono(const int16_t* samples, size_t sampleCount) {
+        const uint32_t dataBytes = static_cast<uint32_t>(sampleCount * sizeof(int16_t));
+        const uint32_t riffSize  = 36u + dataBytes;
+        std::vector<uint8_t> wav(44 + dataBytes);
 
-    static bool sendIpcFrame(HANDLE hPipe, uint8_t type, const void* payload, uint32_t len) {
-        if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return false;
-        uint8_t hdr[5];
-        hdr[0] = type;
-        hdr[1] = static_cast<uint8_t>(len & 0xFFu);
-        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFFu);
-        hdr[3] = static_cast<uint8_t>((len >> 16) & 0xFFu);
-        hdr[4] = static_cast<uint8_t>((len >> 24) & 0xFFu);
-        if (!writeAllPipe(hPipe, hdr, 5)) return false;
-        if (len > 0 && payload) {
-            if (!writeAllPipe(hPipe, payload, len)) return false;
-        }
-        return true;
-    }
+        auto putU16 = [&](size_t off, uint16_t v) {
+            wav[off]     = static_cast<uint8_t>(v & 0xFFu);
+            wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        };
+        auto putU32 = [&](size_t off, uint32_t v) {
+            wav[off]     = static_cast<uint8_t>(v & 0xFFu);
+            wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            wav[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            wav[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
 
-    static bool recvIpcFrame(HANDLE hPipe, uint8_t& outType, std::vector<uint8_t>& outPayload) {
-        if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return false;
-        uint8_t hdr[5]{};
-        if (!readAllPipe(hPipe, hdr, 5)) return false;
-        outType = hdr[0];
-        uint32_t len = static_cast<uint32_t>(hdr[1]) |
-                       (static_cast<uint32_t>(hdr[2]) << 8) |
-                       (static_cast<uint32_t>(hdr[3]) << 16) |
-                       (static_cast<uint32_t>(hdr[4]) << 24);
-        if (len > 4 * 1024 * 1024) return false;
-        outPayload.resize(len);
-        if (len > 0) {
-            if (!readAllPipe(hPipe, outPayload.data(), len)) return false;
+        memcpy(wav.data() + 0,  "RIFF", 4);
+        putU32(4, riffSize);
+        memcpy(wav.data() + 8,  "WAVE", 4);
+        memcpy(wav.data() + 12, "fmt ", 4);
+        putU32(16, 16u);        // PCM fmt chunk size
+        putU16(20, 1u);         // PCM format
+        putU16(22, 1u);         // Mono
+        putU32(24, 16000u);     // Sample rate
+        putU32(28, 32000u);     // Byte rate
+        putU16(32, 2u);         // Block align
+        putU16(34, 16u);        // Bits per sample
+        memcpy(wav.data() + 36, "data", 4);
+        putU32(40, dataBytes);
+        if (dataBytes > 0 && samples) {
+            memcpy(wav.data() + 44, samples, dataBytes);
         }
-        return true;
+        return wav;
     }
 
     static std::string extractJsonTextField(const std::string& json) {
@@ -1332,81 +1359,135 @@ private:
         return out;
     }
 
-    struct SherpaModelFiles {
-        std::wstring voice_dir;
-        std::wstring dll_path;
-        std::string encoder;
-        std::string decoder;
-        std::string joiner;
-        std::string tokens;
-        std::string bpe_vocab;
-
-        bool valid() const {
-            return !dll_path.empty() && !encoder.empty() && !decoder.empty() && !joiner.empty() && !tokens.empty();
+    // Strips Whisper non-speech tokens like [BLANK_AUDIO], (music), [inaudible], etc.
+    static std::wstring stripWhisperArtifacts(const std::wstring& raw) {
+        std::wstring out;
+        out.reserve(raw.size());
+        int sqDepth = 0, paDepth = 0;
+        for (wchar_t c : raw) {
+            if (c == L'[') { sqDepth++; continue; }
+            if (c == L']') { if (sqDepth > 0) sqDepth--; continue; }
+            if (c == L'(') { paDepth++; continue; }
+            if (c == L')') { if (paDepth > 0) paDepth--; continue; }
+            if (sqDepth == 0 && paDepth == 0) out.push_back(c);
         }
-    };
+        std::wstring trimmed = AppConfig::trim(out);
+        std::wstring low = toLowerW(trimmed);
+        // Filter classic single-phrase Whisper silence hallucinations
+        if (low == L"thank you" || low == L"thanks for watching" || low == L"you" || low == L"bye" ||
+            low == L"thank you." || low == L"thanks." || low == L"subtitles by") {
+            return L"";
+        }
+        return trimmed;
+    }
 
-    static SherpaModelFiles discoverSherpaModelFiles() {
-        SherpaModelFiles m;
-        std::filesystem::path vdir = std::filesystem::path(AppConfig::getExeDir()) / L"voice";
-        std::error_code ec;
-        if (!std::filesystem::exists(vdir, ec)) return m;
+    // ==================== PHONETIC + FUZZY MATCHER (TURNS NEAR-MISSES INTO EXACT CLICKS) ====================
+    static std::wstring phoneticWordKey(const std::wstring& word) {
+        if (word.empty()) return L"";
+        std::wstring s;
+        for (wchar_t c : word) {
+            if (iswalnum(c)) s.push_back(static_cast<wchar_t>(towlower(c)));
+        }
+        if (s.empty()) return L"";
+        // Keep pure short numbers verbatim ("1", "2", "404")
+        bool allDig = true;
+        for (wchar_t c : s) if (!iswdigit(c)) { allDig = false; break; }
+        if (allDig) return s;
 
-        std::filesystem::path dll = vdir / L"sherpa-onnx-c-api.dll";
-        if (!std::filesystem::exists(dll, ec)) return m;
-        m.voice_dir = vdir.wstring();
-        m.dll_path = dll.wstring();
+        // Normalize common English digraphs & silent prefixes
+        if (s.rfind(L"kn", 0) == 0 || s.rfind(L"gn", 0) == 0 || s.rfind(L"pn", 0) == 0) s.erase(0, 1);
+        else if (s.rfind(L"wr", 0) == 0) s.erase(0, 1);
+        else if (s.rfind(L"wh", 0) == 0) s.erase(1, 1);
 
-        std::wstring bestEnc, bestDec, bestJoin, bestTok, bestBpe;
-        bool encInt8 = false, decInt8 = false, joinInt8 = false;
+        std::wstring mapped;
+        mapped.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            wchar_t c = s[i];
+            wchar_t n = (i + 1 < s.size()) ? s[i + 1] : L'\0';
+            if (c == L'p' && n == L'h') { mapped.push_back(L'f'); i++; continue; }
+            if (c == L'c' && n == L'k') { mapped.push_back(L'k'); i++; continue; }
+            if (c == L't' && n == L'h') { mapped.push_back(L't'); i++; continue; }
+            if (c == L's' && n == L'h') { mapped.push_back(L's'); i++; continue; }
+            if (c == L'c' && n == L'h') { mapped.push_back(L'k'); i++; continue; }
+            if (c == L'g' && n == L'h') { if (i == 0) mapped.push_back(L'g'); i++; continue; }
+            if (c == L'n' && n == L'g') { mapped.push_back(L'n'); i++; continue; }
 
-        auto scanDir = [&](const std::filesystem::path& cur, int depth, auto& selfRef) -> void {
-            if (depth > 2) return;
-            std::error_code iec;
-            for (const auto& entry : std::filesystem::directory_iterator(cur, std::filesystem::directory_options::skip_permission_denied, iec)) {
-                auto ep = entry.path();
-                if (entry.is_directory(iec)) {
-                    if (depth < 2) selfRef(ep, depth + 1, selfRef);
-                    continue;
-                }
-                if (!entry.is_regular_file(iec)) continue;
-                std::wstring fn = toLowerW(ep.filename().wstring());
-                if (fn == L"tokens.txt" && bestTok.empty()) {
-                    bestTok = ep.wstring();
-                } else if (fn == L"bpe.vocab" && bestBpe.empty()) {
-                    bestBpe = ep.wstring();
-                } else if (fn.size() > 5 && fn.substr(fn.size() - 5) == L".onnx") {
-                    bool isInt8 = (fn.find(L"int8") != std::wstring::npos);
-                    if (fn.rfind(L"encoder", 0) == 0 && (bestEnc.empty() || (isInt8 && !encInt8))) {
-                        bestEnc = ep.wstring(); encInt8 = isInt8;
-                    } else if (fn.rfind(L"decoder", 0) == 0 && (bestDec.empty() || (isInt8 && !decInt8))) {
-                        bestDec = ep.wstring(); decInt8 = isInt8;
-                    } else if (fn.rfind(L"joiner", 0) == 0 && (bestJoin.empty() || (isInt8 && !joinInt8))) {
-                        bestJoin = ep.wstring(); joinInt8 = isInt8;
-                    }
-                }
+            switch (c) {
+            case L'c': case L'q': mapped.push_back((n == L'e' || n == L'i' || n == L'y') ? L's' : L'k'); break;
+            case L'x': mapped += L"ks"; break;
+            case L'z': mapped.push_back(L's'); break;
+            case L'v': mapped.push_back(L'f'); break;
+            case L'j': mapped.push_back(L'g'); break;
+            case L'd': mapped.push_back(L't'); break;
+            case L'p': mapped.push_back(L'b'); break;
+            case L'y': mapped.push_back(L'i'); break;
+            case L'h': case L'w':
+                break;
+            default:
+                mapped.push_back(c);
+                break;
             }
-        };
-        scanDir(vdir, 0, scanDir);
+        }
 
-        m.encoder   = AppConfig::toUtf8(bestEnc);
-        m.decoder   = AppConfig::toUtf8(bestDec);
-        m.joiner    = AppConfig::toUtf8(bestJoin);
-        m.tokens    = AppConfig::toUtf8(bestTok);
-        m.bpe_vocab = AppConfig::toUtf8(bestBpe);
-        return m;
+        // Keep leading vowel only if original word started with a vowel; drop interior vowels & consecutive dupes
+        auto isVowel = [](wchar_t ch) {
+            return ch == L'a' || ch == L'e' || ch == L'i' || ch == L'o' || ch == L'u';
+        };
+        bool origStartsVowel = !s.empty() && isVowel(s[0]);
+        std::wstring key;
+        key.reserve(mapped.size());
+        for (size_t i = 0; i < mapped.size(); ++i) {
+            wchar_t c = mapped[i];
+            if (isVowel(c) && !(i == 0 && origStartsVowel)) continue;
+            if (!key.empty() && key.back() == c) continue;
+            key.push_back(c);
+        }
+        return key;
+    }
+
+    static std::wstring phoneticPhraseKey(const std::wstring& phrase) {
+        auto words = splitWords(phrase);
+        std::wstring joined;
+        for (const auto& w : words) {
+            std::wstring wk = phoneticWordKey(w);
+            for (wchar_t ch : wk) {
+                if (!joined.empty() && joined.back() == ch) continue;
+                joined.push_back(ch);
+            }
+        }
+        return joined;
+    }
+
+    static int combinedVoiceMatchScore(const std::wstring& queryNorm, const std::wstring& targetNorm) {
+        if (queryNorm.empty() || targetNorm.empty()) return 0;
+        if (queryNorm == targetNorm) return 1000;
+
+        int best = fuzzyScore(queryNorm, targetNorm);
+
+        // Phonetic match handles "set things" -> "settings", "get hub" -> "github", "knew tab" -> "new tab", "claws" -> "close"
+        std::wstring pq = phoneticPhraseKey(queryNorm);
+        std::wstring pt = phoneticPhraseKey(targetNorm);
+        if (!pq.empty() && !pt.empty()) {
+            if (pq == pt && pq.size() >= 2) {
+                best = std::max(best, 780);
+            } else if (pq.size() >= 4 && pt.size() >= 4) {
+                int d = editDistance(pq, pt);
+                if (d == 1) best = std::max(best, 580);
+            }
+        }
+        return best;
     }
 
     // Dynamic winmm.dll 16 kHz mono PCM microphone capture (zero CMakeLists.txt link edits!)
     class WaveMicRecorder {
-        using FnWaveInOpen  = MMRESULT(WINAPI*)(LPHWAVEIN, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
-        using FnWaveInPrep  = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
-        using FnWaveInAdd   = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
-        using FnWaveInStart = MMRESULT(WINAPI*)(HWAVEIN);
-        using FnWaveInStop  = MMRESULT(WINAPI*)(HWAVEIN);
-        using FnWaveInReset = MMRESULT(WINAPI*)(HWAVEIN);
-        using FnWaveInUnprep= MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
-        using FnWaveInClose = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInOpen   = MMRESULT(WINAPI*)(LPHWAVEIN, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
+        using FnWaveInPrep   = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInAdd    = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInStart  = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInStop   = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInReset  = MMRESULT(WINAPI*)(HWAVEIN);
+        using FnWaveInUnprep = MMRESULT(WINAPI*)(HWAVEIN, LPWAVEHDR, UINT);
+        using FnWaveInClose  = MMRESULT(WINAPI*)(HWAVEIN);
 
         static constexpr int kBufCount = 6;
         static constexpr int kSamplesPerBuf = 1600; // 100 ms @ 16 kHz
@@ -1514,362 +1595,283 @@ private:
         }
     };
 
-    // ==================== ABI-SAFE SHERPA-ONNX C-API STRUCTS (v1.11 / v1.12+) ====================
-    struct SherpaFeatCfg {
-        int32_t sample_rate;
-        int32_t feature_dim;
-    };
-    struct SherpaTransducerCfg {
-        const char* encoder;
-        const char* decoder;
-        const char* joiner;
-    };
-    struct SherpaParaformerCfg {
-        const char* encoder;
-        const char* decoder;
-    };
-    struct SherpaZipformer2CtcCfg {
-        const char* model;
-    };
-    struct SherpaNemoCtcCfg {
-        const char* model;
-    };
-    struct SherpaToneCtcCfg {
-        const char* model;
-    };
-    struct SherpaCtcFstCfg {
-        const char* graph;
-        int32_t max_active;
-    };
-    struct SherpaHrCfg {
-        const char* dict_dir;
-        const char* lexicon;
-        const char* rule_fsts;
-    };
+    // ==================== ADAPTIVE RMS VAD SEGMENTER (FOR CHAINED HOLD-RIGHT-CTRL) ====================
+    class EnergyVadSegmenter {
+        static constexpr size_t kPreRollMax = 4800;    // 300 ms pre-roll @ 16 kHz
+        static constexpr size_t kMaxUtterance = 128000;// 8.0 s safety cap
+        static constexpr int    kSilenceFramesEnd = 5; // ~500 ms trailing silence ends chained utterance
 
-    struct SherpaOnlineModelCfgV12 {
-        SherpaTransducerCfg transducer;
-        SherpaParaformerCfg paraformer;
-        SherpaZipformer2CtcCfg zipformer2_ctc;
-        const char* tokens;
-        int32_t num_threads;
-        const char* provider;
-        int32_t debug;
-        const char* model_type;
-        const char* modeling_unit;
-        const char* bpe_vocab;
-        const char* tokens_buf;
-        int32_t tokens_buf_size;
-        SherpaNemoCtcCfg nemo_ctc;
-        SherpaToneCtcCfg t_one_ctc;
-    };
-    struct SherpaOnlineRecognizerCfgV12 {
-        SherpaFeatCfg feat_config;
-        SherpaOnlineModelCfgV12 model_config;
-        const char* decoding_method;
-        int32_t max_active_paths;
-        int32_t enable_endpoint;
-        float rule1_min_trailing_silence;
-        float rule2_min_trailing_silence;
-        float rule3_min_utterance_length;
-        const char* hotwords_file;
-        float hotwords_score;
-        SherpaCtcFstCfg ctc_fst_decoder_config;
-        const char* rule_fsts;
-        const char* rule_fars;
-        float blank_penalty;
-        const char* hotwords_buf;
-        int32_t hotwords_buf_size;
-        SherpaHrCfg hr;
-        uint8_t zero_tail_pad[256]; // Future-proof zero tail if newer DLL reads extra trailing optional fields
-    };
+        std::mutex mtx_;
+        std::vector<int16_t> pre_roll_;
+        std::vector<int16_t> cur_utt_;
+        bool in_speech_ = false;
+        int speech_frames_ = 0;
+        int silent_frames_ = 0;
+        float noise_rms_ = 160.0f;
 
-    struct SherpaOnlineModelCfgV11 {
-        SherpaTransducerCfg transducer;
-        SherpaParaformerCfg paraformer;
-        SherpaZipformer2CtcCfg zipformer2_ctc;
-        const char* tokens;
-        int32_t num_threads;
-        const char* provider;
-        int32_t debug;
-        const char* model_type;
-        const char* modeling_unit;
-        const char* bpe_vocab;
-        const char* tokens_buf;
-        int32_t tokens_buf_size;
-        SherpaNemoCtcCfg nemo_ctc;
-    };
-    struct SherpaOnlineRecognizerCfgV11 {
-        SherpaFeatCfg feat_config;
-        SherpaOnlineModelCfgV11 model_config;
-        const char* decoding_method;
-        int32_t max_active_paths;
-        int32_t enable_endpoint;
-        float rule1_min_trailing_silence;
-        float rule2_min_trailing_silence;
-        float rule3_min_utterance_length;
-        const char* hotwords_file;
-        float hotwords_score;
-        SherpaCtcFstCfg ctc_fst_decoder_config;
-        const char* rule_fsts;
-        const char* rule_fars;
-        float blank_penalty;
-        const char* hotwords_buf;
-        int32_t hotwords_buf_size;
-        SherpaHrCfg hr;
-        uint8_t zero_tail_pad[256];
-    };
-
-    struct SherpaOnlineResultLegacy {
-        const char* text;
-        const char* tokens;
-        const char* const* tokens_arr;
-        float* timestamps;
-        int32_t count;
-        const char* json;
-    };
-
-public:
-    // ==================== STANDALONE 0 MB IDLE WORKER ENTRY POINT (`--voice-worker`) ====================
-    static int runVoiceWorkerProcess() {
-        HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
-        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (!hIn || !hOut || hIn == INVALID_HANDLE_VALUE || hOut == INVALID_HANDLE_VALUE) {
-            return 1;
+    public:
+        void reset() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            pre_roll_.clear();
+            cur_utt_.clear();
+            in_speech_ = false;
+            speech_frames_ = 0;
+            silent_frames_ = 0;
+            noise_rms_ = 160.0f;
         }
 
-        auto failWorker = [&](const std::string& msg) -> int {
-            sendIpcFrame(hOut, kIpcError, msg.data(), static_cast<uint32_t>(msg.size()));
-            return 1;
-        };
+        // Returns non-empty PCM clip when a chained mid-hold utterance finishes via trailing silence
+        std::vector<int16_t> pushChunk(const int16_t* samples, size_t count) {
+            std::vector<int16_t> finished;
+            if (!samples || count == 0) return finished;
 
-        SherpaModelFiles mf = discoverSherpaModelFiles();
-        if (!mf.valid()) {
-            return failWorker("Missing sherpa-onnx-c-api.dll or Zipformer ONNX model files in voice\\ folder.");
-        }
-
-        // Pin DLL search order strictly to voice\ so Windows' built-in onnxruntime.dll can never clash!
-        SetDllDirectoryW(mf.voice_dir.c_str());
-        HMODULE dll = LoadLibraryExW(mf.dll_path.c_str(), nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!dll) dll = LoadLibraryW(mf.dll_path.c_str());
-        if (!dll) {
-            return failWorker("Failed to load voice\\sherpa-onnx-c-api.dll (check onnxruntime.dll in voice\\).");
-        }
-
-        using FnGetVer          = const char* (*)();
-        using FnCreateReco      = void* (*)(const void*);
-        using FnDestroyReco     = void (*)(void*);
-        using FnCreateStream    = void* (*)(const void*);
-        using FnCreateStreamHw  = void* (*)(const void*, const char*);
-        using FnDestroyStream   = void (*)(void*);
-        using FnAcceptWave      = void (*)(void*, int32_t, const float*, int32_t);
-        using FnInputFinished   = void (*)(void*);
-        using FnIsReady         = int32_t (*)(const void*, void*);
-        using FnDecode          = void (*)(const void*, void*);
-        using FnGetResJson      = const char* (*)(const void*, void*);
-        using FnDestroyResJson  = void (*)(const char*);
-        using FnGetRes          = const SherpaOnlineResultLegacy* (*)(const void*, void*);
-        using FnDestroyRes      = void (*)(const SherpaOnlineResultLegacy*);
-        using FnIsEndpoint      = int32_t (*)(const void*, void*);
-        using FnReset           = void (*)(const void*, void*);
-
-        auto pGetVer         = reinterpret_cast<FnGetVer>(GetProcAddress(dll, "SherpaOnnxGetVersionStr"));
-        auto pCreateReco     = reinterpret_cast<FnCreateReco>(GetProcAddress(dll, "SherpaOnnxCreateOnlineRecognizer"));
-        auto pDestroyReco    = reinterpret_cast<FnDestroyReco>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineRecognizer"));
-        auto pCreateStream   = reinterpret_cast<FnCreateStream>(GetProcAddress(dll, "SherpaOnnxCreateOnlineStream"));
-        auto pCreateStreamHw = reinterpret_cast<FnCreateStreamHw>(GetProcAddress(dll, "SherpaOnnxCreateOnlineStreamWithHotwords"));
-        auto pDestroyStream  = reinterpret_cast<FnDestroyStream>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStream"));
-        auto pAcceptWave     = reinterpret_cast<FnAcceptWave>(GetProcAddress(dll, "SherpaOnnxOnlineStreamAcceptWaveform"));
-        auto pInputFinished  = reinterpret_cast<FnInputFinished>(GetProcAddress(dll, "SherpaOnnxOnlineStreamInputFinished"));
-        auto pIsReady        = reinterpret_cast<FnIsReady>(GetProcAddress(dll, "SherpaOnnxIsOnlineStreamReady"));
-        auto pDecode         = reinterpret_cast<FnDecode>(GetProcAddress(dll, "SherpaOnnxDecodeOnlineStream"));
-        auto pGetResJson     = reinterpret_cast<FnGetResJson>(GetProcAddress(dll, "SherpaOnnxGetOnlineStreamResultAsJson"));
-        auto pDestroyResJson = reinterpret_cast<FnDestroyResJson>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStreamResultJson"));
-        auto pGetRes         = reinterpret_cast<FnGetRes>(GetProcAddress(dll, "SherpaOnnxGetOnlineStreamResult"));
-        auto pDestroyRes     = reinterpret_cast<FnDestroyRes>(GetProcAddress(dll, "SherpaOnnxDestroyOnlineStreamResult"));
-        auto pIsEndpoint     = reinterpret_cast<FnIsEndpoint>(GetProcAddress(dll, "SherpaOnnxOnlineStreamIsEndpoint"));
-        auto pReset          = reinterpret_cast<FnReset>(GetProcAddress(dll, "SherpaOnnxOnlineStreamReset"));
-
-        if (!pCreateReco || !pDestroyReco || !pCreateStream || !pDestroyStream ||
-            !pAcceptWave || !pIsReady || !pDecode || (!pGetResJson && !pGetRes)) {
-            return failWorker("Incompatible sherpa-onnx-c-api.dll exports.");
-        }
-
-        // Check DLL version to match OnlineModelConfig layout (v1.12+ includes t_one_ctc)
-        std::string verStr = pGetVer ? std::string(pGetVer()) : "1.12.0";
-        bool useV12 = true;
-        {
-            int maj = 1, min = 12;
-            if (sscanf_s(verStr.c_str(), "%d.%d", &maj, &min) >= 2) {
-                useV12 = (maj > 1) || (maj == 1 && min >= 12);
+            double sumSq = 0.0;
+            int peak = 0;
+            for (size_t i = 0; i < count; ++i) {
+                int v = static_cast<int>(samples[i]);
+                int av = v < 0 ? -v : v;
+                if (av > peak) peak = av;
+                sumSq += static_cast<double>(v) * static_cast<double>(v);
             }
-        }
+            float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(count)));
 
-        const bool canHotwords = !mf.bpe_vocab.empty() && (pCreateStreamHw != nullptr);
-        const char* decMethod = canHotwords ? "modified_beam_search" : "greedy_search";
+            std::lock_guard<std::mutex> lk(mtx_);
+            float thresh = std::max(360.0f, noise_rms_ * 2.5f);
+            bool isSpeech = (rms >= thresh) || (peak >= 1650 && rms >= 240.0f);
 
-        void* reco = nullptr;
-        auto tryCreateV12 = [&]() -> void* {
-            SherpaOnlineRecognizerCfgV12 c{};
-            c.feat_config.sample_rate = 16000;
-            c.feat_config.feature_dim = 80;
-            c.model_config.transducer.encoder = mf.encoder.c_str();
-            c.model_config.transducer.decoder = mf.decoder.c_str();
-            c.model_config.transducer.joiner  = mf.joiner.c_str();
-            c.model_config.tokens = mf.tokens.c_str();
-            c.model_config.num_threads = 2;
-            c.model_config.provider = "cpu";
-            c.model_config.debug = 0;
-            c.model_config.modeling_unit = canHotwords ? "bpe" : "";
-            c.model_config.bpe_vocab = canHotwords ? mf.bpe_vocab.c_str() : "";
-            c.decoding_method = decMethod;
-            c.max_active_paths = 4;
-            c.enable_endpoint = 1;
-            c.rule1_min_trailing_silence = 1.2f;
-            c.rule2_min_trailing_silence = 0.50f;
-            c.rule3_min_utterance_length = 12.0f;
-            c.hotwords_score = 1.8f;
-            return pCreateReco(&c);
-        };
-        auto tryCreateV11 = [&]() -> void* {
-            SherpaOnlineRecognizerCfgV11 c{};
-            c.feat_config.sample_rate = 16000;
-            c.feat_config.feature_dim = 80;
-            c.model_config.transducer.encoder = mf.encoder.c_str();
-            c.model_config.transducer.decoder = mf.decoder.c_str();
-            c.model_config.transducer.joiner  = mf.joiner.c_str();
-            c.model_config.tokens = mf.tokens.c_str();
-            c.model_config.num_threads = 2;
-            c.model_config.provider = "cpu";
-            c.model_config.debug = 0;
-            c.model_config.modeling_unit = canHotwords ? "bpe" : "";
-            c.model_config.bpe_vocab = canHotwords ? mf.bpe_vocab.c_str() : "";
-            c.decoding_method = decMethod;
-            c.max_active_paths = 4;
-            c.enable_endpoint = 1;
-            c.rule1_min_trailing_silence = 1.2f;
-            c.rule2_min_trailing_silence = 0.50f;
-            c.rule3_min_utterance_length = 12.0f;
-            c.hotwords_score = 1.8f;
-            return pCreateReco(&c);
-        };
-
-        reco = useV12 ? tryCreateV12() : tryCreateV11();
-        if (!reco) reco = useV12 ? tryCreateV11() : tryCreateV12();
-        if (!reco) {
-            return failWorker("Failed to initialize Sherpa-ONNX recognizer (check model files in voice\\).");
-        }
-
-        std::string readyMsg = "sherpa-onnx " + verStr;
-        sendIpcFrame(hOut, kIpcReady, readyMsg.data(), static_cast<uint32_t>(readyMsg.size()));
-
-        auto getStreamText = [&](void* stream) -> std::string {
-            if (!stream) return "";
-            if (pGetResJson && pDestroyResJson) {
-                const char* js = pGetResJson(reco, stream);
-                if (!js) return "";
-                std::string txt = extractJsonTextField(js);
-                pDestroyResJson(js);
-                return txt;
-            }
-            if (pGetRes && pDestroyRes) {
-                const auto* r = pGetRes(reco, stream);
-                if (!r) return "";
-                std::string txt = r->text ? std::string(r->text) : "";
-                pDestroyRes(r);
-                return txt;
-            }
-            return "";
-        };
-
-        void* stream = nullptr;
-        std::string lastPartial;
-        std::vector<float> floatBuf;
-        std::vector<uint8_t> payload;
-        uint8_t msgType = 0;
-
-        auto openFreshStream = [&](const std::string& hw) {
-            if (stream) { pDestroyStream(stream); stream = nullptr; }
-            if (canHotwords && !hw.empty()) {
-                stream = pCreateStreamHw(reco, hw.c_str());
-            }
-            if (!stream) stream = pCreateStream(reco);
-            lastPartial.clear();
-        };
-
-        while (recvIpcFrame(hIn, msgType, payload)) {
-            if (msgType == kIpcShutdown) {
-                break;
-            } else if (msgType == kIpcBegin || msgType == kIpcHotwords) {
-                std::string hw(reinterpret_cast<const char*>(payload.data()), payload.size());
-                openFreshStream(hw);
-            } else if (msgType == kIpcAudio) {
-                if (!stream) openFreshStream("");
-                if (stream && payload.size() >= 2) {
-                    size_t nSamp = payload.size() / 2;
-                    floatBuf.resize(nSamp);
-                    const int16_t* s16 = reinterpret_cast<const int16_t*>(payload.data());
-                    constexpr float kInv = 1.0f / 32768.0f;
-                    for (size_t i = 0; i < nSamp; ++i) floatBuf[i] = static_cast<float>(s16[i]) * kInv;
-
-                    pAcceptWave(stream, 16000, floatBuf.data(), static_cast<int32_t>(nSamp));
-                    while (pIsReady(reco, stream)) {
-                        pDecode(reco, stream);
-                    }
-
-                    std::string txt = getStreamText(stream);
-                    // Trim whitespace
-                    size_t a = txt.find_first_not_of(" \t\r\n");
-                    size_t b = txt.find_last_not_of(" \t\r\n");
-                    txt = (a == std::string::npos) ? "" : txt.substr(a, b - a + 1);
-
-                    bool isEnd = pIsEndpoint && (pIsEndpoint(reco, stream) != 0);
-                    if (isEnd) {
-                        if (!txt.empty()) {
-                            sendIpcFrame(hOut, kIpcFinal, txt.data(), static_cast<uint32_t>(txt.size()));
-                        }
-                        if (pReset) pReset(reco, stream);
-                        lastPartial.clear();
-                    } else if (!txt.empty() && txt != lastPartial) {
-                        lastPartial = txt;
-                        sendIpcFrame(hOut, kIpcPartial, txt.data(), static_cast<uint32_t>(txt.size()));
+            if (!in_speech_) {
+                if (isSpeech) {
+                    in_speech_ = true;
+                    speech_frames_ = 1;
+                    silent_frames_ = 0;
+                    cur_utt_.clear();
+                    cur_utt_.insert(cur_utt_.end(), pre_roll_.begin(), pre_roll_.end());
+                    cur_utt_.insert(cur_utt_.end(), samples, samples + count);
+                } else {
+                    noise_rms_ = noise_rms_ * 0.90f + std::min(rms, 600.0f) * 0.10f;
+                    pre_roll_.insert(pre_roll_.end(), samples, samples + count);
+                    if (pre_roll_.size() > kPreRollMax) {
+                        pre_roll_.erase(pre_roll_.begin(), pre_roll_.begin() + (pre_roll_.size() - kPreRollMax));
                     }
                 }
-            } else if (msgType == kIpcEnd) {
-                if (stream) {
-                    // Flush 0.45s tail silence so quick Hold-Speak-Release commands decode cleanly with 0 ms VAD wait
-                    std::vector<float> tail(7200, 0.0f);
-                    pAcceptWave(stream, 16000, tail.data(), static_cast<int32_t>(tail.size()));
-                    if (pInputFinished) pInputFinished(stream);
-                    while (pIsReady(reco, stream)) {
-                        pDecode(reco, stream);
-                    }
-                    std::string txt = getStreamText(stream);
-                    size_t a = txt.find_first_not_of(" \t\r\n");
-                    size_t b = txt.find_last_not_of(" \t\r\n");
-                    txt = (a == std::string::npos) ? "" : txt.substr(a, b - a + 1);
-                    if (!txt.empty()) {
-                        sendIpcFrame(hOut, kIpcFinal, txt.data(), static_cast<uint32_t>(txt.size()));
-                    }
-                    // Destroy stream immediately after Ctrl release so feature memory never accumulates!
-                    pDestroyStream(stream);
-                    stream = nullptr;
-                    lastPartial.clear();
+            } else {
+                cur_utt_.insert(cur_utt_.end(), samples, samples + count);
+                if (isSpeech) {
+                    speech_frames_++;
+                    silent_frames_ = 0;
+                } else {
+                    silent_frames_++;
+                }
+
+                if ((silent_frames_ >= kSilenceFramesEnd && speech_frames_ >= 2) || cur_utt_.size() >= kMaxUtterance) {
+                    finished.swap(cur_utt_);
+                    in_speech_ = false;
+                    speech_frames_ = 0;
+                    silent_frames_ = 0;
+                    pre_roll_.clear();
                 }
             }
+            return finished;
         }
 
-        if (stream) pDestroyStream(stream);
-        pDestroyReco(reco);
-        ExitProcess(0); // Immediately returns 100% of ONNX Runtime arenas & DLL mappings to Windows!
+        // Instant flush when user releases Right Ctrl (0 ms VAD wait for single commands!)
+        std::vector<int16_t> flushOnRelease() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            std::vector<int16_t> out;
+            if (in_speech_ && speech_frames_ >= 1 && cur_utt_.size() >= 2400) {
+                out.swap(cur_utt_);
+            }
+            in_speech_ = false;
+            speech_frames_ = 0;
+            silent_frames_ = 0;
+            pre_roll_.clear();
+            cur_utt_.clear();
+            return out;
+        }
+    };
+
+    // ==================== LOCALHOST WINHTTP CLIENT FOR WHISPER-SERVER.EXE ====================
+    static bool whisperServerHealthCheck(INTERNET_PORT port) {
+        HINTERNET hSess = WinHttpOpen(L"QuickPaletteWhisper/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSess) return false;
+        WinHttpSetTimeouts(hSess, 250, 250, 250, 250);
+        HINTERNET hConn = WinHttpConnect(hSess, L"127.0.0.1", port, 0);
+        bool ok = false;
+        if (hConn) {
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", L"/health", nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+            if (hReq) {
+                if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD sc = 0, sz = sizeof(sc);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                        ok = (sc == 200 || sc == 404); // Any HTTP response from whisper-server means socket is listening
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+        return ok;
     }
 
-private:
-    // ==================== TRANSCRIPT COMMAND ROUTER (SHERPA-ONNX -> CORE / APPS / FILES / SCREEN) ====================
+    static std::string buildWhisperMultipartBody(const std::vector<uint8_t>& wavBytes,
+                                                 const std::string& promptUtf8,
+                                                 const std::string& boundary) {
+        std::string body;
+        body.reserve(wavBytes.size() + promptUtf8.size() + 1024);
+
+        auto addField = [&](const char* name, const std::string& val) {
+            body += "--" + boundary + "\r\n";
+            body += "Content-Disposition: form-data; name=\"" + std::string(name) + "\"\r\n\r\n";
+            body += val + "\r\n";
+        };
+
+        body += "--" + boundary + "\r\n";
+        body += "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n";
+        body += "Content-Type: audio/wav\r\n\r\n";
+        body.append(reinterpret_cast<const char*>(wavBytes.data()), wavBytes.size());
+        body += "\r\n";
+
+        addField("language", "en");
+        addField("temperature", "0.0");
+        addField("temperature_inc", "0.0");
+        addField("no_speech_thold", "0.6");
+        addField("response_format", "json");
+        if (!promptUtf8.empty()) {
+            addField("prompt", promptUtf8);
+        }
+
+        body += "--" + boundary + "--\r\n";
+        return body;
+    }
+
+    static bool postWavToWhisperServer(INTERNET_PORT port,
+                                       const std::vector<uint8_t>& wavBytes,
+                                       const std::string& promptUtf8,
+                                       std::string& outTextUtf8) {
+        outTextUtf8.clear();
+        const std::string boundary = "----QuickPaletteWhisperBoundary9f8e7d";
+        std::string body = buildWhisperMultipartBody(wavBytes, promptUtf8, boundary);
+
+        HINTERNET hSess = WinHttpOpen(L"QuickPaletteWhisper/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSess) return false;
+        WinHttpSetTimeouts(hSess, 2000, 2000, 5000, 15000);
+
+        bool ok = false;
+        HINTERNET hConn = WinHttpConnect(hSess, L"127.0.0.1", port, 0);
+        if (hConn) {
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", L"/inference", nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+            if (hReq) {
+                std::wstring hdr = L"Content-Type: multipart/form-data; boundary=" + AppConfig::fromUtf8(boundary) + L"\r\n";
+                if (WinHttpSendRequest(hReq, hdr.c_str(), static_cast<DWORD>(hdr.size()),
+                                       body.data(), static_cast<DWORD>(body.size()),
+                                       static_cast<DWORD>(body.size()), 0) &&
+                    WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD sc = 0, sz = sizeof(sc);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX);
+                    std::string resp;
+                    DWORD avail = 0;
+                    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                        size_t oldSz = resp.size();
+                        resp.resize(oldSz + avail);
+                        DWORD got = 0;
+                        if (WinHttpReadData(hReq, resp.data() + oldSz, avail, &got)) {
+                            resp.resize(oldSz + got);
+                        } else {
+                            resp.resize(oldSz);
+                            break;
+                        }
+                    }
+                    if (sc == 200 && !resp.empty()) {
+                        outTextUtf8 = extractJsonTextField(resp);
+                        ok = true;
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+        return ok;
+    }
+
+    // Fallback one-shot CLI transcription if user placed whisper-cli.exe without whisper-server.exe
+    static bool runWhisperCliFallback(const WhisperFiles& wf,
+                                      const std::vector<uint8_t>& wavBytes,
+                                      const std::string& promptUtf8,
+                                      std::string& outTextUtf8) {
+        outTextUtf8.clear();
+        if (!wf.hasCli() || wavBytes.empty()) return false;
+
+        wchar_t tmpDir[MAX_PATH]{};
+        if (!GetTempPathW(MAX_PATH, tmpDir)) return false;
+        std::wstring wavPath = std::wstring(tmpDir) + L"qp_voice_" + std::to_wstring(GetTickCount64()) + L".wav";
+        {
+            std::ofstream f(std::filesystem::path(wavPath), std::ios::binary | std::ios::trunc);
+            if (!f.is_open()) return false;
+            f.write(reinterpret_cast<const char*>(wavBytes.data()), static_cast<std::streamsize>(wavBytes.size()));
+        }
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE hOutR = nullptr, hOutW = nullptr;
+        if (!CreatePipe(&hOutR, &hOutW, &sa, 16384)) {
+            DeleteFileW(wavPath.c_str());
+            return false;
+        }
+        SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
+
+        unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 4u);
+        std::wstring cmd = L"\"" + wf.cli_exe + L"\" -m \"" + wf.model_bin + L"\" -f \"" + wavPath +
+                           L"\" -l en -t " + std::to_wstring(threads) + L" -nt -np -nc -sns";
+        if (!promptUtf8.empty()) {
+            std::wstring pw = AppConfig::fromUtf8(promptUtf8);
+            for (auto& ch : pw) if (ch == L'"') ch = L' ';
+            cmd += L" --prompt \"" + pw + L"\"";
+        }
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = hOutW;
+        si.hStdError  = nullptr;
+
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, wf.voice_dir.c_str(), &si, &pi);
+        CloseHandle(hOutW);
+
+        std::string rawOut;
+        if (ok) {
+            CloseHandle(pi.hThread);
+            char buf[1024];
+            DWORD got = 0;
+            while (ReadFile(hOutR, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                rawOut.append(buf, got);
+            }
+            WaitForSingleObject(pi.hProcess, 4000);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(hOutR);
+        DeleteFileW(wavPath.c_str());
+
+        if (!ok) return false;
+        outTextUtf8 = rawOut;
+        return true;
+    }
+
+    // ==================== TRANSCRIPT COMMAND ROUTER (WHISPER.CPP -> CORE / APPS / FILES / SCREEN) ====================
     static std::wstring normalizeTranscriptText(const std::wstring& raw) {
-        std::wstring s = sanitizeSpokenPhrase(raw, 10);
-        return s;
+        return sanitizeSpokenPhrase(stripWhisperArtifacts(raw), 10);
     }
 
     static int parseSpokenDigit1To9(const std::wstring& norm) {
@@ -1877,29 +1879,24 @@ private:
         if (t.rfind(L"click ", 0) == 0) t = AppConfig::trim(t.substr(6));
         if (t == L"1" || t == L"one" || t == L"won") return 0;
         if (t == L"2" || t == L"two" || t == L"to" || t == L"too") return 1;
-        if (t == L"3" || t == L"three") return 2;
+        if (t == L"3" || t == L"three" || t == L"tree") return 2;
         if (t == L"4" || t == L"four" || t == L"for") return 3;
         if (t == L"5" || t == L"five") return 4;
         if (t == L"6" || t == L"six") return 5;
         if (t == L"7" || t == L"seven") return 6;
-        if (t == L"8" || t == L"eight") return 7;
+        if (t == L"8" || t == L"eight" || t == L"ate") return 7;
         if (t == L"9" || t == L"nine") return 8;
         return -1;
     }
 
     static int matchBestScreenGroup(const std::vector<ScreenTargetGroup>& groups,
                                     const std::wstring& queryNorm,
-                                    int minFuzzyScore) {
+                                    int minScore) {
         if (queryNorm.empty() || groups.empty()) return -1;
-        // 1. Exact spoken match
-        for (size_t i = 0; i < groups.size(); ++i) {
-            if (groups[i].spoken_phrase == queryNorm) return static_cast<int>(i);
-        }
-        // 2. Fuzzy match (handles minor STT slips gracefully)
         int bestIdx = -1;
-        int bestScore = minFuzzyScore - 1;
+        int bestScore = minScore - 1;
         for (size_t i = 0; i < groups.size(); ++i) {
-            int sc = fuzzyScore(queryNorm, groups[i].spoken_phrase);
+            int sc = combinedVoiceMatchScore(queryNorm, groups[i].spoken_phrase);
             if (sc > bestScore) {
                 bestScore = sc;
                 bestIdx = static_cast<int>(i);
@@ -1910,15 +1907,12 @@ private:
 
     static int matchBestCatalogEntry(const std::vector<IndexedEntry>& entries,
                                      const std::wstring& queryNorm,
-                                     int minFuzzyScore) {
+                                     int minScore) {
         if (queryNorm.empty() || entries.empty()) return -1;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (entries[i].spoken == queryNorm) return static_cast<int>(i);
-        }
         int bestIdx = -1;
-        int bestScore = minFuzzyScore - 1;
+        int bestScore = minScore - 1;
         for (size_t i = 0; i < entries.size(); ++i) {
-            int sc = fuzzyScore(queryNorm, entries[i].spoken);
+            int sc = combinedVoiceMatchScore(queryNorm, entries[i].spoken);
             if (sc > bestScore) {
                 bestScore = sc;
                 bestIdx = static_cast<int>(i);
@@ -1927,19 +1921,19 @@ private:
         return bestIdx;
     }
 
-    static std::string buildHotwordsPayload(const std::vector<ScreenTargetGroup>& groups) {
+    static std::string buildWhisperScreenPrompt(const std::vector<ScreenTargetGroup>& groups) {
         std::string out;
-        size_t cap = std::min<size_t>(groups.size(), 60);
-        for (size_t i = 0; i < cap; ++i) {
-            if (groups[i].spoken_phrase.size() < 2) continue;
-            std::string u = AppConfig::toUtf8(groups[i].spoken_phrase);
-            for (char& c : u) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-            out += u + "\n";
+        for (size_t i = 0; i < groups.size() && out.size() < 220; ++i) {
+            const std::wstring& lbl = groups[i].display_label.empty() ? groups[i].spoken_phrase : groups[i].display_label;
+            if (lbl.size() < 2 || lbl.size() > 26) continue;
+            std::string u = AppConfig::toUtf8(lbl);
+            if (!out.empty()) out += ", ";
+            out += u;
         }
         return out;
     }
 
-    // ==================== SAPI 5.4 FALLBACK + SHERPA-ONNX 0 MB IDLE HOST LOOP ====================
+    // ==================== SAPI 5.4 FALLBACK + WHISPER.CPP 0 MB IDLE MANAGER ====================
     static constexpr ULONG kGramCoreApps = 1;
     static constexpr ULONG kGramFiles    = 2;
     static constexpr ULONG kGramScreen   = 3;
@@ -1969,10 +1963,7 @@ private:
                           std::wstring& outErr) {
         outErr.clear();
         HRESULT hr = CoCreateInstance(kClsidSpInprocRecognizer, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&outReco));
-        if (FAILED(hr) || !outReco) {
-            outErr = L"SAPI recognizer unavailable.";
-            return false;
-        }
+        if (FAILED(hr) || !outReco) { outErr = L"SAPI recognizer unavailable."; return false; }
 
         outLangId = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
         {
@@ -2013,7 +2004,6 @@ private:
                 recCat->Release();
             }
         }
-
         {
             ISpObjectTokenCategory* audCat = nullptr;
             if (SUCCEEDED(CoCreateInstance(kClsidSpObjectTokenCategory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&audCat))) && audCat) {
@@ -2144,176 +2134,123 @@ private:
         synthesizeMouseClick(hit.rc, clickMode);
     }
 
-    // ==================== SHERPA-ONNX CHILD WORKER LIFECYCLE (0 MB IDLE!) ====================
-    HANDLE child_proc_ = nullptr;
-    HANDLE child_stdin_w_ = nullptr;
-    HANDLE child_stdout_r_ = nullptr;
-    std::thread child_reader_thread_;
-    std::atomic<bool> child_ready_{ false };
-    std::atomic<bool> child_alive_{ false };
-    std::mutex child_io_mtx_;
-    std::mutex audio_q_mtx_;
-    std::deque<std::vector<uint8_t>> pending_pcm_;
-    std::mutex transcript_mtx_;
-    std::deque<std::pair<bool, std::wstring>> transcript_q_; // (isFinal, text)
-    HANDLE h_transcript_evt_ = nullptr;
+    // ==================== WHISPER-SERVER.EXE CHILD LIFECYCLE (0 MB IDLE + JOB-OBJECT SAFE) ====================
+    HANDLE whisper_job_ = nullptr;
+    HANDLE whisper_proc_ = nullptr;
+    INTERNET_PORT whisper_port_ = 18741;
+    std::atomic<bool> whisper_ready_{ false };
+    std::mutex utt_mtx_;
+    std::deque<std::vector<int16_t>> utt_queue_;
+    HANDLE h_utt_evt_ = nullptr;
     WaveMicRecorder mic_;
+    EnergyVadSegmenter vad_;
 
-    void shutdownSherpaWorker() {
-        child_ready_.store(false, std::memory_order_relaxed);
-        child_alive_.store(false, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(child_io_mtx_);
-            if (child_stdin_w_) {
-                sendIpcFrame(child_stdin_w_, kIpcShutdown, nullptr, 0);
-                CloseHandle(child_stdin_w_);
-                child_stdin_w_ = nullptr;
-            }
-        }
-        if (child_proc_) {
-            if (WaitForSingleObject(child_proc_, 600) == WAIT_TIMEOUT) {
-                TerminateProcess(child_proc_, 0);
-            }
-            CloseHandle(child_proc_);
-            child_proc_ = nullptr;
-        }
-        if (child_stdout_r_) {
-            CloseHandle(child_stdout_r_);
-            child_stdout_r_ = nullptr;
-        }
-        if (child_reader_thread_.joinable()) {
-            child_reader_thread_.join();
-        }
-        {
-            std::lock_guard<std::mutex> lk(audio_q_mtx_);
-            pending_pcm_.clear();
+    void ensureJobObject() {
+        if (whisper_job_) return;
+        whisper_job_ = CreateJobObjectW(nullptr, nullptr);
+        if (whisper_job_) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(whisper_job_, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
         }
     }
 
-    bool ensureSherpaWorkerRunning() {
-        if (child_alive_.load(std::memory_order_relaxed) && child_proc_) {
-            DWORD code = 0;
-            if (GetExitCodeProcess(child_proc_, &code) && code == STILL_ACTIVE) return true;
+    bool isWhisperServerAlive() const {
+        if (!whisper_proc_) return false;
+        DWORD code = 0;
+        return GetExitCodeProcess(whisper_proc_, &code) && code == STILL_ACTIVE;
+    }
+
+    void stopWhisperServer() {
+        whisper_ready_.store(false, std::memory_order_relaxed);
+        if (whisper_proc_) {
+            TerminateProcess(whisper_proc_, 0);
+            WaitForSingleObject(whisper_proc_, 500);
+            CloseHandle(whisper_proc_);
+            whisper_proc_ = nullptr;
         }
-        shutdownSherpaWorker();
+    }
 
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
+    bool spawnWhisperServerAsync(const WhisperFiles& wf) {
+        if (isWhisperServerAlive()) return true;
+        stopWhisperServer();
+        if (!wf.hasServer()) return false;
 
-        HANDLE hInR = nullptr, hInW = nullptr, hOutR = nullptr, hOutW = nullptr;
-        if (!CreatePipe(&hInR, &hInW, &sa, 65536) || !CreatePipe(&hOutR, &hOutW, &sa, 16384)) {
-            if (hInR) CloseHandle(hInR);
-            if (hInW) CloseHandle(hInW);
-            if (hOutR) CloseHandle(hOutR);
-            if (hOutW) CloseHandle(hOutW);
-            return false;
-        }
-        SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
+        ensureJobObject();
+        unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 4u);
 
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring cmdLine = std::wstring(L"\"") + exePath + L"\" --voice-worker";
-
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        si.hStdInput  = hInR;
-        si.hStdOutput = hOutW;
-        si.hStdError  = hOutW;
-
-        PROCESS_INFORMATION pi{};
-        BOOL ok = CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, TRUE,
-            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
-
-        CloseHandle(hInR);
-        CloseHandle(hOutW);
-
-        if (!ok) {
-            CloseHandle(hInW);
-            CloseHandle(hOutR);
-            return false;
-        }
-        CloseHandle(pi.hThread);
-
-        child_proc_ = pi.hProcess;
-        child_stdin_w_ = hInW;
-        child_stdout_r_ = hOutR;
-        child_ready_.store(false, std::memory_order_relaxed);
-        child_alive_.store(true, std::memory_order_relaxed);
-
-        child_reader_thread_ = std::thread([this]() {
-            uint8_t type = 0;
-            std::vector<uint8_t> payload;
-            while (child_alive_.load(std::memory_order_relaxed) && recvIpcFrame(child_stdout_r_, type, payload)) {
-                std::string utf8(reinterpret_cast<const char*>(payload.data()), payload.size());
-                std::wstring wtxt = AppConfig::fromUtf8(utf8);
-                if (type == kIpcReady) {
-                    child_ready_.store(true, std::memory_order_relaxed);
-                    flushPendingAudioToWorker();
-                    if (h_transcript_evt_) SetEvent(h_transcript_evt_);
-                } else if (type == kIpcPartial || type == kIpcFinal) {
-                    {
-                        std::lock_guard<std::mutex> lk(transcript_mtx_);
-                        transcript_q_.push_back({ type == kIpcFinal, std::move(wtxt) });
-                    }
-                    if (h_transcript_evt_) SetEvent(h_transcript_evt_);
-                } else if (type == kIpcError) {
-                    overlay_.postPill(host_hwnd_, ui_msg_, L"Voice: " + wtxt, true, false);
-                    break;
-                }
+        auto trySpawn = [&](bool fullFlags) -> bool {
+            std::wstring cmd = L"\"" + wf.server_exe + L"\" -m \"" + wf.model_bin +
+                               L"\" --host 127.0.0.1 --port " + std::to_wstring(whisper_port_) +
+                               L" -l en -t " + std::to_wstring(threads);
+            if (fullFlags) {
+                cmd += L" --no-timestamps -nc -sns -fa";
             }
-            child_alive_.store(false, std::memory_order_relaxed);
-            child_ready_.store(false, std::memory_order_relaxed);
-        });
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+
+            PROCESS_INFORMATION pi{};
+            BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, wf.voice_dir.c_str(), &si, &pi);
+            if (!ok) return false;
+            CloseHandle(pi.hThread);
+            if (whisper_job_) AssignProcessToJobObject(whisper_job_, pi.hProcess);
+            whisper_proc_ = pi.hProcess;
+            return true;
+        };
+
+        if (!trySpawn(true)) {
+            if (!trySpawn(false)) return false;
+        }
+        whisper_ready_.store(false, std::memory_order_relaxed);
         return true;
     }
 
-    void flushPendingAudioToWorker() {
-        if (!child_ready_.load(std::memory_order_relaxed)) return;
-        std::deque<std::vector<uint8_t>> batch;
-        {
-            std::lock_guard<std::mutex> lk(audio_q_mtx_);
-            batch.swap(pending_pcm_);
-        }
-        std::lock_guard<std::mutex> ioLk(child_io_mtx_);
-        if (!child_stdin_w_) return;
-        for (const auto& chunk : batch) {
-            if (!sendIpcFrame(child_stdin_w_, kIpcAudio, chunk.data(), static_cast<uint32_t>(chunk.size()))) break;
-        }
-    }
-
-    void pushMicAudio(const int16_t* samples, size_t count) {
-        if (!samples || count == 0) return;
-        const size_t bytes = count * sizeof(int16_t);
-        if (child_ready_.load(std::memory_order_relaxed)) {
-            flushPendingAudioToWorker();
-            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
-            if (child_stdin_w_) {
-                sendIpcFrame(child_stdin_w_, kIpcAudio, samples, static_cast<uint32_t>(bytes));
+    bool waitWhisperServerReady(const WhisperFiles& wf, DWORD timeoutMs) {
+        if (whisper_ready_.load(std::memory_order_relaxed) && isWhisperServerAlive()) return true;
+        if (!isWhisperServerAlive()) {
+            // If full-flag launch exited immediately (older whisper-server build), retry with minimal flags!
+            if (!wf.hasServer()) return false;
+            unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 4u);
+            std::wstring cmd = L"\"" + wf.server_exe + L"\" -m \"" + wf.model_bin +
+                               L"\" --host 127.0.0.1 --port " + std::to_wstring(whisper_port_) +
+                               L" -l en -t " + std::to_wstring(threads);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                    CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, wf.voice_dir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread);
+                if (whisper_job_) AssignProcessToJobObject(whisper_job_, pi.hProcess);
+                whisper_proc_ = pi.hProcess;
+            } else {
+                return false;
             }
-            return;
         }
-        // Worker still warming up (~250-450ms cold start) -> buffer PCM so ZERO first syllables are clipped!
-        std::lock_guard<std::mutex> lk(audio_q_mtx_);
-        if (pending_pcm_.size() < 40) { // Cap at 4s buffer
-            std::vector<uint8_t> buf(bytes);
-            memcpy(buf.data(), samples, bytes);
-            pending_pcm_.push_back(std::move(buf));
+
+        ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline && isWhisperServerAlive()) {
+            if (whisperServerHealthCheck(whisper_port_)) {
+                whisper_ready_.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            Sleep(35);
         }
+        return false;
     }
 
-    // Main host control loop (automatically uses 0 MB Idle Sherpa-ONNX if voice\ exists, else SAPI 5.4 fallback!)
     void workerLoop() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         rebuildAppAndFileCatalogs();
 
-        // Check if Sherpa-ONNX DLL + Zipformer model exist in voice\ (zero DLLs loaded in main .exe!)
-        bool useSherpa = discoverSherpaModelFiles().valid();
+        WhisperFiles wf = discoverWhisperFiles();
+        bool useWhisper = wf.valid();
 
-        // Lazy SAPI fallback handles (only initialized if voice\ Sherpa-ONNX isn't present)
         ISpRecognizer* reco = nullptr;
         ISpRecoContext* ctx = nullptr;
         ISpRecoGrammar* gramCore = nullptr;
@@ -2324,7 +2261,7 @@ private:
         std::wstring initErr;
         bool sapiOk = false;
 
-        if (!useSherpa) {
+        if (!useWhisper) {
             sapiOk = initSapiOnWorker(reco, ctx, gramCore, gramFiles, gramScreen, langId, hSapiEvt, initErr);
             if (sapiOk) {
                 buildStaticCoreAndAppsGrammar(gramCore);
@@ -2383,14 +2320,14 @@ private:
                 disambigKind = kind;
                 disambigHits = grp.hits;
                 overlay_.postBadges(host_hwnd_, ui_msg_, disambigHits, true);
-                if (!useSherpa && sapiOk) updateDynamicScreenGrammar(gramScreen, curScreenGroups, false, true);
+                if (!useWhisper && sapiOk) updateDynamicScreenGrammar(gramScreen, curScreenGroups, false, true);
                 overlay_.postPill(host_hwnd_, ui_msg_,
                     L"Say 1-" + std::to_wstring(std::min<size_t>(disambigHits.size(), 9)) +
                     L" for \"" + grp.display_label + L"\"", true, true);
             }
         };
 
-        auto dispatchSherpaTranscript = [&](const std::wstring& rawText) {
+        auto dispatchWhisperTranscript = [&](const std::wstring& rawText) {
             std::wstring norm = normalizeTranscriptText(rawText);
             if (norm.empty()) return;
 
@@ -2460,17 +2397,17 @@ private:
 
             // 4. Explicit screen click verbs ("double click", "right click", "click")
             if (norm.rfind(L"double click ", 0) == 0) {
-                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(13)), 420);
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(13)), 400);
                 if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenDoubleClick);
                 return;
             }
             if (norm.rfind(L"right click ", 0) == 0) {
-                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(12)), 420);
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(12)), 400);
                 if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenRightClick);
                 return;
             }
             if (norm.rfind(L"click ", 0) == 0) {
-                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(6)), 400);
+                int idx = matchBestScreenGroup(curScreenGroups, AppConfig::trim(norm.substr(6)), 380);
                 if (idx >= 0) performScreenHit(static_cast<size_t>(idx), ActionKind::ScreenClick);
                 return;
             }
@@ -2480,7 +2417,7 @@ private:
                 bool isOpen = (norm.rfind(L"open ", 0) == 0);
                 std::wstring tgt = AppConfig::trim(norm.substr(isOpen ? 5 : 7));
                 if (isOpen) {
-                    int sIdx = matchBestScreenGroup(curScreenGroups, tgt, 520);
+                    int sIdx = matchBestScreenGroup(curScreenGroups, tgt, 500);
                     if (sIdx >= 0) {
                         performScreenHit(static_cast<size_t>(sIdx), ActionKind::ScreenOpen);
                         return;
@@ -2489,7 +2426,7 @@ private:
                 std::wstring disp, act;
                 {
                     std::lock_guard<std::mutex> lk(catalog_mtx_);
-                    int aIdx = matchBestCatalogEntry(app_catalog_, tgt, 460);
+                    int aIdx = matchBestCatalogEntry(app_catalog_, tgt, 440);
                     if (aIdx >= 0) {
                         disp = app_catalog_[static_cast<size_t>(aIdx)].display;
                         act = app_catalog_[static_cast<size_t>(aIdx)].path_or_action;
@@ -2505,14 +2442,41 @@ private:
 
             // 6. Immediate bare-word screen click ("<text>" directly without saying "click"!)
             if (!cfg_ || cfg_->voice_bare_click) {
-                int sIdx = matchBestScreenGroup(curScreenGroups, norm, 520);
+                int sIdx = matchBestScreenGroup(curScreenGroups, norm, 500);
                 if (sIdx >= 0) {
                     performScreenHit(static_cast<size_t>(sIdx), ActionKind::ScreenClick);
+                } else {
+                    overlay_.postPill(host_hwnd_, ui_msg_, L"Heard: \"" + norm + L"\"", true, true);
                 }
             }
         };
 
-        auto performScreenScanAndCommit = [&](const wchar_t* pillPrefix, bool pushHotwords) {
+        auto transcribeAndDispatchPcm = [&](const std::vector<int16_t>& pcm, bool showListeningAfter) {
+            if (pcm.size() < 2400) return; // < 150ms noise burst
+            overlay_.postPill(host_hwnd_, ui_msg_, L"Transcribing...", true, false);
+            std::vector<uint8_t> wav = buildWav16kMono(pcm.data(), pcm.size());
+            std::string prompt = buildWhisperScreenPrompt(curScreenGroups);
+            std::string textUtf8;
+            bool ok = false;
+            if (wf.hasServer()) {
+                if (waitWhisperServerReady(wf, 5000)) {
+                    ok = postWavToWhisperServer(whisper_port_, wav, prompt, textUtf8);
+                }
+            } else if (wf.hasCli()) {
+                ok = runWhisperCliFallback(wf, wav, prompt, textUtf8);
+            }
+
+            if (ok && !textUtf8.empty()) {
+                dispatchWhisperTranscript(AppConfig::fromUtf8(textUtf8));
+            } else if (showListeningAfter && hold_active_.load(std::memory_order_relaxed)) {
+                std::wstring readyMsg = curScreenGroups.empty()
+                    ? L"Listening..."
+                    : (L"Listening (" + std::to_wstring(curScreenGroups.size()) + L" targets)");
+                overlay_.postPill(host_hwnd_, ui_msg_, readyMsg, true, true);
+            }
+        };
+
+        auto performScreenScanAndCommit = [&](const wchar_t* pillPrefix) {
             if (!cfg_) return;
             overlay_.postPill(host_hwnd_, ui_msg_, pillPrefix, true, false);
             HWND fg = GetForegroundWindow();
@@ -2526,13 +2490,7 @@ private:
             disambigHits.clear();
             overlay_.postBadges(host_hwnd_, ui_msg_, {}, false);
 
-            if (useSherpa) {
-                if (pushHotwords && child_alive_.load(std::memory_order_relaxed)) {
-                    std::string hw = buildHotwordsPayload(curScreenGroups);
-                    std::lock_guard<std::mutex> ioLk(child_io_mtx_);
-                    if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcHotwords, hw.data(), static_cast<uint32_t>(hw.size()));
-                }
-            } else if (sapiOk) {
+            if (!useWhisper && sapiOk) {
                 updateDynamicScreenGrammar(gramScreen, curScreenGroups, cfg_->voice_bare_click, false);
             }
 
@@ -2547,12 +2505,12 @@ private:
             DWORD nWaits = 0;
             waits[nWaits++] = h_stop_evt_;
             waits[nWaits++] = h_cmd_evt_;
-            if (h_transcript_evt_) waits[nWaits++] = h_transcript_evt_;
-            if (!useSherpa && sapiOk && hSapiEvt) waits[nWaits++] = hSapiEvt;
+            if (h_utt_evt_) waits[nWaits++] = h_utt_evt_;
+            if (!useWhisper && sapiOk && hSapiEvt) waits[nWaits++] = hSapiEvt;
 
             DWORD waitMs = INFINITE;
             if (sessionActive && watchScreenRefresh) waitMs = 140;
-            else if (useSherpa && !sessionActive && child_alive_.load(std::memory_order_relaxed)) waitMs = 1000;
+            else if (useWhisper && !sessionActive && isWhisperServerAlive()) waitMs = 1000;
 
             DWORD wr = WaitForMultipleObjects(nWaits, waits, FALSE, waitMs);
             if (wr == WAIT_OBJECT_0) break;
@@ -2568,14 +2526,16 @@ private:
                 }
                 if (cmd == kCmdReload) {
                     rebuildAppAndFileCatalogs();
-                    bool nowSherpa = discoverSherpaModelFiles().valid();
-                    if (nowSherpa != useSherpa) {
-                        useSherpa = nowSherpa;
-                        if (!useSherpa && !sapiOk) {
+                    wf = discoverWhisperFiles();
+                    bool nowWhisper = wf.valid();
+                    if (nowWhisper != useWhisper) {
+                        stopWhisperServer();
+                        useWhisper = nowWhisper;
+                        if (!useWhisper && !sapiOk) {
                             sapiOk = initSapiOnWorker(reco, ctx, gramCore, gramFiles, gramScreen, langId, hSapiEvt, initErr);
                         }
                     }
-                    if (!useSherpa && sapiOk) {
+                    if (!useWhisper && sapiOk) {
                         buildStaticCoreAndAppsGrammar(gramCore);
                         buildStaticFilesGrammar(gramFiles);
                     }
@@ -2588,34 +2548,32 @@ private:
                     cancel_scan_flag_.store(false, std::memory_order_relaxed);
                     lastReleaseTick = 0;
 
-                    if (useSherpa) {
-                        // Start 16 kHz mic capture IMMEDIATELY so zero first syllables are lost while worker spawns!
+                    if (useWhisper) {
+                        // Start 16 kHz mic capture IMMEDIATELY + spawn whisper-server.exe in parallel (0 clipped syllables!)
+                        vad_.reset();
                         {
-                            std::lock_guard<std::mutex> lk(audio_q_mtx_);
-                            pending_pcm_.clear();
+                            std::lock_guard<std::mutex> lk(utt_mtx_);
+                            utt_queue_.clear();
                         }
-                        {
-                            std::lock_guard<std::mutex> lk(transcript_mtx_);
-                            transcript_q_.clear();
-                        }
-                        mic_.start([this](const int16_t* s, size_t n) { pushMicAudio(s, n); });
-                        if (ensureSherpaWorkerRunning()) {
-                            performScreenScanAndCommit(L"Scanning screen...", false);
-                            std::string hw = buildHotwordsPayload(curScreenGroups);
-                            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
-                            if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcBegin, hw.data(), static_cast<uint32_t>(hw.size()));
-                            flushPendingAudioToWorker();
-                        } else {
-                            mic_.stop();
-                            overlay_.postPill(host_hwnd_, ui_msg_, L"Voice worker failed to start", true, false);
-                        }
+                        if (wf.hasServer()) spawnWhisperServerAsync(wf);
+                        mic_.start([this](const int16_t* s, size_t n) {
+                            auto finished = vad_.pushChunk(s, n);
+                            if (!finished.empty()) {
+                                {
+                                    std::lock_guard<std::mutex> lk(utt_mtx_);
+                                    utt_queue_.push_back(std::move(finished));
+                                }
+                                if (h_utt_evt_) SetEvent(h_utt_evt_);
+                            }
+                        });
+                        performScreenScanAndCommit(L"Scanning screen...");
                     } else {
                         if (!sapiOk) {
                             overlay_.postPill(host_hwnd_, ui_msg_, initErr.empty() ? L"Voice unavailable" : initErr, true, false);
                             continue;
                         }
                         reco->SetRecoState(SPRST_ACTIVE);
-                        performScreenScanAndCommit(L"Scanning screen...", false);
+                        performScreenScanAndCommit(L"Scanning screen...");
                     }
                 } else if (cmd == kCmdEndHold) {
                     sessionActive = false;
@@ -2623,31 +2581,19 @@ private:
                     sawChangeWaitingSettle = false;
                     cancel_scan_flag_.store(true, std::memory_order_relaxed);
 
-                    if (useSherpa) {
+                    if (useWhisper) {
                         mic_.stop();
-                        flushPendingAudioToWorker();
+                        // Instant flush on Right-Ctrl release (0 ms VAD wait for single Hold-Speak-Release commands!)
+                        std::vector<int16_t> tail = vad_.flushOnRelease();
+                        std::deque<std::vector<int16_t>> pending;
                         {
-                            std::lock_guard<std::mutex> ioLk(child_io_mtx_);
-                            if (child_stdin_w_) sendIpcFrame(child_stdin_w_, kIpcEnd, nullptr, 0);
+                            std::lock_guard<std::mutex> lk(utt_mtx_);
+                            pending.swap(utt_queue_);
+                            if (h_utt_evt_) ResetEvent(h_utt_evt_);
                         }
-                        // Briefly wait (up to 350ms) for tail flush final utterance so single Hold-Speak-Release clicks execute!
-                        ULONGLONG waitEnd = GetTickCount64() + 350ULL;
-                        while (GetTickCount64() < waitEnd && child_alive_.load(std::memory_order_relaxed)) {
-                            std::pair<bool, std::wstring> item;
-                            bool gotFinal = false;
-                            {
-                                std::lock_guard<std::mutex> lk(transcript_mtx_);
-                                while (!transcript_q_.empty()) {
-                                    item = std::move(transcript_q_.front());
-                                    transcript_q_.pop_front();
-                                    if (item.first) { gotFinal = true; break; }
-                                }
-                            }
-                            if (gotFinal) {
-                                dispatchSherpaTranscript(item.second);
-                                break;
-                            }
-                            Sleep(15);
+                        if (!tail.empty()) pending.push_back(std::move(tail));
+                        for (const auto& utt : pending) {
+                            transcribeAndDispatchPcm(utt, false);
                         }
                         lastReleaseTick = GetTickCount64();
                     } else if (sapiOk && reco) {
@@ -2664,25 +2610,22 @@ private:
                 }
             }
 
-            // 2a. Handle live Sherpa-ONNX partial & final transcripts while Ctrl is held
-            if (useSherpa && sessionActive && hold_active_.load(std::memory_order_relaxed)) {
-                std::deque<std::pair<bool, std::wstring>> items;
+            // 2a. Handle completed mid-hold chained utterances while Right Ctrl stays held
+            if (useWhisper && sessionActive && hold_active_.load(std::memory_order_relaxed)) {
+                std::deque<std::vector<int16_t>> readyUtts;
                 {
-                    std::lock_guard<std::mutex> lk(transcript_mtx_);
-                    items.swap(transcript_q_);
-                    if (h_transcript_evt_) ResetEvent(h_transcript_evt_);
+                    std::lock_guard<std::mutex> lk(utt_mtx_);
+                    readyUtts.swap(utt_queue_);
+                    if (h_utt_evt_) ResetEvent(h_utt_evt_);
                 }
-                for (const auto& [isFinal, txt] : items) {
-                    if (isFinal) {
-                        dispatchSherpaTranscript(txt);
-                    } else if (!txt.empty() && !disambigActive) {
-                        overlay_.postPill(host_hwnd_, ui_msg_, L"\"" + txt + L"\"", true, true);
-                    }
+                for (const auto& utt : readyUtts) {
+                    if (!hold_active_.load(std::memory_order_relaxed)) break;
+                    transcribeAndDispatchPcm(utt, true);
                 }
             }
 
-            // 2b. Handle SAPI fallback recognition events when Sherpa-ONNX isn't installed
-            if (!useSherpa && sapiOk && hSapiEvt && sessionActive) {
+            // 2b. Handle SAPI fallback recognition events when whisper.cpp isn't placed in voice\ yet
+            if (!useWhisper && sapiOk && hSapiEvt && sessionActive) {
                 SPEVENT ev{};
                 while (ctx && ctx->GetEvents(1, &ev, nullptr) == S_OK) {
                     if (ev.eEventId == SPEI_RECOGNITION && ev.lParam && hold_active_.load(std::memory_order_relaxed)) {
@@ -2738,7 +2681,7 @@ private:
                 }
             }
 
-            // 3. Event-driven post-action screen refresh watcher -> automatic re-OCR without releasing Ctrl!
+            // 3. Event-driven post-action screen refresh watcher -> automatic re-OCR without releasing Right Ctrl!
             if (sessionActive && watchScreenRefresh && !disambigActive && hold_active_.load(std::memory_order_relaxed)) {
                 ULONGLONG now = GetTickCount64();
                 if ((now - watchStartTick) > 3500ULL) {
@@ -2768,25 +2711,26 @@ private:
                             } else if ((now - changeDetectedTick) >= 140ULL) {
                                 watchScreenRefresh = false;
                                 sawChangeWaitingSettle = false;
-                                performScreenScanAndCommit(L"Re-scanning screen...", true);
+                                performScreenScanAndCommit(L"Re-scanning screen...");
                             }
                         }
                     }
                 }
             }
 
-            // 4. 0 MB Idle Auto-Unload: shut down Sherpa-ONNX worker process cleanly after idle timeout!
-            if (useSherpa && !sessionActive && child_alive_.load(std::memory_order_relaxed) && lastReleaseTick > 0) {
+            // 4. 0 MB Idle Auto-Unload: terminate whisper-server.exe cleanly after idle timeout!
+            if (useWhisper && !sessionActive && isWhisperServerAlive() && lastReleaseTick > 0) {
                 ULONGLONG idleLimitMs = static_cast<ULONGLONG>(cfg_ ? std::clamp(cfg_->voice_worker_idle_sec, 15, 300) : 60) * 1000ULL;
                 if ((GetTickCount64() - lastReleaseTick) >= idleLimitMs) {
-                    shutdownSherpaWorker();
+                    stopWhisperServer();
                     lastReleaseTick = 0;
                 }
             }
         }
 
         mic_.stop();
-        shutdownSherpaWorker();
+        stopWhisperServer();
+        if (whisper_job_) { CloseHandle(whisper_job_); whisper_job_ = nullptr; }
         if (reco) reco->SetRecoState(SPRST_INACTIVE);
         if (gramScreen) gramScreen->Release();
         if (gramFiles) gramFiles->Release();
@@ -2821,6 +2765,22 @@ public:
         shutdown();
     }
 
+    // Kept for backward compatibility with main.cpp --voice-worker check (whisper-server.exe runs directly as its own process)
+    static int runVoiceWorkerProcess() {
+        return 0;
+    }
+
+    static std::wstring getDetectedEngineSummary() {
+        WhisperFiles wf = discoverWhisperFiles();
+        if (wf.hasServer()) {
+            return L"Engine: whisper.cpp server (" + wf.model_name + L", 0 MB idle). Hold Right Ctrl -> speak screen text, 'open <app>', or 'open file <name>'.";
+        }
+        if (wf.hasCli()) {
+            return L"Engine: whisper.cpp CLI (" + wf.model_name + L", 0 MB idle). Hold Right Ctrl -> speak screen text, 'open <app>', or 'open file <name>'.";
+        }
+        return L"Engine: Windows SAPI fallback. For whisper.cpp (0 MB idle), put whisper-server.exe (+ DLLs) & a ggml-*.bin model in voice\\ next to .exe.";
+    }
+
     void init(HINSTANCE hInst, HWND hostHwnd, AppConfig* cfg, UINT uiOverlayMsg, UINT execCoreMsg, HostCallbacks cbs) {
         cfg_ = cfg;
         host_hwnd_ = hostHwnd;
@@ -2831,7 +2791,7 @@ public:
         overlay_.create(hInst, cfg_);
         h_stop_evt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         h_cmd_evt_  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        h_transcript_evt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        h_utt_evt_  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         worker_ = std::thread([this]() { workerLoop(); });
     }
 
@@ -2842,7 +2802,7 @@ public:
         if (worker_.joinable()) worker_.join();
         if (h_stop_evt_) { CloseHandle(h_stop_evt_); h_stop_evt_ = nullptr; }
         if (h_cmd_evt_) { CloseHandle(h_cmd_evt_); h_cmd_evt_ = nullptr; }
-        if (h_transcript_evt_) { CloseHandle(h_transcript_evt_); h_transcript_evt_ = nullptr; }
+        if (h_utt_evt_) { CloseHandle(h_utt_evt_); h_utt_evt_ = nullptr; }
         overlay_.destroy();
     }
 
