@@ -688,10 +688,12 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        // If vision filter excluded all models on an OpenAI-compatible provider, allow primary model anyway
+        // Never route image prompts to known text-only models (e.g. gpt-oss-120b / gpt-oss-20b);
+        // only allow primary fallback if it is not explicitly text-only (custom/unknown model ID).
         if (ordered.empty() && hasImages) {
             const auto& p = providers[static_cast<size_t>(first)];
-            if (p.isConfigured() && !p.active_model.empty() && !isDisabled(p.id, p.active_model)) {
+            if (p.isConfigured() && !p.active_model.empty() && !isDisabled(p.id, p.active_model) &&
+                toLower(p.active_model).find(L"gpt-oss") == std::wstring::npos) {
                 ordered.push_back({ first, p.id, p.name, p.base_url, p.format, HttpUtils::sanitizeApiKey(p.api_key), p.active_model });
             }
         }
@@ -1067,32 +1069,91 @@ class QuickAnswerPlugin : public IPlugin {
                                               bool useStream = true) {
         const std::wstring lowModel = toLower(model);
         const std::wstring lowUrl = toLower(baseUrl);
-        const std::wstring effThink = AiModels::clampThinkingLevel(0, model, requestedThinkingLevel);
+        const std::wstring effThink = AiModels::clampThinkingLevel(baseUrl, model, requestedThinkingLevel);
         const bool isReasoner = AiModels::isReasoningModel(0, model);
         const bool visionOk = AiModels::isVisionModel(0, model);
-        const bool isNim = (lowUrl.find(L"nvidia.com") != std::wstring::npos);
-        const bool isGemini = (lowUrl.find(L"googleapis.com") != std::wstring::npos || AiModels::isGeminiModel(model));
+        const bool isGroq = (lowUrl.find(L"groq.com") != std::wstring::npos);
+        const bool isNim  = (lowUrl.find(L"nvidia.com") != std::wstring::npos);
+        const bool isGoogle = (lowUrl.find(L"googleapis.com") != std::wstring::npos || AiModels::isGeminiModel(model));
         const bool isGemma = AiModels::isGemmaModel(model);
 
         std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                            "\",\"stream\":" + (useStream ? "true" : "false");
 
         if (!minimalPayload && isReasoner && effThink != L"off") {
-            if (isNim && (lowModel.find(L"qwen3") != std::wstring::npos || lowModel.find(L"qwq") != std::wstring::npos ||
-                          lowModel.find(L"nemotron-3") != std::wstring::npos)) {
-                body += std::string(",\"chat_template_kwargs\":{\"enable_thinking\":") +
-                        ((effThink != L"minimal") ? "true}" : "false}");
-            } else if (isNim && (lowModel.find(L"kimi-k2") != std::wstring::npos || lowModel.find(L"deepseek") != std::wstring::npos)) {
-                body += std::string(",\"chat_template_kwargs\":{\"thinking\":") +
-                        ((effThink != L"minimal") ? "true}" : "false}");
-            } else if (isNim && lowModel.find(L"minimax-m3") != std::wstring::npos) {
-                std::string mode = (effThink == L"minimal") ? "disabled" : ((effThink == L"high") ? "enabled" : "adaptive");
-                body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"" + mode + "\"}";
-            } else if (isGemini) {
-                // Google Gemini OpenAI-compatible reasoning_effort mapping:
-                // - Gemini 2.5 (non-Pro): "none" disables thinking cleanly for instant responses
-                // - Gemini 3 Flash / 3.1 Flash-Lite / Helium: supports "minimal" directly (rejects "none")
-                // - Gemini 4 Hydrogen / Neon / Helium: natively supports "xhigh"
+            if (isGroq) {
+                // Official Groq Chat Completions API (https://console.groq.com/docs/reasoning)
+                if (lowModel.find(L"gpt-oss") != std::wstring::npos) {
+                    // GPT-OSS 120B / 20B: reasoning_effort (low|medium|high) + include_reasoning (true|false)
+                    // Note: include_reasoning and reasoning_format are mutually exclusive on Groq!
+                    std::string effApi = AppConfig::toUtf8(effThink);
+                    body += ",\"reasoning_effort\":\"" + effApi + "\"";
+                    body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
+                } else if (lowModel.find(L"qwen3.8") != std::wstring::npos || lowModel.find(L"qwen3") != std::wstring::npos) {
+                    // Groq Qwen 3.8 27B: reasoning_effort (none|low|medium|high) + reasoning_format (parsed|hidden when thinking)
+                    if (effThink == L"minimal") {
+                        body += ",\"reasoning_effort\":\"none\"";
+                    } else {
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                        body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
+                    }
+                } else {
+                    std::string effApi = (effThink == L"minimal") ? "none" : AppConfig::toUtf8(effThink);
+                    body += ",\"reasoning_effort\":\"" + effApi + "\"";
+                }
+            } else if (isNim) {
+                // Official NVIDIA NIM Chat Completions API (https://build.nvidia.com & https://docs.nvidia.com/nim)
+                if (lowModel.find(L"qwen3.8") != std::wstring::npos) {
+                    // Qwen3.8-27B on NIM: off -> chat_template_kwargs.enable_thinking=false; on -> reasoning_effort (low|medium|xhigh)
+                    if (effThink == L"minimal") {
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                    } else {
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                    }
+                } else if (lowModel.find(L"minimax-m3") != std::wstring::npos) {
+                    // MiniMax-M3.1-Flash on NIM: disabled via thinking_mode=disabled; enabled via thinking_mode=enabled + reasoning_effort (low|high|max)
+                    if (effThink == L"minimal") {
+                        body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"disabled\"}";
+                    } else {
+                        body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"enabled\"},\"reasoning_effort\":\"" +
+                                AppConfig::toUtf8(effThink) + "\"";
+                    }
+                } else if (lowModel.find(L"kimi-k3") != std::wstring::npos) {
+                    // Kimi-K3.1-Pro on NIM: off via thinking=false; on via reasoning_effort (low|high|max — medium/minimal return HTTP 400!)
+                    if (effThink == L"minimal") {
+                        body += ",\"chat_template_kwargs\":{\"thinking\":false}";
+                    } else {
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                    }
+                } else if (lowModel.find(L"nemotron-3.5") != std::wstring::npos) {
+                    // Nemotron-3.5-Super-VL-120B-A12B on NIM: chat_template_kwargs only (enable_thinking + medium_effort)
+                    if (effThink == L"minimal") {
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                    } else if (effThink == L"medium") {
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"medium_effort\":true}";
+                    } else {
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":true}";
+                    }
+                } else if (lowModel.find(L"glm-5.3") != std::wstring::npos) {
+                    // GLM-5.3-Flash on NIM: always reasons; reasoning_effort (low|high|max) + clear_thinking=true for chat
+                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) +
+                            "\",\"chat_template_kwargs\":{\"clear_thinking\":true}";
+                } else if (lowModel.find(L"qwen3") != std::wstring::npos || lowModel.find(L"qwq") != std::wstring::npos ||
+                           lowModel.find(L"nemotron-3") != std::wstring::npos) {
+                    body += std::string(",\"chat_template_kwargs\":{\"enable_thinking\":") +
+                            ((effThink != L"minimal") ? "true}" : "false}");
+                } else if (lowModel.find(L"kimi-k2") != std::wstring::npos || lowModel.find(L"deepseek") != std::wstring::npos) {
+                    body += std::string(",\"chat_template_kwargs\":{\"thinking\":") +
+                            ((effThink != L"minimal") ? "true}" : "false}");
+                } else {
+                    std::string effApi = (effThink == L"minimal") ? "none" : AppConfig::toUtf8(effThink);
+                    body += ",\"reasoning_effort\":\"" + effApi + "\"";
+                }
+            } else if (isGoogle) {
+                // Official Google Gemini OpenAI-compatible API (https://aistudio.google.com/docs/openai)
+                // - gemini-flash-latest / gemini-flash-lite-latest (Gemini 3.x): minimal | low | medium | high (never "none")
+                // - gemini-helium: minimal | low | medium | high | xhigh
+                // - gemini-2.5 (non-Pro): "none" disables thinking
                 std::string effApi = AppConfig::toUtf8(effThink);
                 if (effThink == L"minimal" && lowModel.find(L"gemini-2.5") != std::wstring::npos &&
                     lowModel.find(L"pro") == std::wstring::npos) {
@@ -1100,23 +1161,16 @@ class QuickAnswerPlugin : public IPlugin {
                 }
                 body += ",\"reasoning_effort\":\"" + effApi + "\"";
             } else {
-                std::string effApi = (effThink == L"minimal") ? "none" : ((effThink == L"xhigh") ? "high" : AppConfig::toUtf8(effThink));
-                if (effApi == "none" && (lowModel.find(L"gpt-oss") != std::wstring::npos || lowModel.find(L"kimi-k3") != std::wstring::npos)) {
-                    effApi = "low";
-                }
+                std::string effApi = (effThink == L"minimal") ? "none"
+                    : ((effThink == L"xhigh" || effThink == L"max") ? "high" : AppConfig::toUtf8(effThink));
                 body += ",\"reasoning_effort\":\"" + effApi + "\"";
-            }
-            if (lowUrl.find(L"groq.com") != std::wstring::npos && lowModel.find(L"qwen3") != std::wstring::npos) {
-                body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
             }
         }
 
         // Optional per-model output token cap (omitted when 0/unset so provider/model default applies)
         if (!minimalPayload && maxTokens > 0) {
             const bool useCompletionTokensKey =
-                (lowUrl.find(L"openai.com") != std::wstring::npos ||
-                 lowUrl.find(L"groq.com") != std::wstring::npos ||
-                 lowUrl.find(L"googleapis.com") != std::wstring::npos);
+                (lowUrl.find(L"openai.com") != std::wstring::npos || isGroq);
             body += useCompletionTokensKey
                 ? (",\"max_completion_tokens\":" + std::to_string(maxTokens))
                 : (",\"max_tokens\":" + std::to_string(maxTokens));
@@ -1142,9 +1196,11 @@ class QuickAnswerPlugin : public IPlugin {
             budgetChars += turnLen;
             startIdx = idx;
         }
-        size_t imgStartIdx = (list.size() > 2) ? (list.size() - 2) : 0;
+        size_t endIdx = list.size();
+        while (endIdx > startIdx && !list[endIdx - 1].is_user) endIdx--;
+        size_t imgStartIdx = (endIdx > 2) ? (endIdx - 2) : 0;
 
-        for (size_t i = startIdx; i < list.size(); ++i) {
+        for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& t = list[i];
             std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
             std::string role = t.is_user ? "user" : "assistant";
@@ -1365,7 +1421,11 @@ class QuickAnswerPlugin : public IPlugin {
                 cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
             );
             if (candidates.empty()) {
-                showError(L"No Enabled Models", L"Open Settings -> AI -> Models to enable a model, click Refresh Models, or add a custom model ID.");
+                if (hasImages) {
+                    showError(L"Vision Not Supported", L"The active model is text-only and does not support images. Switch to a vision model (e.g. Qwen 3.8, Gemini, Nemotron VL, Kimi K3.1, MiniMax M3.1, or GLM 5.3).");
+                } else {
+                    showError(L"No Enabled Models", L"Open Settings -> AI -> Models to enable a model, click Refresh Models, or add a custom model ID.");
+                }
                 return;
             }
 
@@ -1736,7 +1796,7 @@ public:
         ctx_->config->ai_provider = p;
         if (auto* prof = ctx_->config->getProvider(p)) {
             prof->active_model = model;
-            ctx_->config->ai_thinking_level = AiModels::clampThinkingLevel(prof->format, model, ctx_->config->ai_thinking_level);
+            ctx_->config->ai_thinking_level = AiModels::clampThinkingLevel(prof->base_url, model, ctx_->config->ai_thinking_level);
         }
         ctx_->config->save();
 

@@ -1159,6 +1159,8 @@ namespace AiModels {
     inline bool isVisionModel(int /*format*/, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
+        // Explicitly text-only models (never send image_url parts!)
+        if (low.find(L"gpt-oss") != std::wstring::npos) return false;
         return (low.find(L"-vl") != std::wstring::npos ||
                 low.find(L"vl-") != std::wstring::npos ||
                 low.find(L"vision") != std::wstring::npos ||
@@ -1180,6 +1182,7 @@ namespace AiModels {
                 low.find(L"kimi-k2.6") != std::wstring::npos ||
                 low.find(L"kimi-k3") != std::wstring::npos ||
                 low.find(L"minimax-m3") != std::wstring::npos ||
+                low.find(L"glm-5.3") != std::wstring::npos ||
                 low.find(L"pixtral") != std::wstring::npos);
     }
 
@@ -1188,7 +1191,6 @@ namespace AiModels {
         std::wstring low = lowerCopy(model);
         if (isGemmaModel(model)) return false;
         if (low.find(L"gemini") != std::wstring::npos) {
-            // Gemini 2.5, Gemini 3, Gemini 4, and Gemini Helium support OpenAI-compatible reasoning_effort
             if (low.find(L"gemini-1.") != std::wstring::npos ||
                 low.find(L"gemini-2.0") != std::wstring::npos ||
                 low.find(L"-image") != std::wstring::npos) {
@@ -1219,9 +1221,15 @@ namespace AiModels {
                 low.find(L"reasoning") != std::wstring::npos);
     }
 
-    inline std::vector<std::wstring> validThinkingLevels(int format, const std::wstring& model) {
-        if (model.empty() || !isReasoningModel(format, model)) return {};
+    // Provider- and model-exact supported thinking levels matching each vendor's official API docs
+    inline std::vector<std::wstring> validThinkingLevels(const std::wstring& baseUrl, const std::wstring& model) {
+        if (model.empty() || !isReasoningModel(0, model)) return {};
         std::wstring low = lowerCopy(model);
+        std::wstring lowUrl = lowerCopy(baseUrl);
+        bool isGroq = (lowUrl.find(L"groq.com") != std::wstring::npos);
+        bool isNim  = (lowUrl.find(L"nvidia.com") != std::wstring::npos);
+
+        // 1. Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai)
         if (low.find(L"gemini") != std::wstring::npos) {
             if (low.find(L"gemini-helium") != std::wstring::npos) {
                 return { L"minimal", L"low", L"medium", L"high", L"xhigh" };
@@ -1239,38 +1247,89 @@ namespace AiModels {
                 low.find(L"gemini-3.0-pro") != std::wstring::npos) {
                 return { L"low", L"high" };
             }
+            // gemini-flash-latest, gemini-flash-lite-latest, gemini-3-flash, gemini-3.1-flash-lite, gemini-2.5-flash
             return { L"minimal", L"low", L"medium", L"high" };
         }
-        if (low.find(L"gpt-oss") != std::wstring::npos || low.find(L"kimi-k3") != std::wstring::npos) {
+
+        // 2. Groq GPT-OSS 120B / 20B (reasoning_effort: low | medium | high; cannot disable)
+        if (low.find(L"gpt-oss") != std::wstring::npos) {
             return { L"low", L"medium", L"high" };
         }
-        if (low.find(L"glm-5.3") != std::wstring::npos) {
-            return { L"low", L"high", L"xhigh" };
+
+        // 3. Qwen 3.8 27B: Groq supports none/low/medium/high; NVIDIA NIM supports off/low/medium/xhigh
+        if (low.find(L"qwen3.8") != std::wstring::npos) {
+            if (isGroq) return { L"minimal", L"low", L"medium", L"high" };
+            if (isNim)  return { L"minimal", L"low", L"medium", L"xhigh" };
+            return { L"minimal", L"low", L"medium", L"high" };
         }
+
+        // 4. NVIDIA NIM MiniMax-M3.1-Flash (off via thinking_mode=disabled; enabled via low | high | max)
+        if (low.find(L"minimax-m3") != std::wstring::npos) {
+            if (isNim) return { L"minimal", L"low", L"high", L"max" };
+            return { L"minimal", L"low", L"medium", L"high" };
+        }
+
+        // 5. NVIDIA NIM Kimi K3.1 Pro (off via thinking=false; reasoning_effort: low | high | max; medium/minimal return HTTP 400!)
+        if (low.find(L"kimi-k3") != std::wstring::npos) {
+            return { L"minimal", L"low", L"high", L"max" };
+        }
+
+        // 6. NVIDIA NIM Nemotron 3.5 Super VL 120B (chat_template_kwargs: off | medium_effort | on)
+        if (low.find(L"nemotron-3.5") != std::wstring::npos) {
+            return { L"minimal", L"medium", L"high" };
+        }
+
+        // 7. NVIDIA NIM GLM-5.3-Flash (always reasons; reasoning_effort: low | high | max)
+        if (low.find(L"glm-5.3") != std::wstring::npos) {
+            return { L"low", L"high", L"max" };
+        }
+
         if (low.find(L"deepseek-r1") != std::wstring::npos || low.find(L"qwq") != std::wstring::npos) {
             return { L"minimal", L"high" };
         }
         return { L"minimal", L"low", L"medium", L"high" };
     }
 
-    inline std::wstring clampThinkingLevel(int format, const std::wstring& model, const std::wstring& requested) {
-        auto valid = validThinkingLevels(format, model);
+    inline std::vector<std::wstring> validThinkingLevels(int /*format*/, const std::wstring& model) {
+        return validThinkingLevels(std::wstring{}, model);
+    }
+
+    inline std::wstring clampThinkingLevel(const std::wstring& baseUrl, const std::wstring& model, const std::wstring& requested) {
+        auto valid = validThinkingLevels(baseUrl, model);
         if (valid.empty()) return L"off";
         std::wstring req = lowerCopy(AppConfig::trim(requested));
         if (req == L"none") req = L"minimal";
         if (req.empty()) req = valid.front();
-        for (const auto& v : valid) {
-            if (v == req) return v;
-        }
+
+        auto hasVal = [&](const wchar_t* target) {
+            for (const auto& v : valid) if (v == target) return true;
+            return false;
+        };
+        if (hasVal(req.c_str())) return req;
+
+        // Cross-model smooth mapping (e.g. xhigh <-> max, medium -> high on low/high/max models, low -> medium on Nemotron 3.5)
         if (req == L"minimal") return valid.front();
-        if (req == L"xhigh") return valid.back();
-        if (valid.size() == 2 && valid[0] == L"minimal" && valid[1] == L"high") {
-            return (req == L"minimal") ? L"minimal" : L"high";
+        if (req == L"xhigh" || req == L"max") return valid.back();
+        if (req == L"high") {
+            if (hasVal(L"xhigh")) return L"xhigh";
+            if (hasVal(L"max"))   return L"max";
+            return valid.back();
         }
         if (req == L"medium") {
-            for (const auto& v : valid) if (v == L"high") return v;
+            if (hasVal(L"high")) return L"high";
+            if (hasVal(L"low"))  return L"low";
+            return valid.front();
+        }
+        if (req == L"low") {
+            if (hasVal(L"medium")) return L"medium";
+            if (hasVal(L"high"))   return L"high";
+            return valid.front();
         }
         return valid.front();
+    }
+
+    inline std::wstring clampThinkingLevel(int /*format*/, const std::wstring& model, const std::wstring& requested) {
+        return clampThinkingLevel(std::wstring{}, model, requested);
     }
 
     inline std::wstring shortThinkingTag(const std::wstring& lvl) {
@@ -1280,6 +1339,7 @@ namespace AiModels {
         if (l == L"medium") return L"med";
         if (l == L"high") return L"high";
         if (l == L"xhigh") return L"xhigh";
+        if (l == L"max") return L"max";
         return L"";
     }
 
@@ -1290,6 +1350,7 @@ namespace AiModels {
         if (l == L"medium") return L"Medium";
         if (l == L"high") return L"High";
         if (l == L"xhigh") return L"XHigh";
+        if (l == L"max") return L"Max";
         return L"Off";
     }
 
@@ -1309,12 +1370,16 @@ namespace AiModels {
         return base;
     }
 
-    inline std::wstring formatCompactModelLabel(int format, const std::wstring& model, const std::wstring& requestedLevel) {
+    inline std::wstring formatCompactModelLabel(const std::wstring& baseUrl, const std::wstring& model, const std::wstring& requestedLevel) {
         if (model.empty()) return L"Select Model";
         std::wstring name = shortModelName(model);
         if (name.size() > 22) name = name.substr(0, 20) + L"..";
-        std::wstring eff = clampThinkingLevel(format, model, requestedLevel);
+        std::wstring eff = clampThinkingLevel(baseUrl, model, requestedLevel);
         return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
+    }
+
+    inline std::wstring formatCompactModelLabel(int /*format*/, const std::wstring& model, const std::wstring& requestedLevel) {
+        return formatCompactModelLabel(std::wstring{}, model, requestedLevel);
     }
 
     inline std::wstring formatModelPillLabel(const AppConfig& cfg, int providerIdx,
@@ -1323,10 +1388,10 @@ namespace AiModels {
             return cfg.ai_providers.empty() ? L"Add AI Provider" : L"Select Model";
         }
         const auto* p = cfg.getProvider(providerIdx);
-        int fmt = p ? p->format : 0;
+        std::wstring bUrl = p ? p->base_url : L"";
         std::wstring name = shortModelName(model);
         if (name.size() > 24) name = name.substr(0, 22) + L"..";
-        std::wstring eff = clampThinkingLevel(fmt, model, requestedLevel);
+        std::wstring eff = clampThinkingLevel(bUrl, model, requestedLevel);
         return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
     }
 

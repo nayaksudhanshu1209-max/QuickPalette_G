@@ -1319,7 +1319,7 @@ public:
     private:
 
     void attachClipboardImageToAi() {
-        if ((int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
+        if (!activeModelSupportsVision() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
         auto dir = std::filesystem::path(AppConfig::getExeDir()) / L"ai_images";
         std::wstring outPng = (dir / (L"paste_" + std::to_wstring(GetTickCount64()) + L".png")).wstring();
         int w = 0, h = 0;
@@ -1332,7 +1332,7 @@ public:
     }
 
     void pickImagesForAi() {
-        if (!isChatMode() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
+        if (!isChatMode() || !activeModelSupportsVision() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
         size_t remain = static_cast<size_t>(MAX_AI_IMAGES - (int)attached_ai_images_.size());
         // Preserve chat while file dialog takes focus
         bool prevPreserved = preserved_chat_;
@@ -2278,6 +2278,11 @@ private:
         return mixed.empty() ? L"" : mixed.front().model;
     }
 
+    bool activeModelSupportsVision() const {
+        std::wstring m = activeAiModel();
+        return !m.empty() && AiModels::isVisionModel(0, m);
+    }
+
     void refreshActiveAiTitle() {
         if (!config) return;
         std::lock_guard<std::mutex> lock(answer_mtx);
@@ -2300,7 +2305,7 @@ private:
         auto* prof = config->getProvider(pIdx);
         if (prof) {
             prof->active_model = model;
-            config->ai_thinking_level = AiModels::clampThinkingLevel(prof->format, model, level);
+            config->ai_thinking_level = AiModels::clampThinkingLevel(prof->base_url, model, level);
         }
         config->save();
         refreshActiveAiTitle();
@@ -2316,9 +2321,9 @@ private:
         const auto* prof = config->getProvider(pIdx);
         if (!prof) return;
         std::wstring m = activeAiModel();
-        auto valid = AiModels::validThinkingLevels(prof->format, m);
+        auto valid = AiModels::validThinkingLevels(prof->base_url, m);
         if (valid.empty()) return;
-        std::wstring cur = AiModels::clampThinkingLevel(prof->format, m, config->ai_thinking_level);
+        std::wstring cur = AiModels::clampThinkingLevel(prof->base_url, m, config->ai_thinking_level);
         size_t nextIdx = 0;
         for (size_t i = 0; i < valid.size(); ++i) {
             if (valid[i] == cur) { nextIdx = (i + 1) % valid.size(); break; }
@@ -2399,9 +2404,9 @@ private:
 
         // 1. Single-click Thinking toggle row (only shown when active model supports thinking)
         if (activeProf) {
-            auto validThink = AiModels::validThinkingLevels(activeProf->format, curModel);
+            auto validThink = AiModels::validThinkingLevels(activeProf->base_url, curModel);
             if (!validThink.empty()) {
-                std::wstring curLvl = AiModels::clampThinkingLevel(activeProf->format, curModel, config->ai_thinking_level);
+                std::wstring curLvl = AiModels::clampThinkingLevel(activeProf->base_url, curModel, config->ai_thinking_level);
                 menu_items.push_back({
                     L"Think: " + AiModels::friendlyThinkingLabel(curLvl) + L"  [cycle]",
                     [this]() {
@@ -3265,9 +3270,11 @@ private:
                                (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
             rightAnchor = (float)action_btn_rc_.left - 5.0f;
 
-            attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
-                               (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
-            rightAnchor = (float)attach_btn_rc_.left - 4.0f;
+            if (activeModelSupportsVision()) {
+                attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
+                                   (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
+                rightAnchor = (float)attach_btn_rc_.left - 4.0f;
+            }
 
             if (canRetryAiChat()) {
                 retry_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
@@ -3298,7 +3305,7 @@ private:
                 } else {
                     const auto* ap = config->getProvider(activeAiProviderResolved());
                     pillText = AiModels::formatCompactModelLabel(
-                        ap ? ap->format : 0, activeAiModel(), config->ai_thinking_level
+                        ap ? ap->base_url : L"", activeAiModel(), config->ai_thinking_level
                     );
                 }
                 float maxPillW = std::max(84.0f, rightAnchor - (chipX + chipW + 10.0f));
@@ -3554,14 +3561,16 @@ private:
                         g.DrawLine(&bkPen, bCx - 0.5f, bCy - 3.5f, bCx - 4.0f, bCy);
                         g.DrawLine(&bkPen, bCx - 0.5f, bCy + 3.5f, bCx - 4.0f, bCy);
                     }
-                    bool full = ((int)attached_ai_images_.size() >= MAX_AI_IMAGES);
-                    bool hasImgs = !attached_ai_images_.empty();
-                    Gdiplus::Color icCol = full
-                        ? QpMarkdown::toGdipColor(mutCol, 105)
-                        : (hasImgs ? Gdiplus::Color(245, acR, acG, acB) : QpMarkdown::toGdipColor(mutCol, 215));
-                    float ix = (float)attach_btn_rc_.left + ((float)(attach_btn_rc_.right - attach_btn_rc_.left) - 15.0f) * 0.5f;
-                    LineIcons::draw(g, LineIcons::IconKind::Image,
-                        ix, toolbarCenterY - 7.5f, 15.0f, icCol, 1.45f);
+                    if (attach_btn_rc_.right > attach_btn_rc_.left) {
+                        bool full = ((int)attached_ai_images_.size() >= MAX_AI_IMAGES);
+                        bool hasImgs = !attached_ai_images_.empty();
+                        Gdiplus::Color icCol = full
+                            ? QpMarkdown::toGdipColor(mutCol, 105)
+                            : (hasImgs ? Gdiplus::Color(245, acR, acG, acB) : QpMarkdown::toGdipColor(mutCol, 215));
+                        float ix = (float)attach_btn_rc_.left + ((float)(attach_btn_rc_.right - attach_btn_rc_.left) - 15.0f) * 0.5f;
+                        LineIcons::draw(g, LineIcons::IconKind::Image,
+                            ix, toolbarCenterY - 7.5f, 15.0f, icCol, 1.45f);
+                    }
 
                     if (retry_btn_rc_.right > retry_btn_rc_.left) {
                         bool hadErr = (isAns && (tCopy.find(L"Error") != std::wstring::npos || tCopy.find(L"Empty") != std::wstring::npos || tCopy.find(L"Limit") != std::wstring::npos));
@@ -4079,7 +4088,8 @@ private:
                                 ? L"Reply to quoted excerpt..."
                                 : (!attached_ai_images_.empty()
                                     ? L"Ask about image(s) or press Enter..."
-                                    : (isAns ? L"Ask a follow-up..." : L"Ask anything, or Ctrl+V image..."));
+                                    : (isAns ? L"Ask a follow-up..."
+                                             : (activeModelSupportsVision() ? L"Ask anything, or Ctrl+V image..." : L"Ask anything...")));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -5154,7 +5164,8 @@ private:
                 }
                 return 0;
             }
-            if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->attach_btn_rc_, pt)) {
+            if (self->isChatMode() && !self->isHeaderHidden() && self->attach_btn_rc_.right > self->attach_btn_rc_.left &&
+                PtInRect(&self->attach_btn_rc_, pt)) {
                 self->pickImagesForAi();
                 return 0;
             }
