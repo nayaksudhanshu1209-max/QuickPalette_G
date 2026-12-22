@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <atomic>
 #include <functional>
 #include <unordered_map>
 #include "plugin_api.h"
@@ -120,6 +121,7 @@ public:
     std::wstring answer_body;
     std::wstring copied_code_snippet;
     mutable std::mutex answer_mtx;
+    std::atomic<bool> answer_paint_queued_{ false };
     QpMarkdown::DocumentLayout md_layout;
     QpMarkdown::ViewportCache chat_cache;
     float answer_scroll = 0.0f;
@@ -376,9 +378,12 @@ public:
             std::lock_guard<std::mutex> lock(answer_mtx);
             bool wasOpen = answer_open;
             bool isStreaming = (title.find(L"Streaming") != std::wstring::npos);
-            bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos);
+            bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos ||
+                                title.find(L"Preparing") != std::wstring::npos);
             bool wasBusy = (answer_title.find(L"Streaming") != std::wstring::npos ||
                             answer_title.find(L"Thinking") != std::wstring::npos ||
+                            answer_title.find(L"Preparing") != std::wstring::npos ||
+                            answer_title.find(L"Reasoning") != std::wstring::npos ||
                             answer_title.find(L"Switching") != std::wstring::npos);
             bool isOpenedChat = (!isStreaming && !wasBusy);
             clip_viewer_open_ = false;
@@ -392,7 +397,9 @@ public:
                 answer_auto_scroll = !user_scrolled_chat_;
             }
         }
-        if (hwnd) PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+        if (hwnd && !answer_paint_queued_.exchange(true, std::memory_order_acq_rel)) {
+            PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+        }
     }
 
     bool create(HINSTANCE hInst, AppConfig* cfg, std::vector<std::unique_ptr<IPlugin>>* plugList,
@@ -2289,6 +2296,8 @@ private:
         if (answer_open &&
             answer_title.find(L"Streaming") == std::wstring::npos &&
             answer_title.find(L"Thinking") == std::wstring::npos &&
+            answer_title.find(L"Preparing") == std::wstring::npos &&
+            answer_title.find(L"Reasoning") == std::wstring::npos &&
             answer_title.find(L"Switching") == std::wstring::npos) {
             int pIdx = activeAiProviderResolved();
             answer_title = AiModels::formatModelPillLabel(
@@ -3291,6 +3300,7 @@ private:
             if (drawModelTag) {
                 bool isLiveStatus = (isAns && !tCopy.empty() &&
                     (tCopy.find(L"Thinking") != std::wstring::npos ||
+                     tCopy.find(L"Preparing") != std::wstring::npos ||
                      tCopy.find(L"Reasoning") != std::wstring::npos ||
                      tCopy.find(L"Streaming") != std::wstring::npos ||
                      tCopy.find(L"Switching") != std::wstring::npos ||
@@ -4519,6 +4529,7 @@ private:
             return 0;
 
         case WM_ANSWER_READY:
+            self->answer_paint_queued_.store(false, std::memory_order_release);
             if (self->is_visible) {
                 if (!self->selecting_chat_ && !self->hasChatSelection()) {
                     self->clearChatSelection();

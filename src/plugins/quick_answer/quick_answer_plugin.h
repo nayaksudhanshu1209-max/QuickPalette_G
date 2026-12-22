@@ -331,6 +331,30 @@ class QuickAnswerPlugin : public IPlugin {
         return c == '{' || c == '"';
     }
 
+    // Extracts actual HTTP status code from an embedded JSON error object (never falsely forces 503 on 400/429!)
+    static DWORD extractEmbeddedErrorStatus(const std::string& json) {
+        std::string low = toLowerAscii(json);
+        if (low.find("\"code\":429") != std::string::npos || low.find("\"code\": 429") != std::string::npos ||
+            low.find("rate_limit") != std::string::npos || low.find("resource_exhausted") != std::string::npos) {
+            return 429;
+        }
+        if (low.find("\"code\":400") != std::string::npos || low.find("\"code\": 400") != std::string::npos ||
+            low.find("invalid_request") != std::string::npos || low.find("invalid_argument") != std::string::npos) {
+            return 400;
+        }
+        if (low.find("\"code\":401") != std::string::npos || low.find("\"code\": 401") != std::string::npos) return 401;
+        if (low.find("\"code\":403") != std::string::npos || low.find("\"code\": 403") != std::string::npos) return 403;
+        if (low.find("\"code\":404") != std::string::npos || low.find("\"code\": 404") != std::string::npos) return 404;
+        if (low.find("\"code\":413") != std::string::npos || low.find("\"code\": 413") != std::string::npos ||
+            low.find("too large") != std::string::npos) {
+            return 413;
+        }
+        if (low.find("\"code\":422") != std::string::npos || low.find("\"code\": 422") != std::string::npos) return 422;
+        if (low.find("\"code\":504") != std::string::npos || low.find("\"code\": 504") != std::string::npos) return 504;
+        if (low.find("\"code\":500") != std::string::npos || low.find("\"code\": 500") != std::string::npos) return 500;
+        return 503;
+    }
+
     static std::string extractJsonStringField(const std::string& json, const std::string& field, size_t startPos = 0) {
         std::string key = "\"" + field + "\"";
         size_t pos = json.find(key, startPos);
@@ -477,8 +501,12 @@ class QuickAnswerPlugin : public IPlugin {
 
     void markModelCooldown(const std::wstring& providerId, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
         ULONGLONG durationMs = 0;
-        if (status == 503 || status == 500 || status == 502 || status == 504) {
-            durationMs = 180000ULL;
+        if (status == 503 || status == 502 || status == 504) {
+            durationMs = (retryAfterSec > 0 && retryAfterSec <= 120)
+                ? static_cast<ULONGLONG>(retryAfterSec) * 1000ULL
+                : 45000ULL;
+        } else if (status == 500) {
+            durationMs = 60000ULL;
         } else if (status == 429) {
             if (retryAfterSec > 0 && retryAfterSec <= 300) {
                 durationMs = static_cast<ULONGLONG>(retryAfterSec) * 1000ULL;
@@ -707,11 +735,49 @@ class QuickAnswerPlugin : public IPlugin {
             else healthy.push_back(t);
         }
 
-        // Keep user's primary model at index 0; sort healthy backups by fastest observed TTFT
+        // Keep user's chosen primary model at index 0, then round-robin interleave healthy backups
+        // across DIFFERENT providers (sorted by fastest TTFT inside each provider) so a provider-wide
+        // 503 wave (e.g. Google/NIM overload) hops immediately to a healthy alternate provider!
         if (healthy.size() > 2) {
-            std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const ModelTarget& a, const ModelTarget& b) {
-                return getModelTtftMs(a.provider_id, a.model) < getModelTtftMs(b.provider_id, b.model);
-            });
+            ModelTarget primary = healthy.front();
+            std::vector<std::wstring> provOrder;
+            std::unordered_map<std::wstring, std::vector<ModelTarget>> buckets;
+
+            // Put other providers ahead of additional models on the primary provider
+            for (size_t i = 1; i < healthy.size(); ++i) {
+                std::wstring pid = toLower(healthy[i].provider_id);
+                if (pid != toLower(primary.provider_id) && buckets.find(pid) == buckets.end()) {
+                    provOrder.push_back(pid);
+                }
+                buckets[pid].push_back(healthy[i]);
+            }
+            std::wstring primPid = toLower(primary.provider_id);
+            if (buckets.find(primPid) != buckets.end()) {
+                provOrder.push_back(primPid);
+            }
+
+            // Sort models inside each provider bucket by fastest observed TTFT (preferring smaller/faster models on ties)
+            for (auto& [pid, list] : buckets) {
+                std::stable_sort(list.begin(), list.end(), [&](const ModelTarget& a, const ModelTarget& b) {
+                    return getModelTtftMs(a.provider_id, a.model) < getModelTtftMs(b.provider_id, b.model);
+                });
+            }
+
+            std::vector<ModelTarget> interleaved;
+            interleaved.reserve(healthy.size());
+            interleaved.push_back(std::move(primary));
+            bool addedAny = true;
+            for (size_t layer = 0; addedAny; ++layer) {
+                addedAny = false;
+                for (const auto& pid : provOrder) {
+                    const auto& list = buckets[pid];
+                    if (layer < list.size()) {
+                        interleaved.push_back(list[layer]);
+                        addedAny = true;
+                    }
+                }
+            }
+            healthy = std::move(interleaved);
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
         return healthy;
@@ -1066,7 +1132,8 @@ class QuickAnswerPlugin : public IPlugin {
                                               bool showReasoning,
                                               int maxTokens = 0,
                                               bool minimalPayload = false,
-                                              bool useStream = true) {
+                                              bool useStream = true,
+                                              const std::unordered_map<std::wstring, std::string>* imgB64Cache = nullptr) {
         const std::wstring lowModel = toLower(model);
         const std::wstring lowUrl = toLower(baseUrl);
         const std::wstring effThink = AiModels::clampThinkingLevel(baseUrl, model, requestedThinkingLevel);
@@ -1111,12 +1178,11 @@ class QuickAnswerPlugin : public IPlugin {
                         body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
                     }
                 } else if (lowModel.find(L"minimax-m3") != std::wstring::npos) {
-                    // MiniMax-M3.1-Flash on NIM: disabled via thinking_mode=disabled; enabled via thinking_mode=enabled + reasoning_effort (low|high|max)
+                    // MiniMax-M3.1-Flash on NIM: official model card uses reasoning_effort (low|medium|high|xhigh|max)
                     if (effThink == L"minimal") {
-                        body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"disabled\"}";
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
                     } else {
-                        body += ",\"chat_template_kwargs\":{\"thinking_mode\":\"enabled\"},\"reasoning_effort\":\"" +
-                                AppConfig::toUtf8(effThink) + "\"";
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
                     }
                 } else if (lowModel.find(L"kimi-k3") != std::wstring::npos) {
                     // Kimi-K3.1-Pro on NIM: off via thinking=false; on via reasoning_effort (low|high|max — medium/minimal return HTTP 400!)
@@ -1198,24 +1264,47 @@ class QuickAnswerPlugin : public IPlugin {
         }
         size_t endIdx = list.size();
         while (endIdx > startIdx && !list[endIdx - 1].is_user) endIdx--;
-        size_t imgStartIdx = (endIdx > 2) ? (endIdx - 2) : 0;
+
+        // Attach images ONLY for the single most recent user turn that has images (within last 3 turns),
+        // keeping payloads compact & fast while still supporting follow-up questions about an image!
+        size_t activeImgTurnIdx = std::wstring::npos;
+        size_t imgLookbackStart = (endIdx > 3) ? (endIdx - 3) : startIdx;
+        if (imgLookbackStart < startIdx) imgLookbackStart = startIdx;
+        for (size_t i = endIdx; i > imgLookbackStart; --i) {
+            size_t idx = i - 1;
+            if (list[idx].is_user && !list[idx].images.empty()) {
+                activeImgTurnIdx = idx;
+                break;
+            }
+        }
+
+        // Groq enforces a 4 MB total Base64 limit; keep total encoded image payload fast across all providers
+        const size_t maxTotalB64Bytes = isGroq ? (3200u * 1024u) : (4800u * 1024u);
 
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& t = list[i];
             std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
             std::string role = t.is_user ? "user" : "assistant";
 
-            bool attachImgs = (t.is_user && visionOk && i >= imgStartIdx && !t.images.empty());
+            bool attachImgs = (t.is_user && visionOk && i == activeImgTurnIdx && !t.images.empty());
             if (attachImgs) {
                 if (contentW.empty()) contentW = L"Describe.";
                 std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
                 size_t added = 0;
+                size_t usedB64 = 0;
                 for (const auto& imgPath : t.images) {
                     if (added >= 4) break;
-                    std::string b64 = readFileAsBase64(imgPath);
+                    std::string b64;
+                    if (imgB64Cache) {
+                        auto cit = imgB64Cache->find(imgPath);
+                        if (cit != imgB64Cache->end()) b64 = cit->second;
+                    }
+                    if (b64.empty()) b64 = readFileAsBase64(imgPath);
                     if (b64.empty()) continue;
+                    if (added > 0 && usedB64 + b64.size() > maxTotalB64Bytes) break;
                     parts += ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" +
                              mimeFromPath(imgPath) + ";base64," + b64 + "\"}}";
+                    usedB64 += b64.size();
                     added++;
                 }
                 parts += "]";
@@ -1278,7 +1367,6 @@ class QuickAnswerPlugin : public IPlugin {
             active_chat_req_id_ = myReqId;
         }
 
-        std::vector<std::wstring> savedImages;
         std::vector<ChatTurn> snapshot;
         auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
@@ -1286,28 +1374,20 @@ class QuickAnswerPlugin : public IPlugin {
             std::lock_guard<std::mutex> lock(session_mtx_);
             if (turns_.empty() || !turns_.back().is_user) return;
             storedText = turns_.back().text;
-            savedImages = turns_.back().images;
+            rawImages = turns_.back().images;
             snapshot = turns_;
         } else {
-            ULONGLONG tick = GetTickCount64();
-            auto aiImgDir = getAiImagesDir();
-            for (size_t i = 0; i < rawImages.size() && savedImages.size() < kMaxPromptImages; ++i) {
-                std::wstring dst = (aiImgDir / (L"att_" + std::to_wstring(chatId) + L"_" +
-                    std::to_wstring(tick) + L"_" + std::to_wstring(i) + L".jpg")).wstring();
-                if (ShellUtils::prepareImageForAi(rawImages[i], dst, 1600)) {
-                    savedImages.push_back(std::move(dst));
-                }
-            }
+            // Show turn immediately with zero UI-thread disk/image blocking; worker prepares compact 1024px JPEGs & saves!
             std::lock_guard<std::mutex> lock(session_mtx_);
-            turns_.push_back({ true, storedText, savedImages });
+            turns_.push_back({ true, storedText, rawImages });
             snapshot = turns_;
         }
 
-        bool hasImages = !savedImages.empty();
+        bool hasImages = !rawImages.empty();
         if (!hasImages) {
-            size_t imgStartIdx = (snapshot.size() > 2) ? (snapshot.size() - 2) : 0;
-            for (size_t i = imgStartIdx; i < snapshot.size(); ++i) {
-                if (!snapshot[i].images.empty()) { hasImages = true; break; }
+            size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;
+            for (size_t i = lookStart; i < snapshot.size(); ++i) {
+                if (snapshot[i].is_user && !snapshot[i].images.empty()) { hasImages = true; break; }
             }
         }
 
@@ -1320,6 +1400,7 @@ class QuickAnswerPlugin : public IPlugin {
             : initialTargets.front().model;
         int initialProvIdx = initialTargets.empty() ? primaryProviderIdx : initialTargets.front().provider_idx;
         std::wstring initialLabel = AiModels::formatModelPillLabel(cfgSnapshot, initialProvIdx, initialModel, thinkingLevel);
+        std::wstring startStatus = (!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...";
 
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
@@ -1328,22 +1409,20 @@ class QuickAnswerPlugin : public IPlugin {
             job.req_id = myReqId;
             job.cancel_flag = cancelFlag;
             job.model_label = initialLabel;
-            job.status_tag = L"Thinking...";
-            job.status_note = L"Thinking...";
+            job.status_tag = startStatus;
+            job.status_note = startStatus;
             job.base_turns = snapshot;
             active_jobs_[chatId] = std::move(job);
         }
 
-        upsertSavedSession(chatId, initialModel, snapshot);
-
         ctx_->show_answer_card(
-            initialLabel + L" \u00B7 Thinking...",
-            formatTranscript(snapshot, L"Thinking...")
+            initialLabel + L" \u00B7 " + startStatus,
+            formatTranscript(snapshot, startStatus)
         );
 
-        std::thread([this, storedText, savedImages, cfgSnapshot, primaryProviderIdx,
-                     autoFailover, thinkingLevel, showReasoning,
-                     hasImages, chatId, myReqId, snapshot, cancelFlag]() {
+        std::thread([this, storedText, rawImages, retryExistingLastTurn, initialModel, initialLabel,
+                     cfgSnapshot, primaryProviderIdx, autoFailover, thinkingLevel, showReasoning,
+                     hasImages, chatId, myReqId, snapshot, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
                 return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
@@ -1400,26 +1479,91 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            // Discover live models on demand for any configured provider whose catalog isn't loaded yet
-            bool anyFresh = false;
-            for (const auto& p : cfgSnapshot.ai_providers) {
-                if (p.isConfigured() && p.custom_models.empty() && !AiModels::Registry::instance().isLoaded(p.id)) {
-                    auto list = fetchProviderModelsSync(p);
-                    if (!list.empty()) {
-                        AiModels::Registry::instance().setModels(p.id, list);
-                        anyFresh = true;
+            // 1. Background compact image preparation (1024px -> 768px fallback if heavy) + single-pass Base64 cache
+            std::vector<std::wstring> savedImages;
+            if (retryExistingLastTurn) {
+                savedImages = rawImages;
+            } else if (!rawImages.empty()) {
+                ULONGLONG tick = GetTickCount64();
+                auto aiImgDir = getAiImagesDir();
+                for (size_t i = 0; i < rawImages.size() && savedImages.size() < kMaxPromptImages; ++i) {
+                    if (isCancelled()) return;
+                    std::wstring dst = (aiImgDir / (L"att_" + std::to_wstring(chatId) + L"_" +
+                        std::to_wstring(tick) + L"_" + std::to_wstring(i) + L".jpg")).wstring();
+                    if (ShellUtils::prepareImageForAi(rawImages[i], dst, 1024)) {
+                        // Keep uploads lean & fast (~<= 450 KB raw -> ~600 KB base64) to prevent 503/504 vision timeouts
+                        std::error_code fec;
+                        auto fsz = std::filesystem::file_size(std::filesystem::path(dst), fec);
+                        if (!fec && fsz > 480u * 1024u) {
+                            ShellUtils::prepareImageForAi(rawImages[i], dst, 768);
+                        }
+                        savedImages.push_back(std::move(dst));
+                    }
+                }
+                if (!snapshot.empty() && snapshot.back().is_user) {
+                    snapshot.back().images = savedImages;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    auto jit = active_jobs_.find(chatId);
+                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId &&
+                        !jit->second.base_turns.empty() && jit->second.base_turns.back().is_user) {
+                        jit->second.base_turns.back().images = savedImages;
+                    }
+                    if (active_chat_id_ == chatId && !turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
+                        turns_.back().images = savedImages;
+                    }
+                }
+                publishJobUpdate(initialLabel, L"Thinking...", L"Thinking...");
+            }
+
+            // Persist initial user turn off the UI thread (zero HDD stall on Enter!)
+            upsertSavedSession(chatId, initialModel, snapshot);
+
+            // Pre-encode Base64 once for the active image turn so failover across models costs 0 disk reads
+            std::unordered_map<std::wstring, std::string> imgB64Cache;
+            if (hasImages) {
+                size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;
+                for (size_t i = snapshot.size(); i > lookStart; --i) {
+                    const auto& trn = snapshot[i - 1];
+                    if (trn.is_user && !trn.images.empty()) {
+                        for (size_t k = 0; k < trn.images.size() && k < 4; ++k) {
+                            std::string b64 = readFileAsBase64(trn.images[k]);
+                            if (!b64.empty()) imgB64Cache[trn.images[k]] = std::move(b64);
+                        }
+                        break;
                     }
                 }
             }
-            if (anyFresh && ctx_ && ctx_->config) {
-                AiModels::Registry::instance().syncToConfig(*ctx_->config);
-                AiModels::ensureValidActiveProvider(*ctx_->config);
-                ctx_->config->save();
-            }
+            if (isCancelled()) return;
 
             std::vector<ModelTarget> candidates = buildCandidateTargets(
                 cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
             );
+
+            // Only run synchronous /models discovery if NO enabled candidates are cached yet (never slow down hot requests!)
+            if (candidates.empty()) {
+                bool anyFresh = false;
+                for (const auto& p : cfgSnapshot.ai_providers) {
+                    if (isCancelled()) return;
+                    if (p.isConfigured() && p.custom_models.empty() && !AiModels::Registry::instance().isLoaded(p.id)) {
+                        auto list = fetchProviderModelsSync(p);
+                        if (!list.empty()) {
+                            AiModels::Registry::instance().setModels(p.id, list);
+                            anyFresh = true;
+                        }
+                    }
+                }
+                if (anyFresh && ctx_ && ctx_->config) {
+                    AiModels::Registry::instance().syncToConfig(*ctx_->config);
+                    AiModels::ensureValidActiveProvider(*ctx_->config);
+                    ctx_->config->save();
+                }
+                candidates = buildCandidateTargets(
+                    cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
+                );
+            }
+
             if (candidates.empty()) {
                 if (hasImages) {
                     showError(L"Vision Not Supported", L"The active model is text-only and does not support images. Switch to a vision model (e.g. Qwen 3.8, Gemini, Nemotron VL, Kimi K3.1, MiniMax M3.1, or GLM 5.3).");
@@ -1429,9 +1573,14 @@ class QuickAnswerPlugin : public IPlugin {
                 return;
             }
 
-            std::vector<std::wstring> triedKeys;
-            std::set<std::wstring> refreshedProvIds;
+            // Cap failover depth so outages never hang for minutes
+            constexpr size_t kMaxFailoverModels = 6;
+            if (candidates.size() > kMaxFailoverModels) {
+                candidates.resize(kMaxFailoverModels);
+            }
 
+            std::vector<std::wstring> triedKeys;
+            std::set<std::wstring> deferredProviders;
             std::string finalAnswerUtf8;
             int usedProvIdx = primaryProviderIdx;
             std::wstring usedModel;
@@ -1441,6 +1590,15 @@ class QuickAnswerPlugin : public IPlugin {
             std::string lastErrorBody;
             std::wstring lastNetErr;
             std::wstring lastFailReason;
+            std::wstring lastTriedModelShort;
+
+            auto deferProviderCandidates = [&](size_t fromIdx, const std::wstring& provId) {
+                std::wstring lowP = toLower(provId);
+                if (!deferredProviders.insert(lowP).second) return;
+                if (fromIdx + 1 >= candidates.size()) return;
+                std::stable_partition(candidates.begin() + static_cast<ptrdiff_t>(fromIdx + 1), candidates.end(),
+                    [&](const ModelTarget& c) { return toLower(c.provider_id) != lowP; });
+            };
 
             for (size_t idx = 0; idx < candidates.size() && !succeeded && !isCancelled(); ++idx) {
                 const ModelTarget target = candidates[idx];
@@ -1449,6 +1607,7 @@ class QuickAnswerPlugin : public IPlugin {
                     continue;
                 }
                 triedKeys.push_back(tKey);
+                lastTriedModelShort = AiModels::shortModelName(target.model);
 
                 HttpUtils::HttpsUrlParts urlParts;
                 std::wstring urlErr;
@@ -1460,7 +1619,10 @@ class QuickAnswerPlugin : public IPlugin {
                 }
 
                 const std::wstring pillLabel = AiModels::formatModelPillLabel(cfgSnapshot, target.provider_idx, target.model, thinkingLevel);
-                const int maxTries = (idx == 0 && !isModelCoolingDown(target.provider_id, target.model)) ? 2 : 1;
+                const bool hasBackups = autoFailover && (idx + 1 < candidates.size());
+                // Every candidate gets up to 2 attempts for 400/422 minimal-payload or empty-stream recovery,
+                // while 503/502/504/429 immediately breaks to the next healthy provider when backups exist!
+                const int maxTries = 2;
                 bool useMinimalRetry = false;
                 bool useNonStreamFallback = false;
 
@@ -1476,7 +1638,7 @@ class QuickAnswerPlugin : public IPlugin {
                     const int targetMaxTokens = cfgSnapshot.getModelMaxTokensById(target.provider_id, target.model);
                     const std::string body = buildOpenAiRequestJson(
                         snapshot, target.base_url, target.model, thinkingLevel,
-                        showReasoning, targetMaxTokens, useMinimalRetry, !nonStream
+                        showReasoning, targetMaxTokens, useMinimalRetry, !nonStream, &imgB64Cache
                     );
 
                     std::string repContent;
@@ -1536,7 +1698,7 @@ class QuickAnswerPlugin : public IPlugin {
                             std::string disp = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, false);
                             if (!disp.empty()) {
                                 ULONGLONG now = GetTickCount64();
-                                if (lastUiTick == 0 || (now - lastUiTick) >= 33ULL) {
+                                if (lastUiTick == 0 || (now - lastUiTick) >= 50ULL) {
                                     lastUiTick = now;
                                     std::wstring dispW = AppConfig::fromUtf8(disp);
                                     publishJobUpdate(pillLabel, L"Streaming...", L"", &dispW);
@@ -1544,7 +1706,7 @@ class QuickAnswerPlugin : public IPlugin {
                             }
                         } else if (reasonArrived && repContent.empty() && !showReasoning) {
                             ULONGLONG now = GetTickCount64();
-                            if (lastThinkTick == 0 || (now - lastThinkTick) >= 280ULL) {
+                            if (lastThinkTick == 0 || (now - lastThinkTick) >= 320ULL) {
                                 lastThinkTick = now;
                                 publishJobUpdate(pillLabel, L"Reasoning...",
                                     L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...");
@@ -1552,9 +1714,10 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     };
 
-                    const bool hasBackups = autoFailover && (idx + 1 < candidates.size());
                     const bool isReasoner = AiModels::isReasoningModel(target.format, target.model);
-                    const int readTimeoutSec = hasBackups ? (isReasoner ? 55 : 35) : 95;
+                    const int readTimeoutSec = hasBackups
+                        ? ((hasImages || isReasoner) ? 28 : 20)
+                        : ((hasImages || isReasoner) ? 70 : 55);
 
                     if (nonStream) {
                         std::string respBody;
@@ -1563,7 +1726,12 @@ class QuickAnswerPlugin : public IPlugin {
                             respBody, lastStatus, lastNetErr
                         );
                         if (lastNetOk && lastStatus == 200) {
-                            extractGroqDelta(respBody, repContent, repReasoning);
+                            if (hasTopLevelErrorObject(respBody)) {
+                                sseEmbeddedError = true;
+                                lastErrorBody = respBody;
+                            } else {
+                                extractGroqDelta(respBody, repContent, repReasoning);
+                            }
                         } else {
                             lastErrorBody = std::move(respBody);
                         }
@@ -1587,10 +1755,15 @@ class QuickAnswerPlugin : public IPlugin {
 
                     if (lastNetOk && lastStatus == 200) {
                         if (!nonStream && !sseBuf.empty()) processSseLine(sseBuf);
-                        if (repContent.empty() && repReasoning.empty() &&
+                        if (repContent.empty() && repReasoning.empty() && !sseEmbeddedError &&
                             !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
                             rawRespAccum.find("data:") == std::string::npos) {
-                            extractGroqDelta(rawRespAccum, repContent, repReasoning);
+                            if (hasTopLevelErrorObject(rawRespAccum)) {
+                                sseEmbeddedError = true;
+                                lastErrorBody = rawRespAccum;
+                            } else {
+                                extractGroqDelta(rawRespAccum, repContent, repReasoning);
+                            }
                         }
                         std::string finalCandidate = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, true);
                         if (!finalCandidate.empty()) {
@@ -1601,7 +1774,7 @@ class QuickAnswerPlugin : public IPlugin {
                             break;
                         }
                         if (sseEmbeddedError) {
-                            lastStatus = 503;
+                            lastStatus = extractEmbeddedErrorStatus(lastErrorBody);
                         } else if (attempt + 1 < maxTries) {
                             useMinimalRetry = true;
                             useNonStreamFallback = true;
@@ -1610,7 +1783,7 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     std::wstring shortM = AiModels::shortModelName(target.model);
-                    if (!lastNetOk) lastFailReason = shortM + L" (network error)";
+                    if (!lastNetOk) lastFailReason = shortM + L" (timeout/net)";
                     else if (lastStatus == 200) lastFailReason = shortM + L" (empty reply)";
                     else lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
 
@@ -1627,7 +1800,8 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    if (lastNetOk && (lastStatus == 400 || lastStatus == 422 || lastStatus == 500)) {
+                    // Parameter/schema mismatch (400/422): 1 instant minimal-payload retry on ANY candidate
+                    if (lastNetOk && (lastStatus == 400 || lastStatus == 422)) {
                         if (isModelTermsOrUnsupportedError(lastErrorBody)) {
                             markModelCooldownMs(target.provider_id, target.model, 86400000ULL);
                             lastFailReason = shortM + L" (unsupported)";
@@ -1637,47 +1811,37 @@ class QuickAnswerPlugin : public IPlugin {
                             useMinimalRetry = true;
                             continue;
                         }
-                        if (lastStatus != 500) break;
+                        break;
                     }
 
-                    if (lastNetOk && isFailoverStatus(lastStatus) && refreshedProvIds.insert(target.provider_id).second) {
-                        if (const auto* prof = cfgSnapshot.getProvider(target.provider_idx)) {
-                            auto list = fetchProviderModelsSync(*prof);
-                            if (!list.empty()) {
-                                AiModels::Registry::instance().setModels(prof->id, list);
-                                auto fresh = buildCandidateTargets(
-                                    cfgSnapshot.ai_providers, primaryProviderIdx, autoFailover, hasImages, cfgSnapshot.disabled_models
-                                );
-                                for (const auto& f : fresh) {
-                                    std::wstring fk = cooldownKey(f.provider_id, f.model);
-                                    bool present = false;
-                                    for (const auto& c : candidates) {
-                                        if (cooldownKey(c.provider_id, c.model) == fk) { present = true; break; }
-                                    }
-                                    if (!present) candidates.push_back(f);
-                                }
-                            }
+                    // Overload / Gateway / Rate-Limit (503/502/504/429/404/410/500):
+                    // Immediately cooldown & hop to a DIFFERENT provider when backups exist (zero duplicate 503 stall!)
+                    if (lastNetOk && isFailoverStatus(lastStatus)) {
+                        markModelCooldown(target.provider_id, target.model, lastStatus, retryAfterSec);
+                        if (lastStatus == 503 || lastStatus == 502 || lastStatus == 504) {
+                            deferProviderCandidates(idx, target.provider_id);
                         }
+                        if (hasBackups || lastStatus == 404 || lastStatus == 410 || lastStatus == 429) {
+                            break;
+                        }
+                        // No backups left: 1 brief backoff retry for transient 503/500
+                        int waitMs = (retryAfterSec > 0 && retryAfterSec <= 3) ? (retryAfterSec * 1000) : 700;
+                        if (!sleepInterruptible(waitMs, cancelFlag)) return;
+                        continue;
                     }
 
-                    if (lastNetOk && (lastStatus == 429 || lastStatus == 404 || lastStatus == 410)) {
-                        markModelCooldown(target.provider_id, target.model, lastStatus, retryAfterSec);
-                        if (lastStatus == 429 && !sleepInterruptible(60, cancelFlag)) return;
-                        break;
+                    // WinHTTP timeout (12002) or network drop: cooldown & hop immediately when backups exist
+                    if (!lastNetOk) {
+                        if (lastNetErr.find(L"12002") != std::wstring::npos) {
+                            markModelCooldownMs(target.provider_id, target.model, 45000ULL);
+                            deferProviderCandidates(idx, target.provider_id);
+                        }
+                        if (hasBackups) break;
+                        if (!sleepInterruptible(500, cancelFlag)) return;
+                        continue;
                     }
 
-                    if (!lastNetOk && lastNetErr.find(L"12002") != std::wstring::npos) {
-                        markModelCooldownMs(target.provider_id, target.model, 180000ULL);
-                        break;
-                    }
-
-                    if (lastNetOk && isFailoverStatus(lastStatus) && (attempt + 1 >= maxTries)) {
-                        markModelCooldown(target.provider_id, target.model, lastStatus, retryAfterSec);
-                    }
-
-                    int waitMs = 300 + static_cast<int>(GetTickCount64() % 220);
-                    if (retryAfterSec > 0 && retryAfterSec <= 2) waitMs = retryAfterSec * 1000;
-                    if (!sleepInterruptible(waitMs, cancelFlag)) return;
+                    break;
                 }
             }
 
@@ -1691,7 +1855,10 @@ class QuickAnswerPlugin : public IPlugin {
                     if (err.empty()) err = extractJsonStringField(lastErrorBody, "detail");
                     std::wstring errW = err.empty()
                         ? (L"HTTP Error " + std::to_wstring(lastStatus))
-                        : AppConfig::fromUtf8(err);
+                        : (L"HTTP " + std::to_wstring(lastStatus) + L": " + AppConfig::fromUtf8(err));
+                    if (!lastTriedModelShort.empty()) {
+                        errW = lastTriedModelShort + L" - " + errW;
+                    }
                     showError(L"API Error", errW);
                 } else {
                     showError(L"Empty Reply", L"Model returned an empty response.");
