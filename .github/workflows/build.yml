@@ -1,76 +1,171 @@
-name: Build QuickPalette Native EXE
+name: Build QuickPalette (Installer + Portable)
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 2.0.0)'
+        required: false
+        default: '2.0.0'
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate crisp multi-size app.ico
+      - name: Resolve version
+        id: meta
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Drawing
-          $sizes = @(16, 32, 48, 64)
-          $frames = @()
+          if ("${{ github.event.inputs.version }}" -ne "") {
+            $ver = "${{ github.event.inputs.version }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $ver = "2.0.0"
+          }
+          Write-Host "Using version: $ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          foreach ($sz in $sizes) {
-            $bmp = New-Object System.Drawing.Bitmap $sz, $sz
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-            $g.Clear([System.Drawing.Color]::Transparent)
+      - name: Configure & Build QuickPalette (Release x64)
+        id: build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
 
-            $pad = [float]($sz * 0.04)
-            $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 24, 24, 30))
-            $g.FillEllipse($bg, $pad, $pad, [float]($sz - 2 * $pad), [float]($sz - 2 * $pad))
+          $exe = "build\Release\QuickPalette.exe"
+          if (-not (Test-Path $exe)) {
+            $found = Get-ChildItem -Path "build" -Filter "*.exe" -Recurse |
+                     Where-Object { $_.DirectoryName -match "Release" -and $_.Name -notmatch "CompilerId|cmTC" } |
+                     Select-Object -First 1
+            if ($found) { $exe = $found.FullName }
+          }
+          if (-not (Test-Path $exe)) {
+            throw "Built QuickPalette.exe not found under build/!"
+          }
+          Write-Host "Built EXE: $exe"
+          "exe_path=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-            $stroke = [Math]::Max(1.6, [double]($sz * 0.085))
-            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 99, 179, 237), [float]$stroke)
-            $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-            $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-            $g.DrawEllipse($pen, [float]($sz * 0.23), [float]($sz * 0.23), [float]($sz * 0.38), [float]($sz * 0.38))
-            $g.DrawLine($pen, [float]($sz * 0.55), [float]($sz * 0.55), [float]($sz * 0.75), [float]($sz * 0.75))
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $exe = "${{ steps.build.outputs.exe_path }}"
+          $dist = Join-Path (Get-Location) "dist"
+          $stage = Join-Path $dist "QuickPalette-Portable"
 
-            $pen.Dispose(); $bg.Dispose(); $g.Dispose()
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage "QuickPalette.exe")
+          Set-Content -Path (Join-Path $stage "portable.txt") -Value "Portable mode enabled: config.ini is stored in this folder." -Encoding ASCII
 
-            $ms = New-Object System.IO.MemoryStream
-            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-            $frames += ,([pscustomobject]@{ Size = $sz; Bytes = $ms.ToArray() })
-            $ms.Dispose(); $bmp.Dispose()
+          $zipPath = Join-Path $dist "QuickPalette-Portable-$ver.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item $stage -Recurse -Force
+
+          Write-Host "Created Portable ZIP: $zipPath"
+
+      - name: Ensure Inno Setup & Build Installer EXE
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $exe = (Resolve-Path "${{ steps.build.outputs.exe_path }}").Path
+          $dist = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $issCandidates = @(
+            "QuickPalette_Setup.iss",
+            "installer\QuickPalette_Setup.iss"
+          )
+          $iss = $issCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iss) {
+            throw "QuickPalette_Setup.iss not found in repository root (or installer/ folder)."
           }
 
-          New-Item -ItemType Directory -Force -Path resources | Out-Null
-          $fs = [System.IO.File]::Create("resources/app.ico")
-          $bw = New-Object System.IO.BinaryWriter($fs)
-          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$frames.Count)
-
-          $offset = [uint32](6 + 16 * $frames.Count)
-          foreach ($fr in $frames) {
-            $bSz = if ($fr.Size -ge 256) { [byte]0 } else { [byte]$fr.Size }
-            $bw.Write($bSz); $bw.Write($bSz); $bw.Write([byte]0); $bw.Write([byte]0)
-            $bw.Write([uint16]1); $bw.Write([uint16]32)
-            $bw.Write([uint32]$fr.Bytes.Length); $bw.Write([uint32]$offset)
-            $offset = [uint32]($offset + [uint32]$fr.Bytes.Length)
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          foreach ($fr in $frames) {
-            $bw.Write($fr.Bytes)
+          if (-not $iscc) {
+            Write-Host "Inno Setup not found on runner; installing via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          $bw.Close(); $fs.Close()
+          if (-not $iscc) {
+            throw "Failed to locate ISCC.exe after installation."
+          }
 
-      - name: Configure CMake
-        run: cmake -B build -A x64
+          Write-Host "Compiling installer using $iscc ($iss)..."
+          & $iscc "/O$dist" "/DMyAppVersion=$ver" "/DMyAppExe=$exe" $iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Release EXE
-        run: cmake --build build --config Release
+          $setupExe = Join-Path $dist "QuickPalette-Setup-$ver.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer not found at $setupExe"
+          }
+          Write-Host "Created Installer EXE: $setupExe"
 
-      - name: Upload QuickPalette.exe Artifact
-        uses: actions/upload-artifact@v4
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "dist" -File | Where-Object { $_.Extension -in ".exe", ".zip" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Installer Artifact (EXE)
+        uses: actions/upload-artifact@v7
         with:
-          name: QuickPalette-Windows-x64
-          path: build/Release/QuickPalette.exe
+          path: dist/QuickPalette-Setup-${{ steps.meta.outputs.version }}.exe
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Portable Artifact (ZIP)
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/QuickPalette-Portable-${{ steps.meta.outputs.version }}.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Checksums Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/SHA256SUMS.txt
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on v* tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/QuickPalette-Setup-${{ steps.meta.outputs.version }}.exe
+            dist/QuickPalette-Portable-${{ steps.meta.outputs.version }}.zip
+            dist/SHA256SUMS.txt
