@@ -471,8 +471,9 @@ struct AppConfig {
     }
 
     void load() {
-        ini_path = (std::filesystem::path(getDataDir()) / L"config.ini").wstring();
-        std::ifstream f(std::filesystem::path(ini_path));
+        std::filesystem::path iniPath = std::filesystem::path(getDataDir()) / L"config.ini";
+        ini_path = iniPath.wstring();
+        std::ifstream f(iniPath);
         if (!f.is_open()) {
             setDefaults();
             save();
