@@ -1,9 +1,6 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
-#ifndef EM_SETCUEBANNER
-#define EM_SETCUEBANNER 0x1501
-#endif
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -13,17 +10,12 @@
 #include <filesystem>
 #include <vector>
 #include <set>
-#include <thread>
-#include <mutex>
-#include <atomic>
-#include <memory>
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
 #include "../../core/shell_utils.h"
-#include "../../core/http_utils.h"
 #include "../../core/line_icons.h"
 
 class SettingsGuiPlugin : public IPlugin {
@@ -39,14 +31,12 @@ class SettingsGuiPlugin : public IPlugin {
     HBRUSH br_surface_ = nullptr;
     HBRUSH br_input_ = nullptr;
 
-    // Double-buffer for zero-flicker settings painting
     HDC dlg_buf_dc_ = nullptr;
     HBITMAP dlg_buf_bmp_ = nullptr;
     HBITMAP dlg_buf_old_ = nullptr;
     int dlg_buf_w_ = 0;
     int dlg_buf_h_ = 0;
 
-    // 32-bit DIB buffer for smooth anti-aliased UpdateLayeredWindow live preview
     HDC prev_buf_dc_ = nullptr;
     HBITMAP prev_buf_bmp_ = nullptr;
     HBITMAP prev_buf_old_ = nullptr;
@@ -54,31 +44,17 @@ class SettingsGuiPlugin : public IPlugin {
     int prev_buf_w_ = 0;
     int prev_buf_h_ = 0;
 
-    // 5 clean, practical tabs: 0=General, 1=Appearance, 2=AI, 3=Clipboard & Dock, 4=Search & Rules
+    // 4 clean tabs: 0=General, 1=Appearance, 2=Quick-Dock, 3=Search & Rules
     int active_tab_ = 0;
-    std::map<std::wstring, std::wstring> pending_keys_;
-    bool syncing_ai_ui_ = false;
-    int ai_sub_view_ = 0; // 0 = Main AI Provider Settings, 1 = Manage Models, 2 = Add Provider Guide
-    int ui_shown_provider_ = -1;
-    std::wstring ui_shown_model_;
-    std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
-
-    // Live model fetch state across all user-defined cloud providers
-    std::shared_ptr<std::atomic<bool>> dlg_alive_;
-    std::mutex models_mtx_;
-    std::wstring fetched_model_status_;
-    bool models_loaded_once_ = false;
-    bool models_loading_ = false;
 
     static constexpr int WIN_W = 920;
     static constexpr int WIN_H = 680;
     static constexpr int SIDEBAR_W = 186;
     static constexpr int FOOTER_H = 56;
-    static constexpr int NUM_TABS = 5;
+    static constexpr int NUM_TABS = 4;
     static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
-    static constexpr UINT WM_MODELS_LOADED = WM_APP + 20;
     bool is_dragging_slider_ = false;
 
     enum {
@@ -88,13 +64,13 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_WIN_KEY,
         IDC_STARTUP,
         IDC_UNHIDE,
+        IDC_OPEN_DATA_DIR,
         IDC_ANIM,
         IDC_SLD_ANIMSPEED,
         IDC_VAL_ANIMSPEED,
         IDC_ANIM_FADE,
         IDC_ANIM_HEIGHT,
         IDC_ANIM_SEL,
-        IDC_ANIM_SCROLL,
 
         // Tab 1: Appearance
         IDC_THEME_BASE = 430, // 430..437
@@ -136,54 +112,8 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_ICONSZ,
         IDC_ICON_CLEAR_BTN,
 
-        // Tab 2: AI (Open Provider Interface)
-        IDC_PROV_SELECT = 520,
-        IDC_PROV_ADD,
-        IDC_PROV_REMOVE,
-        IDC_PROV_GUIDE,
-        IDC_MANAGE_MODELS,
-        IDC_REFRESH_MODELS,
-        IDC_PROV_NAME_LABEL,
-        IDC_PROV_NAME,
-        IDC_PROV_URL_LABEL,
-        IDC_PROV_URL,
-        IDC_AI_KEY_LABEL,
-        IDC_API_KEY,
-        IDC_CLEAR_KEY,
-        IDC_AI_MODEL_LABEL,
-        IDC_AI_MODEL,
-        IDC_AI_MAXTOK_LABEL,
-        IDC_AI_MAXTOK,
-        IDC_AI_THINK_LABEL,
-        IDC_AI_THINKING,
-        IDC_AI_FAILOVER,
-        IDC_SHOW_THINK,
-        IDC_MODEL_STATUS,
-        IDC_MGR_SUBTITLE,
-        IDC_MGR_CUSTOM_EDIT,
-        IDC_MGR_CUSTOM_ADD,
-        IDC_MGR_LIST,
-        IDC_MGR_ENABLE_ALL,
-        IDC_MGR_ONLY_PRIMARY,
-        IDC_MGR_BACK,
-        IDC_GUIDE_EDIT,
-        IDC_GUIDE_BACK,
-        IDC_AI_INPUT_POS,
-        IDC_CHAT_STYLE,
-        IDC_CHAT_SPACING,
-        IDC_CHAT_SCROLLBAR,
-        IDC_SLD_CHATH,
-        IDC_VAL_CHATH,
-        IDC_CHAT_SHOW_MODEL,
-        IDC_OPEN_HISTORY,
-        IDC_CLEAR_HISTORY,
-
-        // Tab 3: Clipboard & Dock
-        IDC_CB_ENABLE = 580,
-        IDC_CB_PERSIST,
-        IDC_CB_MAX,
-        IDC_CB_CLEAR,
-        IDC_DOCK_ENABLE,
+        // Tab 2: Quick-Dock
+        IDC_DOCK_ENABLE = 580,
         IDC_DOCK_STYLE,
         IDC_DOCK_POS,
         IDC_DOCK_PRESET,
@@ -191,7 +121,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_DOCK_RESET,
         IDC_DOCK_EDIT,
 
-        // Tab 4: Search & Rules
+        // Tab 3: Search & Rules
         IDC_FOLDERS = 620,
         IDC_ADD_FOLDER,
         IDC_BANGS,
@@ -243,26 +173,6 @@ private:
         return s;
     }
 
-    static std::wstring getHistoryPath() {
-        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_history.txt").wstring();
-    }
-
-    static std::wstring getSessionsPath() {
-        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_sessions.dat").wstring();
-    }
-
-    static std::wstring getAiImagesDirPath() {
-        return (std::filesystem::path(AppConfig::getExeDir()) / L"ai_images").wstring();
-    }
-
-    static std::wstring getClipboardPath() {
-        return (std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_history.dat").wstring();
-    }
-
-    static std::wstring getClipboardImagesDirPath() {
-        return (std::filesystem::path(AppConfig::getExeDir()) / L"clipboard_images").wstring();
-    }
-
     static COLORREF shadeColor(COLORREF c, int delta) {
         int r = std::clamp((int)GetRValue(c) + delta, 0, 255);
         int g = std::clamp((int)GetGValue(c) + delta, 0, 255);
@@ -307,590 +217,6 @@ private:
         }
     }
 
-    // ==================== LIVE MODEL FETCHING (GEMINI + GROQ) ====================
-    static std::string extractJsonError(const std::string& json) {
-        size_t pos = json.find("\"message\"");
-        if (pos == std::string::npos) return "";
-        pos = json.find(':', pos + 9);
-        if (pos == std::string::npos) return "";
-        pos = json.find('"', pos + 1);
-        if (pos == std::string::npos) return "";
-        pos++;
-        std::string out;
-        while (pos < json.size() && json[pos] != '"') {
-            if (json[pos] == '\\' && pos + 1 < json.size()) pos++;
-            out.push_back(json[pos++]);
-        }
-        return out;
-    }
-
-    static std::string toLowerAscii(std::string s) {
-        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        return s;
-    }
-
-    static void skipJsonWs(const std::string& json, size_t& pos) {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
-    }
-
-    static std::string readJsonStr(const std::string& json, size_t& pos) {
-        std::string out;
-        while (pos < json.size()) {
-            char c = json[pos++];
-            if (c == '"') break;
-            if (c == '\\' && pos < json.size()) {
-                char e = json[pos++];
-                if (e == 'n') out.push_back('\n');
-                else if (e == 'r') {}
-                else if (e == 't') out.push_back('\t');
-                else out.push_back(e);
-            } else {
-                out.push_back(c);
-            }
-        }
-        return out;
-    }
-
-    static void skipJsonValue(const std::string& json, size_t& pos) {
-        skipJsonWs(json, pos);
-        if (pos >= json.size()) return;
-        char c = json[pos];
-        if (c == '"') {
-            pos++;
-            while (pos < json.size()) {
-                char ch = json[pos++];
-                if (ch == '\\' && pos < json.size()) pos++;
-                else if (ch == '"') break;
-            }
-        } else if (c == '{' || c == '[') {
-            char open = c, close = (c == '{') ? '}' : ']';
-            int depth = 0;
-            bool inStr = false;
-            while (pos < json.size()) {
-                char ch = json[pos++];
-                if (inStr) {
-                    if (ch == '\\' && pos < json.size()) pos++;
-                    else if (ch == '"') inStr = false;
-                } else {
-                    if (ch == '"') inStr = true;
-                    else if (ch == open) depth++;
-                    else if (ch == close) {
-                        depth--;
-                        if (depth == 0) break;
-                    }
-                }
-            }
-        } else {
-            while (pos < json.size() && json[pos] != ',' && json[pos] != '}' && json[pos] != ']') pos++;
-        }
-    }
-
-    static std::string extractTopLevelStr(const std::string& obj, const std::string& targetKey) {
-        size_t pos = 0;
-        skipJsonWs(obj, pos);
-        if (pos >= obj.size() || obj[pos] != '{') return "";
-        pos++;
-        while (pos < obj.size()) {
-            skipJsonWs(obj, pos);
-            if (pos >= obj.size() || obj[pos] == '}') return "";
-            if (obj[pos] == ',') { pos++; continue; }
-            if (obj[pos] != '"') { pos++; continue; }
-            pos++;
-            std::string key = readJsonStr(obj, pos);
-            skipJsonWs(obj, pos);
-            if (pos >= obj.size() || obj[pos] != ':') return "";
-            pos++;
-            skipJsonWs(obj, pos);
-            if (key == targetKey) {
-                if (pos >= obj.size() || obj[pos] != '"') return "";
-                pos++;
-                return readJsonStr(obj, pos);
-            }
-            skipJsonValue(obj, pos);
-        }
-        return "";
-    }
-
-    static bool isExcludedNonChatModel(const std::string& low) {
-        static const char* kExcluded[] = {
-            "whisper", "tts", "orpheus", "playai", "guard", "safeguard",
-            "embed", "rerank", "moderation", "audio", "speech", "parakeet",
-            "imagen", "veo", "diffusion", "flux", "sdxl", "dall-e", "realtime",
-            "transcribe", "aqa", "robotics", "computer-use", "deep-research",
-            "bionemo", "alphafold", "proteina", "nvclip", "deplot", "riva",
-            "translate", "ocr", "parse", "reward", "corrdiff", "fourcastnet",
-            "molmim", "diffdock", "openfold", "esmfold", "boltz"
-        };
-        for (const char* ex : kExcluded) {
-            if (low.find(ex) != std::string::npos) return true;
-        }
-        return false;
-    }
-
-    static std::vector<std::wstring> parseOpenAiCompatModels(const std::string& json, bool isGoogleHost = false) {
-        std::vector<std::wstring> out;
-        size_t dataPos = json.find("\"data\"");
-        size_t arrStart = (dataPos != std::string::npos) ? json.find('[', dataPos) : json.find('[');
-        if (arrStart == std::string::npos) return out;
-        size_t pos = arrStart + 1;
-        while (pos < json.size() && out.size() < 200) {
-            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ',')) pos++;
-            if (pos >= json.size() || json[pos] == ']') break;
-            if (json[pos] != '{') { pos++; continue; }
-            size_t objStart = pos;
-            skipJsonValue(json, pos);
-            std::string obj = json.substr(objStart, pos - objStart);
-
-            if (obj.find("\"active\":false") != std::string::npos || obj.find("\"active\": false") != std::string::npos) {
-                continue;
-            }
-            std::string id = extractTopLevelStr(obj, "id");
-            if (id.rfind("models/", 0) == 0 && id.size() > 7) id = id.substr(7);
-            if (id.empty()) continue;
-            std::string low = toLowerAscii(id);
-            if (isExcludedNonChatModel(low)) continue;
-            if (isGoogleHost && low.find("image") != std::string::npos) continue;
-
-            std::wstring w = AppConfig::fromUtf8(id);
-            bool dup = false;
-            for (const auto& ex : out) if (toLower(ex) == toLower(w)) { dup = true; break; }
-            if (!dup) out.push_back(std::move(w));
-        }
-        return out;
-    }
-
-    static std::wstring thinkingLevelFromIndex(int idx) {
-        switch (idx) {
-        case 0: return L"minimal";
-        case 1: return L"low";
-        case 2: return L"medium";
-        case 3: return L"high";
-        case 4: return L"xhigh";
-        default: return L"low";
-        }
-    }
-
-    static int thinkingIndexFromLevel(const std::wstring& lvl) {
-        std::wstring low = toLower(AppConfig::trim(lvl));
-        if (low == L"minimal" || low == L"none") return 0;
-        if (low == L"low") return 1;
-        if (low == L"medium") return 2;
-        if (low == L"high") return 3;
-        if (low == L"xhigh") return 4;
-        return 1;
-    }
-
-    static std::wstring buildProviderGuideText() {
-        return
-            L"HOW TO ADD ANY CLOUD AI PROVIDER TO QUICKPALETTE\r\n"
-            L"=====================================================\r\n\r\n"
-            L"QuickPalette uses the unified OpenAI-Compatible HTTPS API (/models &\r\n"
-            L"/chat/completions) for every cloud provider, including Google Gemini.\r\n"
-            L"(Cloud HTTPS only - local http:// / localhost endpoints are not used.)\r\n\r\n"
-            L"STEP-BY-STEP SETUP:\r\n"
-            L"  1. Click [+ Add] on the AI tab and pick a quick-fill template\r\n"
-            L"     (Google Gemini, Groq, OpenRouter, etc.) or 'Custom (OpenAI-Compatible)'.\r\n"
-            L"  2. Fill in the Provider Name and Base URL (https://...).\r\n"
-            L"     Do NOT include /chat/completions at the end (QuickPalette appends it).\r\n"
-            L"  3. Paste your API Key (stored encrypted locally with Windows DPAPI).\r\n"
-            L"  4. Click [Save & Apply], then click [Refresh] to fetch live models.\r\n"
-            L"  5. Click [Models] to enable or disable individual models for this provider:\r\n"
-            L"       - Use [Disable All] / [Enable All] to quickly narrow huge catalogs\r\n"
-            L"         (like OpenRouter), then check only the models you want in ? mode.\r\n"
-            L"       - If a provider doesn't list models via /models, type any exact\r\n"
-            L"         model ID in the box at the top of [Models] and click [+ Add Model].\r\n\r\n"
-            L"COMMON OPENAI-COMPATIBLE CLOUD BASE URLS:\r\n"
-            L"  - Google Gemini: https://generativelanguage.googleapis.com/v1beta/openai\r\n"
-            L"  - OpenRouter:    https://openrouter.ai/api/v1\r\n"
-            L"  - Groq:          https://api.groq.com/openai/v1\r\n"
-            L"  - NVIDIA NIM:    https://integrate.api.nvidia.com/v1\r\n"
-            L"  - OpenAI:        https://api.openai.com/v1\r\n"
-            L"  - DeepSeek:      https://api.deepseek.com/v1\r\n"
-            L"  - Together AI:   https://api.together.xyz/v1\r\n"
-            L"  - Fireworks AI:  https://api.fireworks.ai/inference/v1\r\n\r\n"
-            L"TIPS:\r\n"
-            L"  - Set 'Max Tokens' to cap per-response output for the selected model;\r\n"
-            L"    leave it blank (Default) to use that model/provider's built-in limit.\r\n"
-            L"  - Enable 'Auto Failover' to automatically hop across your enabled models\r\n"
-            L"    and providers if one returns HTTP 429/503 or times out.\r\n"
-            L"  - In the ? AI window, press Ctrl+M to switch models, Ctrl+T to cycle\r\n"
-            L"    thinking depth, or Ctrl+R to retry the last prompt on another model.\r\n";
-    }
-
-    std::wstring effectiveKeyForProvider(const AiProviderProfile& prof) const {
-        auto it = pending_keys_.find(prof.id);
-        if (it != pending_keys_.end() && !it->second.empty()) return it->second;
-        return HttpUtils::sanitizeApiKey(prof.api_key);
-    }
-
-    static int parseMaxTokensField(HWND h) {
-        std::wstring raw = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MAXTOK)));
-        if (raw.empty()) return 0;
-        int v = _wtoi(raw.c_str());
-        return (v > 0) ? std::clamp(v, 16, 1000000) : 0;
-    }
-
-    void syncMaxTokensControl(HWND h, int pIdx, const std::wstring& modelId) {
-        ui_shown_model_ = modelId;
-        HWND ed = GetDlgItem(h, IDC_AI_MAXTOK);
-        if (!ed) return;
-        if (pIdx < 0 || modelId.empty()) {
-            SetWindowTextW(ed, L"");
-            EnableWindow(ed, FALSE);
-            return;
-        }
-        int lim = draft_.getModelMaxTokens(pIdx, modelId);
-        SetWindowTextW(ed, (lim > 0) ? std::to_wstring(lim).c_str() : L"");
-        EnableWindow(ed, TRUE);
-    }
-
-    void stashActiveProviderEdits(HWND h) {
-        if (!h || syncing_ai_ui_ || ai_sub_view_ != 0) return;
-        auto* prof = draft_.getProvider(ui_shown_provider_);
-        if (!prof) return;
-
-        std::wstring newName = AppConfig::trim(getEditText(GetDlgItem(h, IDC_PROV_NAME)));
-        if (!newName.empty()) prof->name = newName;
-
-        prof->base_url = AppConfig::trim(getEditText(GetDlgItem(h, IDC_PROV_URL)));
-
-        prof->format = 0;
-
-        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        pending_keys_[prof->id] = typedKey;
-
-        if (!ui_shown_model_.empty()) {
-            draft_.setModelMaxTokens(ui_shown_provider_, ui_shown_model_, parseMaxTokensField(h));
-        }
-
-        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
-        if (mCombo) {
-            int sel = (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0);
-            if (sel >= 0) {
-                wchar_t buf[256]{};
-                if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
-                    std::wstring m = AppConfig::trim(buf);
-                    if (!m.empty() && m.front() != L'(') {
-                        prof->active_model = m;
-                    }
-                }
-            }
-        }
-    }
-
-    void rebuildProviderDropdown(HWND h) {
-        HWND pCombo = GetDlgItem(h, IDC_PROV_SELECT);
-        if (!pCombo) return;
-        SendMessageW(pCombo, CB_RESETCONTENT, 0, 0);
-        if (draft_.ai_providers.empty()) {
-            SendMessageW(pCombo, CB_ADDSTRING, 0, (LPARAM)L"(No providers - click + Add)");
-            SendMessageW(pCombo, CB_SETCURSEL, 0, 0);
-            return;
-        }
-        int cur = draft_.clampProviderIdx(draft_.ai_provider);
-        draft_.ai_provider = cur;
-        for (size_t i = 0; i < draft_.ai_providers.size(); ++i) {
-            const auto& p = draft_.ai_providers[i];
-            bool hasK = !effectiveKeyForProvider(p).empty();
-            std::wstring label = (p.name.empty() ? p.id : p.name) + (hasK ? L"  [Key]" : L"  [No Key]");
-            SendMessageW(pCombo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
-        }
-        SendMessageW(pCombo, CB_SETCURSEL, (WPARAM)cur, 0);
-    }
-
-    void refreshManageModelsList(HWND h, bool rebuildItems = true) {
-        if (!h) return;
-        int pIdx = draft_.clampProviderIdx(draft_.ai_provider);
-        const auto* prof = draft_.getProvider(pIdx);
-        if (prof) AiModels::ensurePrimaryModelEnabled(draft_, pIdx);
-
-        HWND lb = GetDlgItem(h, IDC_MGR_LIST);
-        if (rebuildItems) {
-            manage_model_items_ = prof ? AiModels::getAllCatalogModelsForProvider(pIdx, draft_) : std::vector<std::wstring>{};
-            if (lb) {
-                SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
-                SendMessageW(lb, LB_RESETCONTENT, 0, 0);
-                for (const auto& m : manage_model_items_) {
-                    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)m.c_str());
-                }
-                SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
-                SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
-                InvalidateRect(lb, nullptr, FALSE);
-            }
-        } else if (lb) {
-            int topIdx = (int)SendMessageW(lb, LB_GETTOPINDEX, 0, 0);
-            SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
-            if (topIdx >= 0) SendMessageW(lb, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
-            InvalidateRect(lb, nullptr, FALSE);
-        }
-
-        int enabledCnt = 0;
-        if (prof) {
-            for (const auto& m : manage_model_items_) {
-                if (!draft_.isModelDisabled(pIdx, m)) enabledCnt++;
-            }
-        }
-
-        bool allEnabled = (!manage_model_items_.empty() && enabledCnt == (int)manage_model_items_.size());
-        SetWindowTextW(GetDlgItem(h, IDC_MGR_ENABLE_ALL), allEnabled ? L"Disable All" : L"Enable All");
-
-        std::wstring provName = prof ? (prof->name.empty() ? prof->id : prof->name) : L"Provider";
-        std::wstring sub;
-        if (!prof) {
-            sub = L"Add a provider first to manage its models.";
-        } else if (manage_model_items_.empty()) {
-            sub = L"No models for " + provName + L" yet. Save an API key & click Refresh, or add a custom model ID below.";
-        } else {
-            sub = L"Click any " + provName + L" model to enable/disable it (" +
-                  std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).";
-        }
-        SetWindowTextW(GetDlgItem(h, IDC_MGR_SUBTITLE), sub.c_str());
-
-        std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
-            std::to_wstring(manage_model_items_.size()) + L")";
-        SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
-        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL });
-    }
-
-    void updateAiSubViewVisibility(HWND h) {
-        if (!h || active_tab_ != 2) return;
-        int sv = ai_sub_view_;
-        bool hasProv = !draft_.ai_providers.empty();
-
-        static const int kNormalIds[] = {
-            IDC_PROV_SELECT, IDC_PROV_ADD, IDC_PROV_REMOVE, IDC_PROV_GUIDE,
-            IDC_MANAGE_MODELS, IDC_REFRESH_MODELS,
-            IDC_PROV_NAME_LABEL, IDC_PROV_NAME,
-            IDC_PROV_URL_LABEL, IDC_PROV_URL,
-            IDC_AI_KEY_LABEL, IDC_API_KEY, IDC_CLEAR_KEY,
-            IDC_AI_MODEL_LABEL, IDC_AI_MODEL, IDC_AI_MAXTOK_LABEL, IDC_AI_MAXTOK, IDC_AI_THINK_LABEL, IDC_AI_THINKING,
-            IDC_AI_FAILOVER, IDC_SHOW_THINK, IDC_MODEL_STATUS,
-            IDC_AI_INPUT_POS, IDC_CHAT_STYLE, IDC_CHAT_SPACING, IDC_CHAT_SCROLLBAR,
-            IDC_SLD_CHATH, IDC_VAL_CHATH, IDC_CHAT_SHOW_MODEL, IDC_OPEN_HISTORY, IDC_CLEAR_HISTORY
-        };
-        static const int kMgrIds[] = {
-            IDC_PROV_SELECT, IDC_MGR_SUBTITLE, IDC_MGR_CUSTOM_EDIT, IDC_MGR_CUSTOM_ADD,
-            IDC_MGR_LIST, IDC_MGR_ENABLE_ALL, IDC_MGR_ONLY_PRIMARY, IDC_MGR_BACK
-        };
-        static const int kGuideIds[] = {
-            IDC_GUIDE_EDIT, IDC_GUIDE_BACK
-        };
-
-        auto inList = [](int id, const int* arr, size_t cnt) {
-            for (size_t i = 0; i < cnt; ++i) if (arr[i] == id) return true;
-            return false;
-        };
-
-        for (const auto& tc : tab_controls_) {
-            if (tc.tab != 2) continue;
-            int cid = GetDlgCtrlID(tc.hwnd);
-            bool show = false;
-            if (sv == 0) {
-                show = (cid == 0) || inList(cid, kNormalIds, sizeof(kNormalIds) / sizeof(kNormalIds[0]));
-            } else if (sv == 1) {
-                show = inList(cid, kMgrIds, sizeof(kMgrIds) / sizeof(kMgrIds[0]));
-            } else {
-                show = inList(cid, kGuideIds, sizeof(kGuideIds) / sizeof(kGuideIds[0]));
-            }
-            ShowWindow(tc.hwnd, show ? SW_SHOW : SW_HIDE);
-        }
-
-        for (int cid : { IDC_PROV_REMOVE, IDC_MANAGE_MODELS, IDC_REFRESH_MODELS,
-                         IDC_PROV_NAME, IDC_PROV_URL,
-                         IDC_API_KEY, IDC_CLEAR_KEY, IDC_AI_MODEL }) {
-            if (HWND cw = GetDlgItem(h, cid)) EnableWindow(cw, hasProv ? TRUE : FALSE);
-        }
-        if (HWND tokW = GetDlgItem(h, IDC_AI_MAXTOK)) {
-            EnableWindow(tokW, (hasProv && !ui_shown_model_.empty()) ? TRUE : FALSE);
-        }
-
-        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-
-    void syncActiveProviderControls(HWND h) {
-        if (!h) return;
-        syncing_ai_ui_ = true;
-
-        rebuildProviderDropdown(h);
-        int pIdx = draft_.clampProviderIdx(draft_.ai_provider);
-        ui_shown_provider_ = pIdx;
-        const auto* prof = draft_.getProvider(pIdx);
-
-        if (!prof) {
-            SetWindowTextW(GetDlgItem(h, IDC_PROV_NAME), L"");
-            SetWindowTextW(GetDlgItem(h, IDC_PROV_URL), L"");
-            SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), L"API Key  (Click + Add above to configure your first cloud AI provider)");
-            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
-            SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), L"Active Model:");
-            HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
-            if (mCombo) {
-                SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
-                SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)L"(Click + Add to add an AI provider)");
-                SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
-            }
-            syncMaxTokensControl(h, -1, L"");
-        } else {
-            AiModels::ensurePrimaryModelEnabled(draft_, pIdx);
-            SetWindowTextW(GetDlgItem(h, IDC_PROV_NAME), prof->name.c_str());
-            SetWindowTextW(GetDlgItem(h, IDC_PROV_URL), prof->base_url.c_str());
-
-            bool hasSaved = !prof->api_key.empty();
-            std::wstring pName = prof->name.empty() ? prof->id : prof->name;
-            std::wstring keyLbl = pName + (hasSaved
-                ? L" API Key  (Saved \u2014 leave blank to keep)"
-                : L" API Key  (Not saved yet \u2014 encrypted via Windows DPAPI)");
-            SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), keyLbl.c_str());
-            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), pending_keys_[prof->id].c_str());
-
-            std::wstring modLbl = pName + L" Active Model:";
-            SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), modLbl.c_str());
-
-            std::wstring selectedModel;
-            HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
-            if (mCombo) {
-                SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
-                auto list = AiModels::getEnabledModelsForProvider(pIdx, draft_);
-                if (list.empty()) {
-                    bool hasCatalog = !AiModels::getAllCatalogModelsForProvider(pIdx, draft_).empty();
-                    std::wstring emptyMsg = hasCatalog
-                        ? (L"(All " + pName + L" models disabled - open Models to enable)")
-                        : (hasSaved
-                            ? (L"(Click Refresh to fetch models, or add one in Models)")
-                            : (L"(Save API key & click Refresh, or add a model in Models)"));
-                    SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)emptyMsg.c_str());
-                    SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
-                } else {
-                    int matchIdx = 0;
-                    for (int i = 0; i < (int)list.size(); ++i) {
-                        SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
-                        if (toLower(list[i]) == toLower(prof->active_model)) matchIdx = i;
-                    }
-                    SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
-                    selectedModel = list[static_cast<size_t>(matchIdx)];
-                }
-            }
-            syncMaxTokensControl(h, pIdx, selectedModel);
-        }
-
-        refreshManageModelsList(h, true);
-        if (active_tab_ == 2) updateAiSubViewVisibility(h);
-        syncing_ai_ui_ = false;
-    }
-
-    void showAddProviderMenu(HWND h) {
-        stashActiveProviderEdits(h);
-        HMENU menu = CreatePopupMenu();
-        const auto& tmpls = AiModels::getProviderTemplates();
-        for (size_t i = 0; i < tmpls.size(); ++i) {
-            if (i == 1) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), tmpls[i].menu_label);
-        }
-        RECT rc{};
-        GetWindowRect(GetDlgItem(h, IDC_PROV_ADD), &rc);
-        int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, rc.left, rc.bottom + 2, 0, h, nullptr);
-        DestroyMenu(menu);
-        if (cmd <= 0 || cmd > static_cast<int>(tmpls.size())) return;
-
-        const auto& t = tmpls[static_cast<size_t>(cmd - 1)];
-        AiProviderProfile p;
-        p.id = draft_.nextUniqueProviderId(t.default_name);
-        p.name = t.default_name;
-        p.base_url = t.base_url;
-        p.format = t.format;
-        draft_.ai_providers.push_back(std::move(p));
-        draft_.ai_provider = static_cast<int>(draft_.ai_providers.size()) - 1;
-        ai_sub_view_ = 0;
-        syncActiveProviderControls(h);
-        SetFocus(GetDlgItem(h, IDC_API_KEY));
-        setStatus(h, L"Added " + std::wstring(t.default_name) + L". Paste API key & click Save & Apply.");
-    }
-
-    void refreshAvailableModels(HWND h) {
-        if (!h || models_loading_) return;
-        stashActiveProviderEdits(h);
-
-        struct FetchJob {
-            std::wstring id;
-            std::wstring name;
-            std::wstring base_url;
-            std::wstring key;
-        };
-        std::vector<FetchJob> jobs;
-        for (const auto& p : draft_.ai_providers) {
-            std::wstring k = effectiveKeyForProvider(p);
-            if (!k.empty() && !p.base_url.empty()) {
-                jobs.push_back({ p.id, p.name.empty() ? p.id : p.name, p.base_url, k });
-            }
-        }
-        if (jobs.empty()) {
-            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Add a provider with an HTTPS URL & API key first.");
-            return;
-        }
-
-        models_loading_ = true;
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Fetching live models...");
-        auto alive = dlg_alive_;
-
-        std::thread([this, h, jobs, alive]() {
-            std::vector<std::wstring> msgs;
-            for (const auto& j : jobs) {
-                HttpUtils::HttpsUrlParts url;
-                std::wstring urlErr;
-                if (!HttpUtils::parseHttpsUrl(j.base_url, url, &urlErr)) {
-                    msgs.push_back(j.name + L": invalid URL");
-                    continue;
-                }
-                std::string resp;
-                DWORD sc = 0;
-                std::wstring err;
-                bool isGoogleHost = (toLower(url.host).find(L"googleapis.com") != std::wstring::npos);
-                std::wstring path = HttpUtils::joinPath(url.base_path, L"/models");
-                std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(j.key) };
-                bool ok = HttpUtils::httpsRequest(L"GET", url.host, path, headers, "", 15, resp, sc, err);
-
-                if (!ok) {
-                    msgs.push_back(j.name + L": err");
-                } else if (sc != 200) {
-                    msgs.push_back(j.name + L": HTTP " + std::to_wstring(sc));
-                } else {
-                    auto parsed = parseOpenAiCompatModels(resp, isGoogleHost);
-                    if (!parsed.empty()) AiModels::Registry::instance().setModels(j.id, parsed);
-                    msgs.push_back(j.name + L": " + std::to_wstring(parsed.size()));
-                }
-            }
-
-            std::wstring combined = L"Models -> ";
-            for (size_t i = 0; i < msgs.size(); ++i) {
-                if (i > 0) combined += L" | ";
-                combined += msgs[i];
-            }
-            {
-                std::lock_guard<std::mutex> lock(models_mtx_);
-                fetched_model_status_ = std::move(combined);
-            }
-            if (alive && alive->load()) PostMessageW(h, WM_MODELS_LOADED, 0, 0);
-        }).detach();
-    }
-
-    void applyLoadedModelsToCombo(HWND h) {
-        models_loading_ = false;
-        models_loaded_once_ = true;
-        std::wstring status;
-        {
-            std::lock_guard<std::mutex> lock(models_mtx_);
-            status = fetched_model_status_;
-        }
-        AiModels::Registry::instance().syncToConfig(draft_);
-        if (ctx_ && ctx_->config) {
-            AiModels::Registry::instance().syncToConfig(*ctx_->config);
-            AiModels::ensureValidActiveProvider(*ctx_->config);
-            ctx_->config->save();
-        }
-        syncActiveProviderControls(h);
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
-    }
-
-    // ==================== BUFFER & THEME RESOURCES ====================
     void destroyDlgBuffer() {
         if (dlg_buf_dc_) {
             if (dlg_buf_old_) SelectObject(dlg_buf_dc_, dlg_buf_old_);
@@ -1021,7 +347,6 @@ private:
         draft_.font_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_FONTSIZE), TBM_GETPOS, 0, 0), 12, 22);
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
         draft_.icon_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
-        draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
 
         draft_.bg_color     = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
         draft_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), draft_.accent_color);
@@ -1054,11 +379,6 @@ private:
         draft_.show_settings_icon  = (SendMessageW(GetDlgItem(h, IDC_SHOW_GEAR), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.icon_tint           = (SendMessageW(GetDlgItem(h, IDC_ICON_FOLLOW_THEME), BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
-        draft_.ai_input_pos        = (getComboIdx(h, IDC_AI_INPUT_POS, draft_.ai_input_pos == 1 ? 0 : 1) == 0) ? 1 : 0;
-        draft_.chat_style          = std::clamp(getComboIdx(h, IDC_CHAT_STYLE, draft_.chat_style), 0, 2);
-        draft_.chat_line_spacing   = std::clamp(getComboIdx(h, IDC_CHAT_SPACING, draft_.chat_line_spacing), 0, 2);
-        draft_.chat_scrollbar_style = std::clamp(getComboIdx(h, IDC_CHAT_SCROLLBAR, draft_.chat_scrollbar_style), 0, 2);
-
         draft_.launcher_style      = (SendMessageW(GetDlgItem(h, IDC_DOCK_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
         draft_.dock_style          = std::clamp(getComboIdx(h, IDC_DOCK_STYLE, draft_.dock_style), 0, 2);
         draft_.dock_position       = std::clamp(getComboIdx(h, IDC_DOCK_POS, draft_.dock_position), 0, 1);
@@ -1075,7 +395,6 @@ private:
         setVal(IDC_VAL_FONTSIZE,  std::to_wstring(draft_.font_size) + L"px");
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
         setVal(IDC_VAL_ICONSZ,    std::to_wstring(draft_.icon_size) + L"px");
-        setVal(IDC_VAL_CHATH,     std::to_wstring(draft_.chat_max_height_pct) + L"%");
     }
 
     void showLivePreview(HWND h, int autoHideMs = 0) {
@@ -1249,9 +568,6 @@ private:
         InitCommonControlsEx(&icex);
 
         draft_ = *ctx_->config;
-        pending_keys_.clear();
-        ai_sub_view_ = 0;
-        ui_shown_provider_ = draft_.clampProviderIdx(draft_.ai_provider);
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -1266,10 +582,6 @@ private:
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - WIN_W) / 2;
         int y = std::max(40, (sy - WIN_H) / 2 + 20);
-
-        dlg_alive_ = std::make_shared<std::atomic<bool>>(true);
-        models_loaded_once_ = false;
-        models_loading_ = false;
 
         dlg_ = CreateWindowExW(0, wc.lpszClassName, L"QuickPalette Settings",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -1286,20 +598,12 @@ private:
 
     void switchTab(int tab) {
         active_tab_ = std::clamp(tab, 0, NUM_TABS - 1);
-        if (active_tab_ != 2) ai_sub_view_ = 0;
         SendMessageW(dlg_, WM_SETREDRAW, FALSE, 0);
         for (const auto& tc : tab_controls_) {
             ShowWindow(tc.hwnd, (tc.tab == active_tab_) ? SW_SHOW : SW_HIDE);
         }
         SendMessageW(dlg_, WM_SETREDRAW, TRUE, 0);
-
         if (active_tab_ != 1) hidePreviewWindow();
-        if (active_tab_ == 2) {
-            syncActiveProviderControls(dlg_);
-            if (!models_loaded_once_ && ctx_->config->hasAnyConfiguredProvider()) {
-                refreshAvailableModels(dlg_);
-            }
-        }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
@@ -1326,7 +630,6 @@ private:
 
         auto addCtrl = [&](int tab, const wchar_t* cls, const wchar_t* txt, DWORD style,
                            int x, int y, int w, int ht, int id, const wchar_t* hint = nullptr, bool mono = false) {
-            // Automatically prevent '&' from becoming an underline mnemonic in STATIC labels
             if (wcscmp(cls, L"STATIC") == 0) style |= SS_NOPREFIX;
             HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | style,
                 x, y, w, ht, h, (HMENU)(INT_PTR)id, nullptr, nullptr);
@@ -1370,7 +673,7 @@ private:
 
         addCtrl(0, L"STATIC", L"Max Results (3-15):", 0, ix + 282, 86, 118, 18, 0);
         addCtrl(0, L"EDIT", std::to_wstring(draft_.max_results).c_str(), WS_BORDER | ES_NUMBER, ix + 404, 82, 54, 24, IDC_MAXRES,
-            L"Maximum visible rows in search results and clipboard viewport.");
+            L"Maximum visible rows in search results.");
 
         addCtrl(0, L"BUTTON", L"Unhide Hidden", BS_OWNERDRAW, ix + iw - 146, 81, 146, 26, IDC_UNHIDE,
             L"Restores all apps, files, or commands previously hidden via context menu.");
@@ -1381,7 +684,7 @@ private:
         setChk(addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (0 boot lag)", BS_AUTOCHECKBOX, ix, 148, 360, 22, IDC_STARTUP,
             L"Starts QuickPalette hidden in the system tray on Windows sign-in."), draft_.run_at_startup);
 
-        addCtrl(0, L"STATIC", L"Tip: Press Ctrl+, inside QuickPalette to open Settings anytime (even if the gear icon is hidden).", 0, ix, 178, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Shortcuts:  Win+F File Search  |  Ctrl+, Settings  |  Type g / yt / w / gh + Space for Web Bangs.", 0, ix, 178, iw, 18, 0);
 
         // Card 2 (y=220, h=144): Motion & Animations
         setChk(addCtrl(0, L"BUTTON", L"Enable Smooth Animations", BS_AUTOCHECKBOX, ix, 252, 210, 22, IDC_ANIM,
@@ -1389,15 +692,22 @@ private:
         addCompactSlider(0, ix + 240, 252, L"Speed:", 1, 10, draft_.anim_speed, IDC_SLD_ANIMSPEED, IDC_VAL_ANIMSPEED,
             L"Animation speed (1 = relaxed, 10 = ultra-snappy).");
 
-        setChk(addCtrl(0, L"BUTTON", L"Fade-In", BS_AUTOCHECKBOX, ix, 290, 125, 22, IDC_ANIM_FADE, L"Fade window on open."), draft_.anim_fade);
-        setChk(addCtrl(0, L"BUTTON", L"Height Rollout", BS_AUTOCHECKBOX, ix + 145, 290, 140, 22, IDC_ANIM_HEIGHT, L"Smoothly animate height."), draft_.anim_height);
-        setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 305, 290, 135, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
-        setChk(addCtrl(0, L"BUTTON", L"Smooth Chat Scroll", BS_AUTOCHECKBOX, ix + 460, 290, 165, 22, IDC_ANIM_SCROLL, L"Eased scrolling in AI chat."), draft_.anim_scroll);
+        setChk(addCtrl(0, L"BUTTON", L"Fade-In", BS_AUTOCHECKBOX, ix, 290, 145, 22, IDC_ANIM_FADE, L"Fade window on open."), draft_.anim_fade);
+        setChk(addCtrl(0, L"BUTTON", L"Height Rollout", BS_AUTOCHECKBOX, ix + 165, 290, 155, 22, IDC_ANIM_HEIGHT, L"Smoothly animate height."), draft_.anim_height);
+        setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 340, 290, 155, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
 
-        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'cb' for Clipboard.", 0, ix, 328, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'f ' for Files.", 0, ix, 328, iw, 18, 0);
+
+        // Card 3 (y=376, h=104): Storage Mode (Installed vs Portable)
+        std::wstring modeStr = AppConfig::isInstalledMode()
+            ? (L"Mode: Installed  (config stored in " + AppConfig::getDataDir() + L")")
+            : (L"Mode: Portable  (config stored next to QuickPalette.exe in " + AppConfig::getDataDir() + L")");
+        addCtrl(0, L"STATIC", modeStr.c_str(), 0, ix, 412, iw - 156, 20, 0);
+        addCtrl(0, L"BUTTON", L"Open Data Folder", BS_OWNERDRAW, ix + iw - 146, 408, 146, 26, IDC_OPEN_DATA_DIR,
+            L"Opens the folder where QuickPalette stores config.ini.");
+        addCtrl(0, L"STATIC", L"Tip: Create an empty 'portable.txt' next to QuickPalette.exe to force Portable mode anywhere.", 0, ix, 444, iw, 18, 0);
 
         // ==================== TAB 1: APPEARANCE ====================
-        // Card 1 (y=52, h=142): Themes & Colors
         const auto& themes = AppConfig::getBuiltInThemes();
         int tW = (iw - 24) / 4;
         for (int i = 0; i < (int)themes.size() && i < 8; ++i) {
@@ -1415,7 +725,6 @@ private:
         addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.text_color).c_str(), WS_BORDER, ix + 328, 156, 78, 24, IDC_TXTCOLOR, L"Custom text hex color.", true);
         addCtrl(1, L"BUTTON", L"Live Preview", BS_OWNERDRAW, ix + iw - 126, 155, 126, 26, IDC_SHOW_PREVIEW, L"Shows a live floating preview of your appearance settings.");
 
-        // Card 2 (y=204, h=222): Window & Layout
         int col2 = ix + 324;
         addCompactSlider(1, ix,   232, L"Width:",      450, 1000, draft_.win_width,        IDC_SLD_WIDTH,    IDC_VAL_WIDTH,    L"Palette window width.");
         addCompactSlider(1, col2, 232, L"Opacity:",    140,  255, draft_.opacity,          IDC_SLD_OPACITY,  IDC_VAL_OPACITY,  L"Window opacity.");
@@ -1458,7 +767,6 @@ private:
         setChk(addCtrl(1, L"BUTTON", L"Alt+1..9",     BS_AUTOCHECKBOX, ix + 390, 392, 84,  22, IDC_SHOW_QUICKNUMS,  L"Show quick-launch numbers."), draft_.show_quick_numbers);
         setChk(addCtrl(1, L"BUTTON", L"Settings Gear",BS_AUTOCHECKBOX, ix + 484, 392, 118, 22, IDC_SHOW_GEAR,       L"Show gear icon in search bar."), draft_.show_settings_icon);
 
-        // Card 3 (y=436, h=124): Icons
         addCtrl(1, L"STATIC", L"Icon Style:", 0, ix, 468, 72, 18, 0);
         addCtrl(1, L"BUTTON", L"Original", BS_OWNERDRAW, ix + 78,  464, 116, 26, IDC_ICON_ORIGINAL, L"Displays real full-color Windows app & file icons.");
         addCtrl(1, L"BUTTON", L"Brand",    BS_OWNERDRAW, ix + 202, 464, 116, 26, IDC_ICON_BRAND,    L"Crisp vector brand icons + auto line-art outlines.");
@@ -1471,162 +779,42 @@ private:
         addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 500, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
         addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
 
-        // ==================== TAB 2: AI (OPEN USER-DEFINED CLOUD PROVIDERS) ====================
-        // Card 1 (y=52, h=296): Provider Selector, URL/Format, API Key, Active Model
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 81, 186, 220, IDC_PROV_SELECT,
-            L"Select which cloud AI provider to configure or use as primary.");
-        addCtrl(2, L"BUTTON", L"+ Add",   BS_OWNERDRAW, ix + 192, 80, 62, 28, IDC_PROV_ADD,
-            L"Add a custom OpenAI-Compatible cloud AI provider or quick-fill a template (Google Gemini, Groq, OpenRouter, etc.).");
-        addCtrl(2, L"BUTTON", L"Remove",  BS_OWNERDRAW, ix + 260, 80, 68, 28, IDC_PROV_REMOVE,
-            L"Deletes the currently selected AI provider profile.");
-        addCtrl(2, L"BUTTON", L"? Guide", BS_OWNERDRAW, ix + 334, 80, 68, 28, IDC_PROV_GUIDE,
-            L"Step-by-step guide to adding any OpenAI-Compatible cloud AI provider.");
-        addCtrl(2, L"BUTTON", L"Models",  BS_OWNERDRAW, ix + iw - 208, 80, 114, 28, IDC_MANAGE_MODELS,
-            L"Enable or disable individual models for this provider, or add custom model IDs.");
-        addCtrl(2, L"BUTTON", L"Refresh", BS_OWNERDRAW, ix + iw - 88,  80, 88,  28, IDC_REFRESH_MODELS,
-            L"Fetches live models via HTTPS /models for all configured providers.");
-
-        // Row 2: Provider Name | Base URL (OpenAI-Compatible Cloud HTTPS)
-        addCtrl(2, L"STATIC", L"Provider Name:", 0, ix, 116, 186, 16, IDC_PROV_NAME_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 134, 186, 25, IDC_PROV_NAME,
-            L"Display name for this provider (e.g. Google Gemini, OpenRouter, Groq).");
-
-        int urlX = ix + 196;
-        int urlW = iw - 196;
-        addCtrl(2, L"STATIC", L"Base URL (OpenAI-Compatible HTTPS):", 0, urlX, 116, urlW, 16, IDC_PROV_URL_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, urlX, 134, urlW, 25, IDC_PROV_URL,
-            L"Cloud HTTPS base URL (e.g. https://generativelanguage.googleapis.com/v1beta/openai). Local http:// is not supported.", true);
-
-        // Row 3: API Key (DPAPI encrypted) + Clear Key
-        addCtrl(2, L"STATIC", L"API Key:", 0, ix, 168, iw, 16, IDC_AI_KEY_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 186, iw - 102, 25, IDC_API_KEY,
-            L"Encrypted locally via Windows DPAPI. Switching providers keeps unsaved edits until Save & Apply.");
-        addCtrl(2, L"BUTTON", L"Clear Key", BS_OWNERDRAW, ix + iw - 94, 185, 94, 27, IDC_CLEAR_KEY,
-            L"Clears the saved API key and cached models for this provider.");
-
-        // Row 4: Active Model + Per-Model Max Tokens + Thinking Level
-        int tokW = 98;
-        int thinkW = 166;
-        int modelW = iw - tokW - thinkW - 20;
-        addCtrl(2, L"STATIC", L"Active Model:", 0, ix, 220, modelW, 16, IDC_AI_MODEL_LABEL);
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 238, modelW, 220, IDC_AI_MODEL,
-            L"Enabled models for the selected provider.", true);
-
-        int tokX = ix + modelW + 10;
-        addCtrl(2, L"STATIC", L"Max Tokens:", 0, tokX, 220, tokW, 16, IDC_AI_MAXTOK_LABEL);
-        HWND tokEd = addCtrl(2, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, tokX, 238, tokW, 24, IDC_AI_MAXTOK,
-            L"Optional max output tokens per response for this specific model. Leave blank (or 0) to use the model/provider default.", true);
-        SendMessageW(tokEd, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Default"));
-
-        int thinkX = tokX + tokW + 10;
-        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 220, thinkW, 16, IDC_AI_THINK_LABEL);
-        addDrop(2, thinkX, 238, thinkW,
-            { L"Minimal / Instant", L"Low (Fast)", L"Medium", L"High (Thinking)", L"XHigh (Deep)" },
-            thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
-            L"Reasoning depth (auto-adapted per model; non-reasoning models ignore it safely).");
-
-        // Row 5: Auto Failover + Show Thinking + Model Fetch Status
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix,       282, 114, 22, IDC_AI_FAILOVER,
-            L"Automatically switches across enabled models & configured providers on 429/503/timeout."), draft_.ai_auto_failover);
-        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 282, 122, 22, IDC_SHOW_THINK,
-            L"Displays reasoning trace above answers for reasoning models."), draft_.ai_show_thinking);
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 250, 285, iw - 250, 18, IDC_MODEL_STATUS);
-
-        // Sub-view 1: Manage Models per provider (Enable All / Disable All + Custom Model ID + Checklist)
-        addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
-            L"Toggles all models for this provider off or on.");
-        addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 80, 98, 28, IDC_MGR_ONLY_PRIMARY,
-            L"Keeps only the current active model enabled.");
-        addCtrl(2, L"BUTTON", L"< Back",      BS_OWNERDRAW, ix + iw - 92,  80, 92, 28, IDC_MGR_BACK,
-            L"Returns to AI provider settings.");
-        addCtrl(2, L"STATIC", L"", 0, ix, 116, iw, 18, IDC_MGR_SUBTITLE);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 140, iw - 114, 26, IDC_MGR_CUSTOM_EDIT,
-            L"Type any exact model ID (e.g. deepseek/deepseek-r1:free) to add it manually to this provider.", true);
-        addCtrl(2, L"BUTTON", L"+ Add Model", BS_OWNERDRAW, ix + iw - 106, 139, 106, 28, IDC_MGR_CUSTOM_ADD,
-            L"Adds the custom model ID to this provider's checklist.");
-        addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
-            ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
-
-        // Sub-view 2: Built-in Add AI Provider Guide
-        addCtrl(2, L"BUTTON", L"< Back", BS_OWNERDRAW, ix + iw - 92, 80, 92, 28, IDC_GUIDE_BACK,
-            L"Returns to AI provider settings.");
-        addCtrl(2, L"EDIT", buildProviderGuideText().c_str(),
-            WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-            ix, 118, iw, 424, IDC_GUIDE_EDIT, L"Guide for adding OpenAI-Compatible cloud providers.", true);
-
-        // Card 2 (y=360, h=196): Chat Display & History
-        int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 388, cW, 18, 0);
-        addDrop(2, ix, 408, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
-
-        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 388, cW, 18, 0);
-        addDrop(2, ix + (cW + 10), 408, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
-
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 388, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 2, 408, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"AI chat reading line height.");
-
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 388, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 3, 408, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
-
-        addCompactSlider(2, ix, 452, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 452, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable model pill in ? mode."), draft_.chat_show_model);
-
-        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       498, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
-        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 498, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+V Image", SS_RIGHT, ix + 244, 504, iw - 244, 18, 0);
-
-        // ==================== TAB 3: CLIPBOARD & DOCK ====================
-        // Card 1 (y=52, h=124): Clipboard History
-        setChk(addCtrl(3, L"BUTTON", L"Enable Clipboard History", BS_AUTOCHECKBOX, ix, 84, 195, 22, IDC_CB_ENABLE,
-            L"Captures copied text and screenshots via Windows clipboard listener (0% idle CPU)."), draft_.clipboard_enabled);
-        setChk(addCtrl(3, L"BUTTON", L"Persist Across Restarts", BS_AUTOCHECKBOX, ix + 210, 84, 195, 22, IDC_CB_PERSIST,
-            L"Saves clipboard history on disk so clips survive Windows restarts."), draft_.clipboard_persist);
-        addCtrl(3, L"BUTTON", L"Clear Clips", BS_OWNERDRAW, ix + iw - 116, 82, 116, 26, IDC_CB_CLEAR, L"Deletes all saved clips and screenshots.");
-
-        addCtrl(3, L"STATIC", L"Max Clips (5-100):", 0, ix, 124, 118, 18, 0);
-        addCtrl(3, L"EDIT", std::to_wstring(draft_.clipboard_max_items).c_str(), WS_BORDER | ES_NUMBER, ix + 122, 120, 64, 24, IDC_CB_MAX,
-            L"Maximum copied text & image clips retained.");
-        addCtrl(3, L"STATIC", L"Press cb + Space to scroll all clips. Right-click (or Right Arrow) -> View Full Text.", 0, ix + 202, 124, iw - 202, 18, 0);
-
-        // Card 2 (y=188, h=374): Quick-Dock Bar
-        setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 220, 175, 22, IDC_DOCK_ENABLE,
+        // ==================== TAB 2: QUICK-DOCK ====================
+        setChk(addCtrl(2, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
             L"Shows your pinned quick-action buttons when opening QuickPalette."), draft_.launcher_style == 1);
-        addCtrl(3, L"STATIC", L"Style:", 0, ix + 195, 222, 42, 18, 0);
-        addDrop(3, ix + 240, 218, 130, { L"Rounded Pills", L"Ghost Text", L"Icon Only" }, draft_.dock_style, IDC_DOCK_STYLE, L"Quick-Dock button appearance.");
-        addCtrl(3, L"STATIC", L"Position:", 0, ix + 390, 222, 56, 18, 0);
-        addDrop(3, ix + 450, 218, 130, { L"Below Search", L"Above Search" }, draft_.dock_position, IDC_DOCK_POS, L"Quick-Dock placement.");
+        addCtrl(2, L"STATIC", L"Style:", 0, ix + 195, 86, 42, 18, 0);
+        addDrop(2, ix + 240, 82, 130, { L"Rounded Pills", L"Ghost Text", L"Icon Only" }, draft_.dock_style, IDC_DOCK_STYLE, L"Quick-Dock button appearance.");
+        addCtrl(2, L"STATIC", L"Position:", 0, ix + 390, 86, 56, 18, 0);
+        addDrop(2, ix + 450, 82, 130, { L"Below Search", L"Above Search" }, draft_.dock_position, IDC_DOCK_POS, L"Quick-Dock placement.");
 
-        addCtrl(3, L"STATIC", L"Add Preset:", 0, ix, 260, 78, 18, 0);
-        addDrop(3, ix + 82, 256, 220,
-            { L"Ask AI", L"Clipboard", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
+        addCtrl(2, L"STATIC", L"Add Preset:", 0, ix, 124, 78, 18, 0);
+        addDrop(2, ix + 82, 120, 220,
+            { L"Files", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
             0, IDC_DOCK_PRESET, L"Pick a preset action to append to your Quick-Dock.");
-        addCtrl(3, L"BUTTON", L"+ Add Preset", BS_OWNERDRAW, ix + 312, 255, 108, 26, IDC_DOCK_ADD_BTN, L"Appends the chosen preset to your Quick-Dock list.");
-        addCtrl(3, L"BUTTON", L"Reset Default Dock", BS_OWNERDRAW, ix + iw - 148, 255, 148, 26, IDC_DOCK_RESET, L"Restores the 5 default Quick-Dock buttons.");
+        addCtrl(2, L"BUTTON", L"+ Add Preset", BS_OWNERDRAW, ix + 312, 119, 108, 26, IDC_DOCK_ADD_BTN, L"Appends the chosen preset to your Quick-Dock list.");
+        addCtrl(2, L"BUTTON", L"Reset Default Dock", BS_OWNERDRAW, ix + iw - 148, 119, 148, 26, IDC_DOCK_RESET, L"Restores the default Quick-Dock buttons.");
 
-        addCtrl(3, L"STATIC", L"Dock Buttons (Format: Label|Action — one per line):", 0, ix, 294, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"Dock Buttons (Format: Label|Action — one per line):", 0, ix, 158, iw, 18, 0);
         std::wstring dockTxt;
         for (const auto& d : draft_.dock_items) dockTxt += d.label + L"|" + d.action + L"\r\n";
-        addCtrl(3, L"EDIT", dockTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 316, iw, 232, IDC_DOCK_EDIT,
-            L"Supports apps, folders, URLs, and internal:ask / internal:clipboard / internal:settings / internal:lock / internal:sleep / internal:hibernate.", true);
+        addCtrl(2, L"EDIT", dockTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 180, iw, 362, IDC_DOCK_EDIT,
+            L"Supports apps, folders, URLs, and internal:files / internal:settings / internal:lock / internal:sleep / internal:hibernate.", true);
 
-        // ==================== TAB 4: SEARCH & RULES ====================
-        // Card 1 (y=52, h=148): Indexed Folders
-        addCtrl(4, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 60, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
+        // ==================== TAB 3: SEARCH & RULES ====================
+        addCtrl(3, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 60, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
         std::wstring foldersTxt;
         for (const auto& f : draft_.search_folders) foldersTxt += f + L"\r\n";
-        addCtrl(4, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 90, iw, 98, IDC_FOLDERS,
+        addCtrl(3, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 90, iw, 98, IDC_FOLDERS,
             L"One folder path per line.", true);
 
-        // Card 2 (y=210, h=164): Web Bangs
         std::wstring bangsTxt;
         for (const auto& b : draft_.bangs) bangsTxt += b.trigger + L"=" + b.label + L"|" + b.url_template + L"\r\n";
-        addCtrl(4, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 240, iw, 122, IDC_BANGS,
+        addCtrl(3, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 240, iw, 122, IDC_BANGS,
             L"Format: trigger=Chip Label|https://site.com/search?q={q}", true);
 
-        // Card 3 (y=384, h=176): Custom Commands
         std::wstring cmdsTxt;
         for (const auto& c : draft_.custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
-        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 414, iw, 134, IDC_CMDS,
+        addCtrl(3, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 414, iw, 134, IDC_CMDS,
             L"Format: Command Name=executable or shell command", true);
 
         // ==================== PERSISTENT FOOTER ====================
@@ -1714,42 +902,8 @@ private:
         draft_.anim_fade = (SendMessageW(GetDlgItem(h, IDC_ANIM_FADE), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_height = (SendMessageW(GetDlgItem(h, IDC_ANIM_HEIGHT), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-        // Tab 2: AI (validate HTTPS URLs & commit dynamic providers)
-        stashActiveProviderEdits(h);
-        bool keyUpdated = false;
-        for (auto& p : draft_.ai_providers) {
-            if (!p.base_url.empty()) {
-                HttpUtils::HttpsUrlParts parsed;
-                std::wstring urlErr;
-                if (!HttpUtils::parseHttpsUrl(p.base_url, parsed, &urlErr)) {
-                    setStatus(h, p.name + L": " + urlErr);
-                    return;
-                }
-            }
-            auto it = pending_keys_.find(p.id);
-            if (it != pending_keys_.end() && !it->second.empty()) {
-                p.api_key = it->second;
-                it->second.clear();
-                keyUpdated = true;
-            }
-        }
-
-        draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        AiModels::Registry::instance().syncToConfig(draft_);
-        AiModels::ensureValidActiveProvider(draft_);
-
-        int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
-        if (thinkSel >= 0) draft_.ai_thinking_level = thinkingLevelFromIndex(thinkSel);
-        draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
-
-        // Tab 3: Clipboard & Dock
-        draft_.clipboard_enabled   = (SendMessageW(GetDlgItem(h, IDC_CB_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.clipboard_persist   = (SendMessageW(GetDlgItem(h, IDC_CB_PERSIST), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.clipboard_max_items = std::clamp(_wtoi(getEditText(GetDlgItem(h, IDC_CB_MAX)).c_str()), 5, 100);
-
+        // Tab 2: Quick-Dock
         draft_.dock_items.clear();
         std::wstringstream ds(getEditText(GetDlgItem(h, IDC_DOCK_EDIT)));
         std::wstring line;
@@ -1763,7 +917,7 @@ private:
             }
         }
 
-        // Tab 4: Search & Rules
+        // Tab 3: Search & Rules
         draft_.search_folders.clear();
         std::wstringstream fs(getEditText(GetDlgItem(h, IDC_FOLDERS)));
         while (std::getline(fs, line)) {
@@ -1800,12 +954,10 @@ private:
             }
         }
 
-        // Preserve live runtime maps from active config
         draft_.ini_path   = cfg->ini_path;
         draft_.hidden_ids = cfg->hidden_ids;
         draft_.url_habits = cfg->url_habits;
         draft_.frecency   = cfg->frecency;
-
 
         *cfg = draft_;
         cfg->save();
@@ -1816,16 +968,9 @@ private:
 
         if (ctx_->reload_config) ctx_->reload_config();
         PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
-        if (active_tab_ == 2) syncActiveProviderControls(h);
         setStatus(h, L"Saved to config.ini & applied!");
-
-        if (keyUpdated) {
-            models_loaded_once_ = false;
-            refreshAvailableModels(h);
-        }
     }
 
-    // ==================== DOUBLE-BUFFERED CARD-BASED PAINT ====================
     void paintWindow(HWND h, HDC hdc) {
         RECT rc;
         GetClientRect(h, &rc);
@@ -1870,13 +1015,12 @@ private:
             g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 18.0f), &fgBr);
 
             static const wchar_t* tabs[NUM_TABS] = {
-                L"General", L"Appearance", L"AI", L"Clipboard & Dock", L"Search & Rules"
+                L"General", L"Appearance", L"Quick-Dock", L"Search & Rules"
             };
             static const LineIcons::IconKind tabIcons[NUM_TABS] = {
                 LineIcons::IconKind::Gear,
                 LineIcons::IconKind::Sliders,
-                LineIcons::IconKind::Sparkles,
-                LineIcons::IconKind::Clipboard,
+                LineIcons::IconKind::App,
                 LineIcons::IconKind::Folder
             };
 
@@ -1902,7 +1046,6 @@ private:
             int cw = w - SIDEBAR_W - 44;
             g.DrawString(tabs[active_tab_], -1, &headF, Gdiplus::PointF((float)cx, 15.0f), &fgBr);
 
-            // Clean rounded section cards per tab
             auto drawCard = [&](int y, int ch, const wchar_t* label) {
                 Gdiplus::GraphicsPath cp;
                 addRoundedRect(cp, (float)cx, (float)y, (float)cw, (float)ch, 10.0f);
@@ -1916,12 +1059,12 @@ private:
             if (active_tab_ == 0) {
                 drawCard(52, 156, L"LAUNCH & SHORTCUT");
                 drawCard(220, 144, L"MOTION & ANIMATIONS");
+                drawCard(376, 104, L"STORAGE MODE");
             } else if (active_tab_ == 1) {
                 drawCard(52, 142, L"THEMES & COLORS");
                 drawCard(204, 222, L"WINDOW & LAYOUT");
                 drawCard(436, 124, L"ICONS");
 
-                // Compact color preview underlines under Bg / Accent / Text hex boxes
                 int ix = cx + 14;
                 COLORREF cBg = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), bg);
                 COLORREF cAc = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), acc);
@@ -1934,18 +1077,8 @@ private:
                 drawSw(ix + 174, cAc);
                 drawSw(ix + 328, cTx);
             } else if (active_tab_ == 2) {
-                if (ai_sub_view_ == 1) {
-                    drawCard(52, 504, L"MANAGE ENABLED MODELS (PER PROVIDER)");
-                } else if (ai_sub_view_ == 2) {
-                    drawCard(52, 504, L"GUIDE: ADD ANY CLOUD AI PROVIDER");
-                } else {
-                    drawCard(52, 296, L"AI PROVIDERS, API KEY & MODEL");
-                    drawCard(360, 196, L"CHAT DISPLAY & HISTORY");
-                }
+                drawCard(52, 504, L"QUICK-DOCK BAR");
             } else if (active_tab_ == 3) {
-                drawCard(52, 124, L"CLIPBOARD HISTORY");
-                drawCard(188, 374, L"QUICK-DOCK BAR");
-            } else if (active_tab_ == 4) {
                 drawCard(52, 148, L"INDEXED FOLDERS");
                 drawCard(210, 164, L"WEB BANGS (trigger=Label|https://...{q})");
                 drawCard(384, 176, L"CUSTOM COMMANDS (Name=executable or command)");
@@ -1969,118 +1102,8 @@ private:
         case IDC_ICON_BRAND:    return draft_.icon_mode == 0;
         case IDC_ICON_GENERIC:  return draft_.icon_mode == 1;
         case IDC_ICON_HIDDEN:   return draft_.icon_mode == 3;
-
         default: return false;
         }
-    }
-
-    void drawManageModelItem(LPDRAWITEMSTRUCT dis) {
-        if ((int)dis->itemID < 0 || dis->itemID >= manage_model_items_.size()) return;
-        RECT r = dis->rcItem;
-        int bw = r.right - r.left;
-        int bh = r.bottom - r.top;
-        if (bw <= 0 || bh <= 0) return;
-
-        int p = draft_.clampProviderIdx(draft_.ai_provider);
-        const auto* prof = draft_.getProvider(p);
-        if (!prof) return;
-        const std::wstring& modelId = manage_model_items_[dis->itemID];
-        bool enabled = !draft_.isModelDisabled(p, modelId);
-        bool isPrimary = enabled && (toLower(modelId) == toLower(prof->active_model));
-
-        HDC memDC = CreateCompatibleDC(dis->hDC);
-        HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
-        HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
-
-        {
-            Gdiplus::Graphics g(memDC);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-            bool light = draft_.isLightTheme();
-            COLORREF inputBg = shadeColor(draft_.bg_color, light ? -12 : 18);
-            COLORREF rowBg = (dis->itemID % 2 == 1) ? shadeColor(inputBg, light ? -4 : 5) : inputBg;
-            COLORREF acc = draft_.accent_color;
-            COLORREF fg = draft_.effectiveTextColor();
-            COLORREF mut = draft_.effectiveMutedColor();
-
-            Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, GetRValue(rowBg), GetGValue(rowBg), GetBValue(rowBg)));
-            g.FillRectangle(&bgBr, 0, 0, bw, bh);
-
-            // Crisp custom rounded checkbox
-            float cbX = 12.0f, cbY = ((float)bh - 16.0f) * 0.5f;
-            Gdiplus::GraphicsPath cbPath;
-            addRoundedRect(cbPath, cbX, cbY, 16.0f, 16.0f, 4.0f);
-            if (enabled) {
-                Gdiplus::SolidBrush cbFill(Gdiplus::Color(235, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
-                g.FillPath(&cbFill, &cbPath);
-                Gdiplus::Pen chkPen(ShellUtils::isLightColor(acc) ? Gdiplus::Color(255, 18, 20, 26) : Gdiplus::Color(255, 250, 252, 255), 1.9f);
-                chkPen.SetStartCap(Gdiplus::LineCapRound);
-                chkPen.SetEndCap(Gdiplus::LineCapRound);
-                g.DrawLine(&chkPen, cbX + 3.6f, cbY + 8.3f, cbX + 6.7f, cbY + 11.4f);
-                g.DrawLine(&chkPen, cbX + 6.7f, cbY + 11.4f, cbX + 12.6f, cbY + 5.0f);
-            } else {
-                Gdiplus::Pen cbBorder(Gdiplus::Color(135, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.3f);
-                g.DrawPath(&cbBorder, &cbPath);
-            }
-
-            // Full monospace model ID (dimmed when disabled)
-            Gdiplus::FontFamily monoFam(L"Consolas");
-            Gdiplus::Font mFont(&monoFam, 12.5f, enabled ? Gdiplus::FontStyleRegular : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::SolidBrush txtBr(enabled
-                ? Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg))
-                : Gdiplus::Color(150, GetRValue(mut), GetGValue(mut), GetBValue(mut)));
-            Gdiplus::StringFormat sf;
-            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            int tokLim = draft_.getModelMaxTokens(p, modelId);
-            bool hasTok = (tokLim > 0);
-            float tokBadgeW = hasTok ? 74.0f : 0.0f;
-            float rightReserve = (isPrimary ? 82.0f : 16.0f) + (hasTok ? (tokBadgeW + 8.0f) : 0.0f);
-            g.DrawString(modelId.c_str(), -1, &mFont,
-                Gdiplus::RectF(38.0f, 0.0f, std::max(80.0f, (float)bw - 38.0f - rightReserve), (float)bh), &sf, &txtBr);
-
-            Gdiplus::FontFamily uiFam(L"Segoe UI");
-            Gdiplus::StringFormat csf;
-            csf.SetAlignment(Gdiplus::StringAlignmentCenter);
-            csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-            if (hasTok) {
-                float tx = (float)bw - (isPrimary ? 78.0f : 12.0f) - tokBadgeW;
-                float ty = ((float)bh - 18.0f) * 0.5f;
-                Gdiplus::GraphicsPath tPath;
-                addRoundedRect(tPath, tx, ty, tokBadgeW, 18.0f, 5.0f);
-                Gdiplus::SolidBrush tFill(Gdiplus::Color(light ? 22 : 28, light ? 0 : 255, light ? 0 : 255, light ? 0 : 255));
-                Gdiplus::Pen tPen(Gdiplus::Color(80, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.0f);
-                g.FillPath(&tFill, &tPath);
-                g.DrawPath(&tPen, &tPath);
-
-                Gdiplus::Font tFont(&uiFam, 10.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                Gdiplus::SolidBrush tBr(Gdiplus::Color(225, GetRValue(mut), GetGValue(mut), GetBValue(mut)));
-                std::wstring tokLbl = std::to_wstring(tokLim) + L" tok";
-                g.DrawString(tokLbl.c_str(), -1, &tFont, Gdiplus::RectF(tx, ty, tokBadgeW, 18.0f), &csf, &tBr);
-            }
-
-            if (isPrimary) {
-                float px = (float)bw - 72.0f, py = ((float)bh - 18.0f) * 0.5f;
-                Gdiplus::GraphicsPath pPath;
-                addRoundedRect(pPath, px, py, 60.0f, 18.0f, 5.0f);
-                Gdiplus::SolidBrush pFill(Gdiplus::Color(48, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
-                Gdiplus::Pen pPen(Gdiplus::Color(130, GetRValue(acc), GetGValue(acc), GetBValue(acc)), 1.0f);
-                g.FillPath(&pFill, &pPath);
-                g.DrawPath(&pPen, &pPath);
-
-                Gdiplus::Font bFont(&uiFam, 10.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                Gdiplus::SolidBrush bBr(Gdiplus::Color(245, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
-                g.DrawString(L"PRIMARY", -1, &bFont, Gdiplus::RectF(px, py, 60.0f, 18.0f), &csf, &bBr);
-            }
-        }
-
-        BitBlt(dis->hDC, r.left, r.top, bw, bh, memDC, 0, 0, SRCCOPY);
-        SelectObject(memDC, oldBmp);
-        DeleteObject(memBmp);
-        DeleteDC(memDC);
     }
 
     void drawOwnerButton(LPDRAWITEMSTRUCT dis) {
@@ -2168,7 +1191,6 @@ private:
                     ? (ShellUtils::isLightColor(acc) ? Gdiplus::Color(255, 16, 18, 24) : Gdiplus::Color(255, 250, 252, 255))
                     : Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg)));
                 g.DrawString(text, -1, &f, Gdiplus::RectF(0.0f, 0.0f, (float)bw, (float)bh), &sf, &txtBr);
-
             }
         }
 
@@ -2191,10 +1213,6 @@ private:
         switch (msg) {
         case WM_CREATE:
             self->populateControls(h);
-            return 0;
-
-        case WM_MODELS_LOADED:
-            self->applyLoadedModelsToCombo(h);
             return 0;
 
         case WM_ERASEBKGND:
@@ -2254,22 +1272,9 @@ private:
             return (LRESULT)self->br_input_;
         }
 
-        case WM_MEASUREITEM: {
-            auto* mis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lp);
-            if (mis && mis->CtlID == IDC_MGR_LIST) {
-                mis->itemHeight = 30;
-                return TRUE;
-            }
-            break;
-        }
-
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lp);
-            if (dis && dis->CtlID == IDC_MGR_LIST) {
-                self->drawManageModelItem(dis);
-            } else if (dis) {
-                self->drawOwnerButton(dis);
-            }
+            if (dis) self->drawOwnerButton(dis);
             return TRUE;
         }
 
@@ -2336,213 +1341,13 @@ private:
                 self->setStatus(h, L"Icon cache cleared. Icons will regenerate fresh on next search.");
                 break;
 
-            // Tab 2: AI (Open Provider Interface)
-            case IDC_PROV_SELECT: {
-                if (code == CBN_SELCHANGE && !self->draft_.ai_providers.empty()) {
-                    self->stashActiveProviderEdits(h);
-                    int sel = getComboIdx(h, IDC_PROV_SELECT, self->draft_.ai_provider);
-                    self->draft_.ai_provider = self->draft_.clampProviderIdx(sel);
-                    self->syncActiveProviderControls(h);
-                }
+            case IDC_OPEN_DATA_DIR:
+                ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
-            }
-
-            case IDC_AI_MODEL: {
-                if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
-                    int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                    if (auto* prof = self->draft_.getProvider(p)) {
-                        if (!self->ui_shown_model_.empty()) {
-                            self->draft_.setModelMaxTokens(p, self->ui_shown_model_, parseMaxTokensField(h));
-                        }
-                        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
-                        int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
-                        std::wstring newModel;
-                        if (sel >= 0) {
-                            wchar_t buf[256]{};
-                            if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
-                                std::wstring cand = AppConfig::trim(buf);
-                                if (!cand.empty() && cand.front() != L'(') {
-                                    newModel = cand;
-                                    prof->active_model = cand;
-                                }
-                            }
-                        }
-                        self->syncing_ai_ui_ = true;
-                        self->syncMaxTokensControl(h, p, newModel);
-                        self->syncing_ai_ui_ = false;
-                    }
-                }
-                break;
-            }
-
-            case IDC_PROV_ADD:
-                self->showAddProviderMenu(h);
-                break;
-
-            case IDC_PROV_REMOVE: {
-                int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                if (const auto* prof = self->draft_.getProvider(p)) {
-                    std::wstring rmName = prof->name.empty() ? prof->id : prof->name;
-                    std::wstring rmId = prof->id;
-                    self->pending_keys_.erase(rmId);
-                    AiModels::Registry::instance().clearProvider(rmId);
-                    self->draft_.removeProviderAt(p);
-                    self->syncActiveProviderControls(h);
-                    self->setStatus(h, L"Removed " + rmName + L". Click Save & Apply to persist.");
-                }
-                break;
-            }
-
-            case IDC_PROV_GUIDE:
-                self->stashActiveProviderEdits(h);
-                self->ai_sub_view_ = 2;
-                self->updateAiSubViewVisibility(h);
-                break;
-
-            case IDC_GUIDE_BACK:
-                self->ai_sub_view_ = 0;
-                self->syncActiveProviderControls(h);
-                break;
-
-            case IDC_CLEAR_KEY: {
-                int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                if (auto* prof = self->draft_.getProvider(p)) {
-                    std::wstring pName = prof->name.empty() ? prof->id : prof->name;
-                    self->pending_keys_.erase(prof->id);
-                    prof->api_key.clear();
-                    prof->fetched_models.clear();
-                    AiModels::Registry::instance().clearProvider(prof->id);
-                    if (auto* liveP = self->ctx_->config->getProvider(self->ctx_->config->findProviderIndexById(prof->id))) {
-                        liveP->api_key.clear();
-                        liveP->fetched_models.clear();
-                        self->ctx_->config->save();
-                    }
-                    self->models_loaded_once_ = false;
-                    self->syncActiveProviderControls(h);
-                    self->setStatus(h, L"Cleared API key for " + pName + L".");
-                }
-                break;
-            }
-
-            case IDC_MANAGE_MODELS:
-                self->stashActiveProviderEdits(h);
-                self->ai_sub_view_ = 1;
-                self->syncActiveProviderControls(h);
-                break;
-
-            case IDC_MGR_BACK:
-                self->ai_sub_view_ = 0;
-                self->syncActiveProviderControls(h);
-                break;
-
-            case IDC_MGR_CUSTOM_ADD: {
-                int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                std::wstring customId = AppConfig::trim(getEditText(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT)));
-                if (customId.empty()) {
-                    self->setStatus(h, L"Enter an exact model ID first.");
-                } else if (self->draft_.addCustomModelToProvider(p, customId)) {
-                    SetWindowTextW(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT), L"");
-                    self->refreshManageModelsList(h, true);
-                    self->setStatus(h, L"Added model " + customId + L". Click Save & Apply to persist.");
-                }
-                break;
-            }
-
-            case IDC_MGR_ENABLE_ALL: {
-                int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                if (p >= 0) {
-                    int enabledCnt = 0;
-                    for (const auto& item : self->manage_model_items_) {
-                        if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
-                    }
-                    bool disableAll = (!self->manage_model_items_.empty() && enabledCnt == (int)self->manage_model_items_.size());
-                    for (const auto& item : self->manage_model_items_) {
-                        self->draft_.setModelDisabled(p, item, disableAll);
-                    }
-                    self->refreshManageModelsList(h, false);
-                    self->setStatus(h, (disableAll ? L"Disabled all " : L"Enabled all ") +
-                        AiModels::providerDisplayName(self->draft_, p) + L" models. Click Save & Apply.");
-                }
-                break;
-            }
-
-            case IDC_MGR_ONLY_PRIMARY: {
-                int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                if (const auto* prof = self->draft_.getProvider(p)) {
-                    if (!self->manage_model_items_.empty()) {
-                        AiModels::ensurePrimaryModelEnabled(self->draft_, p);
-                        std::wstring prim = prof->active_model;
-                        bool foundPrim = false;
-                        for (const auto& item : self->manage_model_items_) {
-                            if (toLower(item) == toLower(prim)) { foundPrim = true; break; }
-                        }
-                        if (!foundPrim) prim = self->manage_model_items_.front();
-                        for (const auto& item : self->manage_model_items_) {
-                            bool isP = (toLower(item) == toLower(prim));
-                            self->draft_.setModelDisabled(p, item, !isP);
-                        }
-                    }
-                    self->refreshManageModelsList(h, false);
-                    self->setStatus(h, L"Kept only active model enabled. Click Save & Apply.");
-                }
-                break;
-            }
-
-            case IDC_MGR_LIST: {
-                if (code == LBN_SELCHANGE) {
-                    HWND lb = GetDlgItem(h, IDC_MGR_LIST);
-                    int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
-                    int p = self->draft_.clampProviderIdx(self->draft_.ai_provider);
-                    if (p >= 0 && sel >= 0 && sel < (int)self->manage_model_items_.size()) {
-                        std::wstring m = self->manage_model_items_[sel];
-                        bool currentlyDisabled = self->draft_.isModelDisabled(p, m);
-                        self->draft_.setModelDisabled(p, m, !currentlyDisabled);
-                        AiModels::ensurePrimaryModelEnabled(self->draft_, p);
-                        self->refreshManageModelsList(h, false);
-                        self->setStatus(h, (currentlyDisabled ? L"Enabled " : L"Disabled ") + m + L". Click Save & Apply.");
-                    }
-                }
-                break;
-            }
-
-            case IDC_REFRESH_MODELS:
-                self->refreshAvailableModels(h);
-                break;
-
-            case IDC_OPEN_HISTORY: {
-                std::wstring histPath = getHistoryPath();
-                std::error_code ec;
-                if (!std::filesystem::exists(std::filesystem::path(histPath), ec)) {
-                    std::ofstream createF(std::filesystem::path(histPath), std::ios::app);
-                }
-                ShellExecuteW(nullptr, L"open", L"notepad.exe", histPath.c_str(), nullptr, SW_SHOWNORMAL);
-                break;
-            }
-
-            case IDC_CLEAR_HISTORY: {
-                std::ofstream clearF(std::filesystem::path(getHistoryPath()), std::ios::trunc);
-                std::error_code ec;
-                std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
-                std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
-                if (self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"AI chat history & saved images cleared.");
-                break;
-            }
-
-            // Tab 3: Clipboard & Dock
-            case IDC_CB_CLEAR: {
-                std::error_code ec;
-                std::filesystem::remove(std::filesystem::path(getClipboardPath()), ec);
-                std::filesystem::remove_all(std::filesystem::path(getClipboardImagesDirPath()), ec);
-                if (self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"Clipboard history & saved images cleared.");
-                break;
-            }
 
             case IDC_DOCK_ADD_BTN: {
                 static const wchar_t* kPresetLines[] = {
-                    L"Ask AI|internal:ask",
-                    L"Clipboard|internal:clipboard",
+                    L"Files|internal:files",
                     L"Calculator|calc.exe",
                     L"Settings|internal:settings",
                     L"Lock PC|internal:lock",
@@ -2566,7 +1371,6 @@ private:
                 break;
             }
 
-            // Tab 4 & Footer
             case IDC_ADD_FOLDER:
                 self->browseAndAddFolder(h);
                 break;
@@ -2599,7 +1403,6 @@ private:
         }
 
         case WM_DESTROY:
-            if (self->dlg_alive_) self->dlg_alive_->store(false);
             KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->destroyDlgBuffer();
