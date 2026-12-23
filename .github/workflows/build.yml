@@ -58,6 +58,11 @@ jobs:
           Write-Host "Built EXE: $exe"
           "exe_path=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package Portable ZIP
         shell: pwsh
         run: |
