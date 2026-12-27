@@ -381,7 +381,9 @@ public:
             }
         }
         if (hwnd && !answer_paint_queued_.exchange(true, std::memory_order_acq_rel)) {
-            PostMessageW(hwnd, WM_ANSWER_READY, 0, 0);
+            if (!PostMessageW(hwnd, WM_ANSWER_READY, 0, 0)) {
+                answer_paint_queued_.store(false, std::memory_order_release);
+            }
         }
     }
 
@@ -643,7 +645,7 @@ public:
         direct_chip_mode_ = false;
 
         if (role_ == WindowRole::Ai) {
-            // Standalone Groq AI window: starts as a clean compact text box (history opens on Up Arrow)
+            // Standalone AI window: starts as a clean compact text box (history opens on Up Arrow)
             active_chip = activeAiChip();
             bool resumeChat = preserved_chat_ && isAnswerOpen();
             preserved_chat_ = false;
@@ -883,6 +885,7 @@ public:
             }
 
             results.erase(std::remove_if(results.begin(), results.end(), [&](const SearchResult& r) {
+                if (r.id == L"qa:ask" || r.id.rfind(L"qa:hist:", 0) == 0) return false;
                 return !r.id.empty() && config->hidden_ids.count(r.id) > 0;
             }), results.end());
 
@@ -967,6 +970,11 @@ private:
 
 public:
     void activateChipInternal(const std::wstring& trig) {
+        if (role_ == WindowRole::Palette && trig == L"?" && on_open_ai_window) {
+            hide(false);
+            on_open_ai_window();
+            return;
+        }
         for (auto& p : *plugins) {
             if (auto ch = p->matchChip(trig)) {
                 active_chip = ch;
@@ -1795,7 +1803,12 @@ private:
 
         if (isHist) {
             menu_items.push_back({ L"Continue Chat", [this, item]() {
+                ai_history_open_ = false;
                 if (item.on_execute) item.on_execute();
+                if (!isAnswerOpen()) {
+                    recalcTargetHeight();
+                    presentLayered();
+                }
             } });
             if (item.on_delete) {
                 auto delFn = item.on_delete;
@@ -4073,6 +4086,7 @@ private:
         case WM_ANSWER_READY:
             self->answer_paint_queued_.store(false, std::memory_order_release);
             if (self->is_visible) {
+                self->ai_history_open_ = false;
                 if (!self->selecting_chat_ && !self->hasChatSelection()) {
                     self->clearChatSelection();
                 }

@@ -201,8 +201,8 @@ static void registerConfiguredHotkey(HWND hostHwnd) {
 
     std::wstring modeTag = AppConfig::isInstalledMode() ? L"" : L" [Portable]";
     std::wstring tip = g_config.open_with_win_key
-        ? (L"QuickPalette" + modeTag + L" (Win/" + g_config.hotkey + L" | Win+C Groq AI | Win+F Files)")
-        : (L"QuickPalette" + modeTag + L" (" + g_config.hotkey + L" | Win+C Groq AI | Win+F Files)");
+        ? (L"QuickPalette" + modeTag + L" (Win/" + g_config.hotkey + L" | Win+C AI Chat | Win+F Files)")
+        : (L"QuickPalette" + modeTag + L" (" + g_config.hotkey + L" | Win+C AI Chat | Win+F Files)");
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     if (g_nid.hWnd) {
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -230,6 +230,7 @@ static void wireCrossWindowRouting() {
     g_aiWin.sibling_hwnds_   = { g_palette.hwnd };
 
     auto openAi = []() {
+        if (g_palette.is_visible) g_palette.hide(false);
         if (!g_aiWin.is_visible) g_aiWin.show();
         else { SetForegroundWindow(g_aiWin.hwnd); SetFocus(g_aiWin.hwnd); g_aiWin.ensureTopmost(); }
         syncHooks();
@@ -255,7 +256,12 @@ static void wireCrossWindowRouting() {
     }
 
     g_palette.ctx.show_answer_card = [](const std::wstring& title, const std::wstring& body) {
-        g_aiWin.receiveAnswerCard(title, body);
+        if (g_palette.is_visible && g_palette.active_chip.has_value() &&
+            g_palette.active_chip->trigger == L"?" && !g_aiWin.is_visible) {
+            g_palette.receiveAnswerCard(title, body);
+        } else {
+            g_aiWin.receiveAnswerCard(title, body);
+        }
     };
     g_palette.ctx.attach_ai_image = sendImgToAi;
     g_palette.ctx.refresh_results = refreshAllVisibleWindows;
@@ -264,6 +270,7 @@ static void wireCrossWindowRouting() {
         if (trig == L"?") {
             g_palette.hide(false);
             if (!g_aiWin.is_visible) g_aiWin.show();
+            else { SetForegroundWindow(g_aiWin.hwnd); SetFocus(g_aiWin.hwnd); g_aiWin.ensureTopmost(); }
             syncHooks();
         } else {
             g_palette.activateChipInternal(trig);
@@ -282,16 +289,26 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if ((msg == WM_HOTKEY && wp == HOTKEY_ID) || msg == WM_TOGGLE_PALETTE) {
+        if (g_aiWin.is_visible && !g_palette.is_visible) {
+            g_aiWin.hide(g_aiWin.isAnswerOpen());
+        }
         g_palette.toggle();
         syncHooks();
         return 0;
     }
     if (msg == WM_TOGGLE_AI) {
-        g_aiWin.toggleFromShortcut();
+        if (g_palette.is_visible) {
+            g_palette.hide(false);
+            if (!g_aiWin.is_visible) g_aiWin.show();
+            else { SetForegroundWindow(g_aiWin.hwnd); SetFocus(g_aiWin.hwnd); g_aiWin.ensureTopmost(); }
+        } else {
+            g_aiWin.toggleFromShortcut();
+        }
         syncHooks();
         return 0;
     }
     if (msg == WM_TOGGLE_FILES) {
+        if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen());
         g_palette.toggleDirectChip(L"f");
         syncHooks();
         return 0;
@@ -313,7 +330,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetCursorPos(&pt);
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, 1, L"Open QuickPalette");
-            AppendMenuW(menu, MF_STRING, 4, L"Open Groq AI (Win+C)");
+            AppendMenuW(menu, MF_STRING, 4, L"Open AI Chat (Win+C)");
             AppendMenuW(menu, MF_STRING, 5, L"Open File Search (Win+F)");
             AppendMenuW(menu, MF_STRING, 6, L"Settings (Ctrl+,)");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -327,9 +344,9 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetForegroundWindow(h);
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
             DestroyMenu(menu);
-            if (cmd == 1) { g_palette.show(); syncHooks(); }
-            else if (cmd == 4) { g_aiWin.show(); syncHooks(); }
-            else if (cmd == 5) { g_palette.showDirectChip(L"f"); syncHooks(); }
+            if (cmd == 1) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); g_palette.show(); syncHooks(); }
+            else if (cmd == 4) { if (g_palette.is_visible) g_palette.hide(false); g_aiWin.show(); syncHooks(); }
+            else if (cmd == 5) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); g_palette.showDirectChip(L"f"); syncHooks(); }
             else if (cmd == 6) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); if (g_palette.is_visible) g_palette.hide(false); g_palette.openSettingsDirectly(); syncHooks(); }
             else if (cmd == 2) ShellExecuteW(nullptr, L"open", L"notepad.exe", g_config.ini_path.c_str(), nullptr, SW_SHOWNORMAL);
             else if (cmd == 7) ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -375,8 +392,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     g_nid.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
     std::wstring modeTag = AppConfig::isInstalledMode() ? L"" : L" [Portable]";
     std::wstring tip = g_config.open_with_win_key
-        ? (L"QuickPalette" + modeTag + L" (Win/" + g_config.hotkey + L" | Win+C Groq AI | Win+F Files)")
-        : (L"QuickPalette" + modeTag + L" (" + g_config.hotkey + L" | Win+C Groq AI | Win+F Files)");
+        ? (L"QuickPalette" + modeTag + L" (Win/" + g_config.hotkey + L" | Win+C AI Chat | Win+F Files)")
+        : (L"QuickPalette" + modeTag + L" (" + g_config.hotkey + L" | Win+C AI Chat | Win+F Files)");
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
