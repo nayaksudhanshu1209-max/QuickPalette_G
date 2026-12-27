@@ -1,3 +1,36 @@
+        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
+        int curP = AppConfig::clampProvider(ui_prov_tab_);
+        bool keyUpdated = false;
+        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (!typedKey.empty()) {
+            draft_.setProviderApiKey(curP, typedKey);
+            draft_.ai_provider = curP;
+            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+            keyUpdated = true;
+        }
+        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+        if (mCombo) {
+            int sel = (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) {
+                wchar_t buf[256]{};
+                if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                    std::wstring m = AppConfig::trim(buf);
+                    if (!m.empty() && m.front() != L'(') {
+                        draft_.setProviderModel(curP, m);
+                        if (draft_.hasProviderKey(curP)) draft_.ai_provider = curP;
+                    }
+                }
+            }
+        }
+        int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
+        if (thinkSel >= 0) draft_.ai_thinking_level = thinkingLevelFromIndex(thinkSel);
+
+        draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        AiModels::Registry::instance().syncToConfig(draft_);
+        AiModels::ensureActiveSelectionValid(draft_);
+
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
@@ -56,6 +89,7 @@ class SettingsGuiPlugin : public IPlugin {
     int active_tab_ = 0;
     bool syncing_ai_ui_ = false;
     bool manage_models_view_ = false;
+    int ui_prov_tab_ = AI_PROVIDER_GROQ;
     std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
@@ -132,7 +166,10 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_ICONSZ,
         IDC_ICON_CLEAR_BTN,
 
-        // Tab 2: Groq AI
+        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
+        IDC_PROV_GROQ = 515,
+        IDC_PROV_NVIDIA,
+        IDC_PROV_GEMINI,
         IDC_AI_KEY_LABEL = 520,
         IDC_API_KEY,
         IDC_CLEAR_KEY,
@@ -362,13 +399,13 @@ private:
         return "";
     }
 
-    static std::vector<std::wstring> parseGroqModelsJson(const std::string& json) {
+    static std::vector<std::wstring> parseProviderModelsJson(int provider, const std::string& json) {
         std::vector<std::wstring> out;
         size_t dataPos = json.find("\"data\"");
         size_t arrStart = (dataPos != std::string::npos) ? json.find('[', dataPos) : json.find('[');
         if (arrStart == std::string::npos) return out;
         size_t pos = arrStart + 1;
-        while (pos < json.size() && out.size() < 120) {
+        while (pos < json.size() && out.size() < 200) {
             while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ',')) pos++;
             if (pos >= json.size() || json[pos] == ']') break;
             if (json[pos] != '{') { pos++; continue; }
@@ -379,13 +416,13 @@ private:
             if (obj.find("\"active\":false") != std::string::npos || obj.find("\"active\": false") != std::string::npos) {
                 continue;
             }
-            std::string id = extractTopLevelStr(obj, "id");
+            std::string id = AiModels::normalizeModelId(provider, extractTopLevelStr(obj, "id"));
             if (id.empty()) continue;
-            if (GroqModels::isExcludedNonChatModel(toLowerAscii(id))) continue;
+            if (AiModels::isExcludedNonChatModel(provider, toLowerAscii(id))) continue;
 
             std::wstring w = AppConfig::fromUtf8(id);
             bool dup = false;
-            for (const auto& ex : out) if (GroqModels::lowerCopy(ex) == GroqModels::lowerCopy(w)) { dup = true; break; }
+            for (const auto& ex : out) if (AiModels::lowerCopy(ex) == AiModels::lowerCopy(w)) { dup = true; break; }
             if (!dup) out.push_back(std::move(w));
         }
         return out;
@@ -394,31 +431,35 @@ private:
     static std::wstring thinkingLevelFromIndex(int idx) {
         switch (idx) {
         case 0: return L"none";
-        case 1: return L"low";
-        case 2: return L"medium";
-        case 3: return L"high";
-        case 4: return L"xhigh";
+        case 1: return L"minimal";
+        case 2: return L"low";
+        case 3: return L"medium";
+        case 4: return L"high";
+        case 5: return L"xhigh";
         default: return L"low";
         }
     }
 
     static int thinkingIndexFromLevel(const std::wstring& lvl) {
-        std::wstring low = GroqModels::lowerCopy(AppConfig::trim(lvl));
-        if (low == L"none" || low == L"minimal") return 0;
-        if (low == L"low") return 1;
-        if (low == L"medium") return 2;
-        if (low == L"high") return 3;
-        if (low == L"xhigh") return 4;
-        return 1;
+        std::wstring low = AiModels::lowerCopy(AppConfig::trim(lvl));
+        if (low == L"none") return 0;
+        if (low == L"minimal") return 1;
+        if (low == L"low") return 2;
+        if (low == L"medium") return 3;
+        if (low == L"high") return 4;
+        if (low == L"xhigh") return 5;
+        return 2;
     }
 
     void refreshManageModelsList(HWND h, bool rebuildItems = true) {
         if (!h) return;
-        GroqModels::ensureActiveModelValid(draft_);
+        int p = AppConfig::clampProvider(ui_prov_tab_);
+        const auto& pi = AiModels::providerInfo(p);
+        AiModels::ensureActiveSelectionValid(draft_);
 
         HWND lb = GetDlgItem(h, IDC_MGR_LIST);
         if (rebuildItems) {
-            manage_model_items_ = GroqModels::getAllCatalogModels(draft_);
+            manage_model_items_ = AiModels::getAllCatalogModels(p, draft_);
             if (lb) {
                 SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
                 SendMessageW(lb, LB_RESETCONTENT, 0, 0);
@@ -438,23 +479,23 @@ private:
 
         int enabledCnt = 0;
         for (const auto& m : manage_model_items_) {
-            if (!draft_.isGroqModelDisabled(m)) enabledCnt++;
+            if (!draft_.isModelDisabled(p, m)) enabledCnt++;
         }
 
         bool allEnabled = (!manage_model_items_.empty() && enabledCnt == (int)manage_model_items_.size());
         SetWindowTextW(GetDlgItem(h, IDC_MGR_ENABLE_ALL), allEnabled ? L"Disable All" : L"Enable All");
 
-        std::wstring sub = L"Click any Groq model to enable/disable it (" +
+        std::wstring sub = std::wstring(pi.display_name) + L" \u2014 click any model to enable/disable (" +
             std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).";
         SetWindowTextW(GetDlgItem(h, IDC_MGR_SUBTITLE), sub.c_str());
 
         std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
             std::to_wstring(manage_model_items_.size()) + L")";
         SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
-        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL });
+        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL, IDC_PROV_GROQ, IDC_PROV_NVIDIA, IDC_PROV_GEMINI });
     }
 
-    void updateGroqSubViewVisibility(HWND h) {
+    void updateAiSubViewVisibility(HWND h) {
         if (!h || active_tab_ != 2) return;
         static const int kMgrIds[] = {
             IDC_MGR_SUBTITLE, IDC_MGR_CUSTOM_EDIT, IDC_MGR_CUSTOM_ADD,
@@ -473,21 +514,32 @@ private:
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
-    void syncGroqControls(HWND h) {
+    void syncAiControls(HWND h) {
         if (!h) return;
         syncing_ai_ui_ = true;
 
-        GroqModels::ensureActiveModelValid(draft_);
-        bool hasSaved = draft_.hasGroqKey();
-        SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), hasSaved
-            ? L"Groq API Key  (Saved \u2014 leave blank to keep current key)"
-            : L"Groq API Key  (Not saved yet \u2014 get a free key at console.groq.com; encrypted via Windows DPAPI)");
+        int p = AppConfig::clampProvider(ui_prov_tab_);
+        const auto& pi = AiModels::providerInfo(p);
+        bool hasSaved = draft_.hasProviderKey(p);
 
-        std::wstring selectedModel;
+        std::wstring keyLbl = std::wstring(pi.display_name) + L" API Key  " +
+            (hasSaved
+                ? L"(Saved \u2014 leave blank to keep current key)"
+                : (L"(Not saved yet \u2014 get a key at " + std::wstring(pi.key_site) + L"; DPAPI encrypted)"));
+        SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), keyLbl.c_str());
+
+        HWND edKey = GetDlgItem(h, IDC_API_KEY);
+        if (edKey) {
+            SendMessageW(edKey, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(pi.key_prefix_hint));
+        }
+
+        std::wstring modelLbl = std::wstring(pi.display_name) + L" Active Model:";
+        SetWindowTextW(GetDlgItem(h, IDC_AI_MODEL_LABEL), modelLbl.c_str());
+
         HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
         if (mCombo) {
             SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
-            auto list = GroqModels::getEnabledModels(draft_);
+            auto list = AiModels::getEnabledModels(p, draft_);
             if (list.empty()) {
                 SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)L"(All models disabled - open Models to enable)");
                 SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
@@ -495,51 +547,55 @@ private:
                 int matchIdx = 0;
                 for (int i = 0; i < (int)list.size(); ++i) {
                     SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
-                    if (GroqModels::lowerCopy(list[i]) == GroqModels::lowerCopy(draft_.groq_model)) matchIdx = i;
+                    if (AiModels::lowerCopy(list[i]) == AiModels::lowerCopy(draft_.providerModel(p))) matchIdx = i;
                 }
                 SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
-                selectedModel = list[static_cast<size_t>(matchIdx)];
             }
         }
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
         refreshManageModelsList(h, true);
-        if (active_tab_ == 2) updateGroqSubViewVisibility(h);
+        if (active_tab_ == 2) updateAiSubViewVisibility(h);
         syncing_ai_ui_ = false;
     }
 
-    void refreshGroqModels(HWND h) {
+    void refreshProviderModels(HWND h, int p) {
         if (!h || models_loading_) return;
+        p = AppConfig::clampProvider(p);
+        const auto& pi = AiModels::providerInfo(p);
+
         std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        std::wstring key = !typedKey.empty() ? typedKey : HttpUtils::sanitizeApiKey(draft_.groq_api_key);
+        std::wstring key = !typedKey.empty() ? typedKey : HttpUtils::sanitizeApiKey(draft_.providerApiKey(p));
         if (key.empty()) {
-            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Paste your Groq API key first.");
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), (L"Paste your " + std::wstring(pi.display_name) + L" API key first.").c_str());
             return;
         }
 
         models_loading_ = true;
-        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Testing Groq key & fetching live models...");
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), (L"Testing " + std::wstring(pi.display_name) + L" key & fetching models...").c_str());
         auto alive = dlg_alive_;
 
-        std::thread([this, h, key, alive]() {
+        std::thread([this, h, p, key, alive]() {
+            const auto& info = AiModels::providerInfo(p);
             std::string resp;
             DWORD sc = 0;
             std::wstring err;
             std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
-            bool ok = HttpUtils::httpsRequest(L"GET", GroqModels::kHost, GroqModels::kModelsPath, headers, "", 14, resp, sc, err);
+            bool ok = HttpUtils::httpsRequest(L"GET", info.host, info.models_path, headers, "", 16, resp, sc, err);
 
             std::wstring status;
             if (!ok) {
                 status = L"Network error: " + err;
             } else if (sc == 401 || sc == 403) {
-                status = L"Invalid Groq API key (HTTP " + std::to_wstring(sc) + L")";
+                status = std::wstring(info.display_name) + L" rejected key (HTTP " + std::to_wstring(sc) + L")";
             } else if (sc != 200) {
-                status = L"Groq HTTP " + std::to_wstring(sc);
+                status = std::wstring(info.display_name) + L" HTTP " + std::to_wstring(sc);
             } else {
-                auto parsed = parseGroqModelsJson(resp);
+                auto parsed = parseProviderModelsJson(p, resp);
                 if (!parsed.empty()) {
-                    GroqModels::Registry::instance().setModels(parsed);
-                    status = L"Connected! " + std::to_wstring(parsed.size()) + L" live Groq chat models";
+                    AiModels::Registry::instance().setModels(p, parsed);
+                    status = L"Connected! " + std::to_wstring(parsed.size()) + L" live " + std::wstring(info.display_name) + L" models";
                 } else {
-                    status = L"Connected (using default Groq catalog)";
+                    status = L"Connected (using default catalog)";
                 }
             }
             {
@@ -558,13 +614,13 @@ private:
             std::lock_guard<std::mutex> lock(models_mtx_);
             status = fetched_model_status_;
         }
-        GroqModels::Registry::instance().syncToConfig(draft_);
-        if (ctx_ && ctx_->config && ctx_->config->hasGroqKey()) {
-            GroqModels::Registry::instance().syncToConfig(*ctx_->config);
-            GroqModels::ensureActiveModelValid(*ctx_->config);
+        AiModels::Registry::instance().syncToConfig(draft_);
+        if (ctx_ && ctx_->config && ctx_->config->hasAnyAiKey()) {
+            AiModels::Registry::instance().syncToConfig(*ctx_->config);
+            AiModels::ensureActiveSelectionValid(*ctx_->config);
             ctx_->config->save();
         }
-        syncGroqControls(h);
+        syncAiControls(h);
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
     }
 
@@ -927,6 +983,7 @@ private:
         InitCommonControlsEx(&icex);
 
         draft_ = *ctx_->config;
+        ui_prov_tab_ = AppConfig::clampProvider(draft_.ai_provider);
         manage_models_view_ = false;
 
         WNDCLASSEXW wc{};
@@ -974,9 +1031,9 @@ private:
 
         if (active_tab_ != 1) hidePreviewWindow();
         if (active_tab_ == 2) {
-            syncGroqControls(dlg_);
-            if (!models_loaded_once_ && ctx_->config->hasGroqKey()) {
-                refreshGroqModels(dlg_);
+            syncAiControls(dlg_);
+            if (!models_loaded_once_ && draft_.hasProviderKey(ui_prov_tab_)) {
+                refreshProviderModels(dlg_, ui_prov_tab_);
             }
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1058,7 +1115,7 @@ private:
         setChk(addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (0 boot lag)", BS_AUTOCHECKBOX, ix, 148, 360, 22, IDC_STARTUP,
             L"Starts QuickPalette hidden in the system tray on Windows sign-in."), draft_.run_at_startup);
 
-        addCtrl(0, L"STATIC", L"Shortcuts:  Win+C Groq AI  |  Win+F File Search  |  Ctrl+, Settings  |  g / yt / w / gh + Space", 0, ix, 178, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Shortcuts:  Win+C AI Chat  |  Win+F File Search  |  Ctrl+, Settings  |  g / yt / w / gh + Space", 0, ix, 178, iw, 18, 0);
 
         setChk(addCtrl(0, L"BUTTON", L"Enable Smooth Animations", BS_AUTOCHECKBOX, ix, 252, 210, 22, IDC_ANIM,
             L"Master toggle for all UI animations. Turn off for instant 0ms transitions."), draft_.animations);
@@ -1070,7 +1127,7 @@ private:
         setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 305, 290, 135, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
         setChk(addCtrl(0, L"BUTTON", L"Smooth Chat Scroll", BS_AUTOCHECKBOX, ix + 460, 290, 165, 22, IDC_ANIM_SCROLL, L"Eased scrolling in Groq AI chat."), draft_.anim_scroll);
 
-        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or '? ' for Groq AI.", 0, ix, 328, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or '? ' for AI.", 0, ix, 328, iw, 18, 0);
 
         std::wstring modeStr = AppConfig::isInstalledMode()
             ? (L"Mode: Installed  (data in " + AppConfig::getDataDir() + L")")
@@ -1152,75 +1209,80 @@ private:
         addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 500, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
         addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
 
-        // ==================== TAB 2: GROQ AI ====================
-        // Card 1 (y=52, h=222): Groq API Key, Model & Reasoning
-        addCtrl(2, L"STATIC", L"Groq API Key:", 0, ix, 80, iw, 16, IDC_AI_KEY_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 100, iw - 230, 26, IDC_API_KEY,
-            L"Your GroqCloud API key (gsk_...). Encrypted locally via Windows DPAPI.");
-        addCtrl(2, L"BUTTON", L"Test & Refresh", BS_OWNERDRAW, ix + iw - 222, 99, 120, 28, IDC_REFRESH_MODELS,
-            L"Tests your Groq API key and fetches live active models from api.groq.com.");
-        addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  99, 94,  28, IDC_CLEAR_KEY,
-            L"Removes the saved Groq API key and clears cached models.");
+        // ==================== TAB 2: AI PROVIDERS ====================
+        // Card 1 (y=52, h=232): Provider selector + API Key, Model & Reasoning
+        int provBtnW = (iw - 16) / 3;
+        addCtrl(2, L"BUTTON", L"Groq",          BS_OWNERDRAW, ix,                        78, provBtnW, 26, IDC_PROV_GROQ,   L"Fast GroqCloud inference (gpt-oss-120b, qwen3.8-27b vision).");
+        addCtrl(2, L"BUTTON", L"NVIDIA NIM",    BS_OWNERDRAW, ix + provBtnW + 8,         78, provBtnW, 26, IDC_PROV_NVIDIA, L"NVIDIA NIM API (integrate.api.nvidia.com — Nemotron 3 / DeepSeek).");
+        addCtrl(2, L"BUTTON", L"Google Gemini", BS_OWNERDRAW, ix + (provBtnW + 8) * 2,   78, provBtnW, 26, IDC_PROV_GEMINI, L"Google Gemini API (aistudio.google.com — Helium / Hydrogen / Flash).");
+
+        addCtrl(2, L"STATIC", L"API Key:", 0, ix, 112, iw, 16, IDC_AI_KEY_LABEL);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 130, iw - 230, 26, IDC_API_KEY,
+            L"API key for the selected provider (encrypted locally via Windows DPAPI).");
+        addCtrl(2, L"BUTTON", L"Test & Refresh", BS_OWNERDRAW, ix + iw - 222, 129, 120, 28, IDC_REFRESH_MODELS,
+            L"Tests this provider's API key and fetches live active models.");
+        addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  129, 94,  28, IDC_CLEAR_KEY,
+            L"Removes the saved API key for the selected provider.");
 
         int thinkW = 176;
         int modelW = iw - thinkW - 10;
-        addCtrl(2, L"STATIC", L"Active Groq Model:", 0, ix, 138, modelW, 16, IDC_AI_MODEL_LABEL);
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 156, modelW, 220, IDC_AI_MODEL,
-            L"Primary Groq model (images auto-route to Qwen 3.8 Vision when attached).", true);
+        addCtrl(2, L"STATIC", L"Active Model:", 0, ix, 166, modelW, 16, IDC_AI_MODEL_LABEL);
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 184, modelW, 220, IDC_AI_MODEL,
+            L"Active model for this provider (images auto-route to Vision models across providers).", true);
 
         int thinkX = ix + modelW + 10;
-        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 138, thinkW, 16, IDC_AI_THINK_LABEL);
-        addDrop(2, thinkX, 156, thinkW,
-            { L"Off / Instant", L"Low (Fast)", L"Medium", L"High (Deep)", L"XHigh (Muse)" },
-            thinkingIndexFromLevel(draft_.groq_thinking_level), IDC_AI_THINKING,
-            L"Reasoning effort (auto-clamped to each Groq model's exact supported values).");
+        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 166, thinkW, 16, IDC_AI_THINK_LABEL);
+        addDrop(2, thinkX, 184, thinkW,
+            { L"Off / Instant", L"Minimal (Fast)", L"Low", L"Medium", L"High (Deep)", L"XHigh" },
+            thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
+            L"Auto-clamped per provider & model (e.g. Gemini 4 uses Low..XHigh; Groq GPT-OSS uses Low..High).");
 
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 200, 114, 22, IDC_AI_FAILOVER,
-            L"Automatically switches to another enabled Groq model on 429/498/503/timeout."), draft_.groq_auto_failover);
-        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 200, 122, 22, IDC_SHOW_THINK,
-            L"Shows reasoning trace above answers for reasoning models."), draft_.groq_show_thinking);
-        addCtrl(2, L"BUTTON", L"Models", BS_OWNERDRAW, ix + 250, 197, 114, 28, IDC_MANAGE_MODELS,
-            L"Enable or disable individual Groq models, or add a custom Groq model ID.");
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 203, iw - 372, 18, IDC_MODEL_STATUS);
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 224, 114, 22, IDC_AI_FAILOVER,
+            L"Automatically switches across enabled models & configured providers on 429/498/503/timeout."), draft_.ai_auto_failover);
+        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 224, 122, 22, IDC_SHOW_THINK,
+            L"Shows reasoning trace above answers when supported."), draft_.ai_show_thinking);
+        addCtrl(2, L"BUTTON", L"Models", BS_OWNERDRAW, ix + 250, 221, 114, 28, IDC_MANAGE_MODELS,
+            L"Enable or disable individual models or add custom IDs for this provider.");
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 227, iw - 372, 18, IDC_MODEL_STATUS);
 
-        addCtrl(2, L"STATIC", L"Endpoint: https://api.groq.com/openai/v1  |  Images (up to 3) auto-route to qwen/qwen3.8-27b.", 0, ix, 240, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"No max token limit is sent (models run up to their full native output capacity).", 0, ix, 258, iw, 16, 0);
 
         // Manage Models sub-view (covers Tab 2 cleanly when open)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
-            L"Toggles all Groq models off or on.");
+            L"Toggles all models for this provider off or on.");
         addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 80, 98, 28, IDC_MGR_ONLY_PRIMARY,
-            L"Keeps only the current active Groq model enabled.");
+            L"Keeps only the active model enabled for this provider.");
         addCtrl(2, L"BUTTON", L"< Back",      BS_OWNERDRAW, ix + iw - 92,  80, 92, 28, IDC_MGR_BACK,
-            L"Returns to Groq AI settings.");
+            L"Returns to AI Providers settings.");
         addCtrl(2, L"STATIC", L"", 0, ix, 116, iw, 18, IDC_MGR_SUBTITLE);
         addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 140, iw - 114, 26, IDC_MGR_CUSTOM_EDIT,
-            L"Type any Groq model ID (e.g. openai/gpt-oss-120b) to add it manually.", true);
+            L"Type any model ID to add it manually for the active provider.", true);
         addCtrl(2, L"BUTTON", L"+ Add Model", BS_OWNERDRAW, ix + iw - 106, 139, 106, 28, IDC_MGR_CUSTOM_ADD,
-            L"Adds the custom model ID to your Groq model list.");
+            L"Adds the custom model ID to this provider.");
         addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
             ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
 
-        // Card 2 (y=288, h=222): Markdown Preview, Chat Display & History
+        // Card 2 (y=298, h=212): Markdown Preview, Chat Display & History
         int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 322, cW, 18, 0);
-        addDrop(2, ix, 342, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 330, cW, 18, 0);
+        addDrop(2, ix, 350, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
 
-        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 322, cW, 18, 0);
-        addDrop(2, ix + (cW + 10), 342, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 330, cW, 18, 0);
+        addDrop(2, ix + (cW + 10), 350, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
 
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 322, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 2, 342, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 330, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 2, 350, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
 
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 322, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 3, 342, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 330, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 3, 350, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
 
-        addCompactSlider(2, ix, 388, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 388, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable Groq model pill in Win+C / ? mode."), draft_.chat_show_model);
+        addCompactSlider(2, ix, 392, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 392, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
 
         addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       436, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
         addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 436, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+V Image", SS_RIGHT, ix + 244, 442, iw - 244, 18, 0);
-        addCtrl(2, L"STATIC", L"Markdown Preview renders headings, bold, tables, LaTeX math, clickable links & copyable code blocks.", 0, ix, 480, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 442, iw - 244, 18, 0);
+        addCtrl(2, L"STATIC", L"Markdown Preview renders headings, bold, tables, LaTeX math ($, $$, \\(, \\[), links & code blocks.", 0, ix, 480, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
         setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
@@ -1232,7 +1294,7 @@ private:
 
         addCtrl(3, L"STATIC", L"Add Preset:", 0, ix, 124, 78, 18, 0);
         addDrop(3, ix + 82, 120, 220,
-            { L"Ask Groq", L"Files", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
+            { L"Ask AI", L"Files", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
             0, IDC_DOCK_PRESET, L"Pick a preset action to append to your Quick-Dock.");
         addCtrl(3, L"BUTTON", L"+ Add Preset", BS_OWNERDRAW, ix + 312, 119, 108, 26, IDC_DOCK_ADD_BTN, L"Appends the chosen preset to your Quick-Dock list.");
         addCtrl(3, L"BUTTON", L"Reset Default Dock", BS_OWNERDRAW, ix + iw - 148, 119, 148, 26, IDC_DOCK_RESET, L"Restores the default Quick-Dock buttons.");
@@ -1440,12 +1502,12 @@ private:
 
         if (ctx_->reload_config) ctx_->reload_config();
         PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
-        if (active_tab_ == 2) syncGroqControls(h);
+        if (active_tab_ == 2) syncAiControls(h);
         setStatus(h, L"Saved to config.ini & applied!");
 
         if (keyUpdated) {
             models_loaded_once_ = false;
-            refreshGroqModels(h);
+            refreshProviderModels(h, curP);
         }
     }
 
@@ -1494,7 +1556,7 @@ private:
             g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 18.0f), &fgBr);
 
             static const wchar_t* tabs[NUM_TABS] = {
-                L"General", L"Appearance", L"Groq AI", L"Quick-Dock", L"Search & Rules"
+                L"General", L"Appearance", L"AI Providers", L"Quick-Dock", L"Search & Rules"
             };
             static const LineIcons::IconKind tabIcons[NUM_TABS] = {
                 LineIcons::IconKind::Gear,
@@ -1558,10 +1620,10 @@ private:
                 drawSw(ix + 328, cTx);
             } else if (active_tab_ == 2) {
                 if (manage_models_view_) {
-                    drawCard(52, 504, L"MANAGE ENABLED GROQ MODELS");
+                    drawCard(52, 504, L"MANAGE ENABLED MODELS");
                 } else {
-                    drawCard(52, 222, L"GROQ API KEY, MODEL & REASONING");
-                    drawCard(288, 222, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
+                    drawCard(52, 232, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
+                    drawCard(298, 212, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
                 }
             } else if (active_tab_ == 3) {
                 drawCard(52, 504, L"QUICK-DOCK BAR");
@@ -1589,6 +1651,9 @@ private:
         case IDC_ICON_BRAND:    return draft_.icon_mode == 0;
         case IDC_ICON_GENERIC:  return draft_.icon_mode == 1;
         case IDC_ICON_HIDDEN:   return draft_.icon_mode == 3;
+        case IDC_PROV_GROQ:     return ui_prov_tab_ == AI_PROVIDER_GROQ;
+        case IDC_PROV_NVIDIA:   return ui_prov_tab_ == AI_PROVIDER_NVIDIA;
+        case IDC_PROV_GEMINI:   return ui_prov_tab_ == AI_PROVIDER_GEMINI;
         default: return false;
         }
     }
@@ -1600,10 +1665,11 @@ private:
         int bh = r.bottom - r.top;
         if (bw <= 0 || bh <= 0) return;
 
+        int p = AppConfig::clampProvider(ui_prov_tab_);
         const std::wstring& modelId = manage_model_items_[dis->itemID];
-        bool enabled = !draft_.isGroqModelDisabled(modelId);
-        bool isPrimary = enabled && (GroqModels::lowerCopy(modelId) == GroqModels::lowerCopy(draft_.groq_model));
-        bool isVis = GroqModels::isVisionModel(modelId);
+        bool enabled = !draft_.isModelDisabled(p, modelId);
+        bool isPrimary = enabled && (AiModels::lowerCopy(modelId) == AiModels::lowerCopy(draft_.providerModel(p)));
+        bool isVis = AiModels::isVisionModel(p, modelId);
 
         HDC memDC = CreateCompatibleDC(dis->hDC);
         HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
@@ -1936,9 +2002,28 @@ private:
                 ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
 
-            // Tab 2: Groq AI
+            // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
+            case IDC_PROV_GROQ:
+            case IDC_PROV_NVIDIA:
+            case IDC_PROV_GEMINI: {
+                int newP = (id == IDC_PROV_NVIDIA) ? AI_PROVIDER_NVIDIA
+                         : ((id == IDC_PROV_GEMINI) ? AI_PROVIDER_GEMINI : AI_PROVIDER_GROQ);
+                // Persist any key typed before switching tabs
+                std::wstring typed = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+                if (!typed.empty()) {
+                    self->draft_.setProviderApiKey(self->ui_prov_tab_, typed);
+                    SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+                }
+                self->ui_prov_tab_ = newP;
+                self->manage_models_view_ = false;
+                self->syncAiControls(h);
+                self->repaintButtons(h, { IDC_PROV_GROQ, IDC_PROV_NVIDIA, IDC_PROV_GEMINI });
+                break;
+            }
+
             case IDC_AI_MODEL: {
                 if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
+                    int p = AppConfig::clampProvider(self->ui_prov_tab_);
                     HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
                     int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
                     if (sel >= 0) {
@@ -1946,7 +2031,7 @@ private:
                         if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
                             std::wstring cand = AppConfig::trim(buf);
                             if (!cand.empty() && cand.front() != L'(') {
-                                self->draft_.groq_model = cand;
+                                self->draft_.setProviderModel(p, cand);
                             }
                         }
                     }
@@ -1955,38 +2040,42 @@ private:
             }
 
             case IDC_CLEAR_KEY: {
-                self->draft_.groq_api_key.clear();
-                self->draft_.groq_fetched_models.clear();
+                int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                const auto& pi = AiModels::providerInfo(p);
+                self->draft_.setProviderApiKey(p, L"");
+                self->draft_.providerFetched(p).clear();
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
-                GroqModels::Registry::instance().clear();
-                self->ctx_->config->groq_api_key.clear();
-                self->ctx_->config->groq_fetched_models.clear();
+                AiModels::Registry::instance().clearProvider(p);
+                self->ctx_->config->setProviderApiKey(p, L"");
+                self->ctx_->config->providerFetched(p).clear();
+                AiModels::ensureActiveSelectionValid(*self->ctx_->config);
                 self->ctx_->config->save();
                 self->models_loaded_once_ = false;
-                self->syncGroqControls(h);
-                self->setStatus(h, L"Cleared saved Groq API key.");
+                self->syncAiControls(h);
+                self->setStatus(h, L"Cleared saved " + std::wstring(pi.display_name) + L" API key.");
                 break;
             }
 
             case IDC_REFRESH_MODELS:
-                self->refreshGroqModels(h);
+                self->refreshProviderModels(h, self->ui_prov_tab_);
                 break;
 
             case IDC_MANAGE_MODELS:
                 self->manage_models_view_ = true;
-                self->syncGroqControls(h);
+                self->syncAiControls(h);
                 break;
 
             case IDC_MGR_BACK:
                 self->manage_models_view_ = false;
-                self->syncGroqControls(h);
+                self->syncAiControls(h);
                 break;
 
             case IDC_MGR_CUSTOM_ADD: {
+                int p = AppConfig::clampProvider(self->ui_prov_tab_);
                 std::wstring customId = AppConfig::trim(getEditText(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT)));
                 if (customId.empty()) {
-                    self->setStatus(h, L"Enter a Groq model ID first.");
-                } else if (self->draft_.addCustomGroqModel(customId)) {
+                    self->setStatus(h, L"Enter a model ID first.");
+                } else if (self->draft_.addCustomModel(p, customId)) {
                     SetWindowTextW(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT), L"");
                     self->refreshManageModelsList(h, true);
                     self->setStatus(h, L"Added " + customId + L". Click Save & Apply to persist.");
@@ -1995,42 +2084,45 @@ private:
             }
 
             case IDC_MGR_ENABLE_ALL: {
+                int p = AppConfig::clampProvider(self->ui_prov_tab_);
                 int enabledCnt = 0;
                 for (const auto& item : self->manage_model_items_) {
-                    if (!self->draft_.isGroqModelDisabled(item)) enabledCnt++;
+                    if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
                 }
                 bool disableAll = (!self->manage_model_items_.empty() && enabledCnt == (int)self->manage_model_items_.size());
                 for (const auto& item : self->manage_model_items_) {
-                    self->draft_.setGroqModelDisabled(item, disableAll);
+                    self->draft_.setModelDisabled(p, item, disableAll);
                 }
                 self->refreshManageModelsList(h, false);
-                self->setStatus(h, disableAll ? L"Disabled all Groq models. Click Save & Apply." : L"Enabled all Groq models. Click Save & Apply.");
+                self->setStatus(h, disableAll ? L"Disabled all models for this provider. Click Save & Apply." : L"Enabled all models for this provider. Click Save & Apply.");
                 break;
             }
 
             case IDC_MGR_ONLY_PRIMARY: {
+                int p = AppConfig::clampProvider(self->ui_prov_tab_);
                 if (!self->manage_model_items_.empty()) {
-                    GroqModels::ensureActiveModelValid(self->draft_);
-                    std::wstring prim = self->draft_.groq_model;
+                    AiModels::ensureActiveSelectionValid(self->draft_);
+                    std::wstring prim = self->draft_.providerModel(p);
                     for (const auto& item : self->manage_model_items_) {
-                        bool isP = (GroqModels::lowerCopy(item) == GroqModels::lowerCopy(prim));
-                        self->draft_.setGroqModelDisabled(item, !isP);
+                        bool isP = (AiModels::lowerCopy(item) == AiModels::lowerCopy(prim));
+                        self->draft_.setModelDisabled(p, item, !isP);
                     }
                 }
                 self->refreshManageModelsList(h, false);
-                self->setStatus(h, L"Kept only active Groq model enabled. Click Save & Apply.");
+                self->setStatus(h, L"Kept only active model enabled. Click Save & Apply.");
                 break;
             }
 
             case IDC_MGR_LIST: {
                 if (code == LBN_SELCHANGE) {
+                    int p = AppConfig::clampProvider(self->ui_prov_tab_);
                     HWND lb = GetDlgItem(h, IDC_MGR_LIST);
                     int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
                     if (sel >= 0 && sel < (int)self->manage_model_items_.size()) {
                         std::wstring m = self->manage_model_items_[sel];
-                        bool currentlyDisabled = self->draft_.isGroqModelDisabled(m);
-                        self->draft_.setGroqModelDisabled(m, !currentlyDisabled);
-                        GroqModels::ensureActiveModelValid(self->draft_);
+                        bool currentlyDisabled = self->draft_.isModelDisabled(p, m);
+                        self->draft_.setModelDisabled(p, m, !currentlyDisabled);
+                        AiModels::ensureActiveSelectionValid(self->draft_);
                         self->refreshManageModelsList(h, false);
                         self->setStatus(h, (currentlyDisabled ? L"Enabled " : L"Disabled ") + m + L". Click Save & Apply.");
                     }
@@ -2057,14 +2149,14 @@ private:
                 std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
                 std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
                 if (self->ctx_->reload_config) self->ctx_->reload_config();
-                self->setStatus(h, L"Groq chat history & saved images cleared.");
+                self->setStatus(h, L"AI chat history & saved images cleared.");
                 break;
             }
 
             // Tab 3: Quick-Dock
             case IDC_DOCK_ADD_BTN: {
                 static const wchar_t* kPresetLines[] = {
-                    L"Ask Groq|internal:ask",
+                    L"Ask AI|internal:ask",
                     L"Files|internal:files",
                     L"Calculator|calc.exe",
                     L"Settings|internal:settings",

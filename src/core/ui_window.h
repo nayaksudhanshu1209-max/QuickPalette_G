@@ -44,7 +44,7 @@ public:
     static constexpr int DOCK_H = 44;
     static constexpr int QUOTE_BAR_H = 34;
     static constexpr int ATTACH_BAR_H = 54;
-    static constexpr int MAX_AI_IMAGES = 3; // Exact Groq vision cap (qwen/qwen3.8-27b)
+    static constexpr int MAX_AI_IMAGES = 3; // Safe shared vision cap across Groq, NVIDIA NIM & Gemini
     static constexpr int AI_INPUT_VISIBLE_LINES = 2;
     static constexpr int AI_TOOLBAR_H = 30;
     static constexpr int MENU_ITEM_H = 34;
@@ -409,7 +409,7 @@ public:
         int x = 0, y = 0;
         computeAnchoredTopLeft(initialH, x, y);
 
-        const wchar_t* winTitle = (role_ == WindowRole::Ai) ? L"QuickPalette Groq AI" : L"QuickPalette";
+        const wchar_t* winTitle = (role_ == WindowRole::Ai) ? L"QuickPalette AI" : L"QuickPalette";
 
         hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -605,6 +605,7 @@ public:
     }
 
     void applyAppearance() {
+        if (isChatMode()) active_chip = activeAiChip();
         ShellUtils::preparePerPixelLayeredWindow(hwnd);
         char_width_cache_.clear();
         gdi_fonts_.destroy();
@@ -643,7 +644,7 @@ public:
 
         if (role_ == WindowRole::Ai) {
             // Standalone Groq AI window: starts as a clean compact text box (history opens on Up Arrow)
-            active_chip = ChipInfo{ L"?", L"Groq", RGB(245, 80, 54) };
+            active_chip = activeAiChip();
             bool resumeChat = preserved_chat_ && isAnswerOpen();
             preserved_chat_ = false;
             if (resumeChat) {
@@ -823,7 +824,7 @@ public:
 
     void updateQueryImpl(bool doPresent) {
         cancelPendingQuery();
-        if (role_ == WindowRole::Ai && !active_chip.has_value()) active_chip = ChipInfo{ L"?", L"Groq", RGB(245, 80, 54) };
+        if (role_ == WindowRole::Ai && !active_chip.has_value()) active_chip = activeAiChip();
         bool keepChatActive = (role_ == WindowRole::Ai) || (active_chip.has_value() && active_chip->trigger == L"?");
         if (!keepChatActive) {
             preserved_chat_ = false;
@@ -993,7 +994,7 @@ public:
             show();
         }
         if (!isChatMode()) {
-            active_chip = ChipInfo{ L"?", L"Groq", RGB(245, 80, 54) };
+            active_chip = activeAiChip();
             input_text.clear();
             caret_pos = sel_anchor = 0;
             clearChatSelection();
@@ -1888,22 +1889,32 @@ private:
         if (fn) fn();
     }
 
+    ChipInfo activeAiChip() const {
+        int p = config ? AppConfig::clampProvider(config->ai_provider) : AI_PROVIDER_GROQ;
+        const auto& pi = AiModels::providerInfo(p);
+        return ChipInfo{ L"?", pi.chip_label, pi.color };
+    }
+
+    int activeAiProvider() const {
+        if (!config) return AI_PROVIDER_GROQ;
+        return AppConfig::clampProvider(config->ai_provider);
+    }
+
     std::wstring activeAiModel() const {
         if (!config) return L"";
-        auto enabled = GroqModels::getEnabledModels(*config);
-        if (enabled.empty()) return config->groq_model;
+        int p = activeAiProvider();
+        auto enabled = AiModels::getEnabledModels(p, *config);
+        if (enabled.empty()) return config->providerModel(p);
         for (const auto& m : enabled) {
-            if (GroqModels::lowerCopy(m) == GroqModels::lowerCopy(config->groq_model)) return m;
+            if (AiModels::lowerCopy(m) == AiModels::lowerCopy(config->providerModel(p))) return m;
         }
         return enabled.front();
     }
 
-    // Allows attaching images whenever ANY Groq vision model (e.g. qwen/qwen3.8-27b) is enabled —
-    // QuickAnswerPlugin seamlessly auto-routes image prompts to Groq's vision model!
     bool activeModelSupportsVision() const {
         if (!config) return false;
-        if (GroqModels::isVisionModel(activeAiModel())) return true;
-        return !GroqModels::getEnabledVisionModels(*config).empty();
+        if (AiModels::isVisionModel(activeAiProvider(), activeAiModel())) return true;
+        return !AiModels::getAllEnabledVisionModels(*config).empty();
     }
 
     void refreshActiveAiTitle() {
@@ -1916,15 +1927,18 @@ private:
             answer_title.find(L"Reasoning") == std::wstring::npos &&
             answer_title.find(L"Retrying") == std::wstring::npos &&
             answer_title.find(L"Switching") == std::wstring::npos) {
-            answer_title = GroqModels::formatModelPillLabel(activeAiModel(), config->groq_thinking_level);
+            answer_title = AiModels::formatModelPillLabel(activeAiProvider(), activeAiModel(), config->ai_thinking_level);
         }
     }
 
-    void applyAiSelection(const std::wstring& model, const std::wstring& level) {
+    void applyAiSelection(int provider, const std::wstring& model, const std::wstring& level) {
         if (!config) return;
-        config->groq_model = model;
-        config->groq_thinking_level = GroqModels::clampThinkingLevel(model, level);
+        int p = AppConfig::clampProvider(provider);
+        config->ai_provider = p;
+        config->setProviderModel(p, model);
+        config->ai_thinking_level = AiModels::clampThinkingLevel(p, model, level);
         config->save();
+        if (isChatMode()) active_chip = activeAiChip();
         refreshActiveAiTitle();
         menu_open = false;
         ai_picker_menu_ = false;
@@ -1934,21 +1948,22 @@ private:
 
     void cycleAiThinkingLevel() {
         if (!config) return;
+        int p = activeAiProvider();
         std::wstring m = activeAiModel();
-        auto valid = GroqModels::validThinkingLevels(m);
+        auto valid = AiModels::validThinkingLevels(p, m);
         if (valid.empty()) return;
-        std::wstring cur = GroqModels::clampThinkingLevel(m, config->groq_thinking_level);
+        std::wstring cur = AiModels::clampThinkingLevel(p, m, config->ai_thinking_level);
         size_t nextIdx = 0;
         for (size_t i = 0; i < valid.size(); ++i) {
             if (valid[i] == cur) { nextIdx = (i + 1) % valid.size(); break; }
         }
-        applyAiSelection(m, valid[nextIdx]);
+        applyAiSelection(p, m, valid[nextIdx]);
     }
 
     int curMenuItemH() const { return ai_picker_menu_ ? AI_MENU_ITEM_H : MENU_ITEM_H; }
     int curMenuW() const     { return ai_picker_menu_ ? AI_MENU_W : MENU_W; }
 
-    // Retry last prompt with another Groq model
+    // Retry last prompt with any enabled model across Groq, NVIDIA NIM, or Google Gemini
     void openAiRetryModelMenu() {
         if (!config || !canRetryAiChat()) return;
         menu_items.clear();
@@ -1956,19 +1971,32 @@ private:
         menu_scroll_top_ = 0;
         ai_picker_menu_ = true;
 
-        std::wstring curLow = GroqModels::lowerCopy(activeAiModel());
-        auto list = GroqModels::getEnabledModels(*config);
+        int curP = activeAiProvider();
+        std::wstring curLow = AiModels::lowerCopy(activeAiModel());
+        auto mixed = AiModels::getAllEnabledMixedModels(*config);
 
-        if (list.empty()) {
-            menu_items.push_back({ L"  No Groq models enabled (Open Settings)", [this]() { openSettingsDirectly(); } });
+        if (mixed.empty()) {
+            menu_items.push_back({ L"  No enabled AI models (Open Settings)", [this]() { openSettingsDirectly(); } });
         } else {
-            std::vector<std::wstring> ordered;
-            for (const auto& m : list) if (GroqModels::lowerCopy(m) != curLow) ordered.push_back(m);
-            for (const auto& m : list) if (GroqModels::lowerCopy(m) == curLow) ordered.push_back(m);
-            for (const auto& m : ordered) {
-                bool isCur = (GroqModels::lowerCopy(m) == curLow);
-                std::wstring lbl = L"Retry: " + GroqModels::shortModelName(m) + (isCur ? L" (current)" : L"");
-                menu_items.push_back({ lbl, [this, m]() { retryAiChatWithModel(0, m); } });
+            std::vector<AiModels::ModelEntry> ordered;
+            for (const auto& e : mixed) {
+                if (!(e.provider == curP && AiModels::lowerCopy(e.model) == curLow)) ordered.push_back(e);
+            }
+            for (const auto& e : mixed) {
+                if (e.provider == curP && AiModels::lowerCopy(e.model) == curLow) ordered.push_back(e);
+            }
+            for (const auto& e : ordered) {
+                bool isCur = (e.provider == curP && AiModels::lowerCopy(e.model) == curLow);
+                const auto& pi = AiModels::providerInfo(e.provider);
+                std::wstring lbl = std::wstring(pi.short_tag) + L" \u00B7 " + AiModels::shortModelName(e.model) +
+                                   (isCur ? L" (current)" : L"");
+                int ep = e.provider;
+                std::wstring em = e.model;
+                menu_items.push_back({ lbl, [this, ep, em]() {
+                    config->ai_provider = ep;
+                    if (isChatMode()) active_chip = activeAiChip();
+                    retryAiChatWithModel(ep, em);
+                } });
             }
         }
 
@@ -1978,7 +2006,7 @@ private:
         presentLayered();
     }
 
-    // Compact Groq model & thinking selector for Win+C / ? bar
+    // Unified cross-provider model & thinking selector for Win+C / ? bar
     void openAiModelPickerMenu() {
         if (!config) return;
         menu_items.clear();
@@ -1986,15 +2014,16 @@ private:
         menu_scroll_top_ = 0;
         ai_picker_menu_ = true;
 
+        int curP = activeAiProvider();
         std::wstring curModel = activeAiModel();
-        std::wstring curLow = GroqModels::lowerCopy(curModel);
-        auto list = GroqModels::getEnabledModels(*config);
+        std::wstring curLow = AiModels::lowerCopy(curModel);
+        auto mixed = AiModels::getAllEnabledMixedModels(*config);
 
-        auto validThink = GroqModels::validThinkingLevels(curModel);
+        auto validThink = AiModels::validThinkingLevels(curP, curModel);
         if (!validThink.empty()) {
-            std::wstring curLvl = GroqModels::clampThinkingLevel(curModel, config->groq_thinking_level);
+            std::wstring curLvl = AiModels::clampThinkingLevel(curP, curModel, config->ai_thinking_level);
             menu_items.push_back({
-                L"Think: " + GroqModels::friendlyThinkingLabel(curLvl) + L"  [cycle]",
+                L"Think: " + AiModels::friendlyThinkingLabel(curLvl) + L"  [cycle]",
                 [this]() {
                     cycleAiThinkingLevel();
                     openAiModelPickerMenu();
@@ -2002,30 +2031,34 @@ private:
             });
         }
 
-        if (canRetryAiChat() && !list.empty()) {
+        if (canRetryAiChat() && !mixed.empty()) {
             menu_items.push_back({
                 L"Retry last prompt with...  >",
                 [this]() { openAiRetryModelMenu(); }
             });
         }
 
-        if (!config->hasGroqKey()) {
-            menu_items.push_back({ L"Add Groq API Key in Settings...", [this]() { openSettingsDirectly(); } });
-        } else if (list.empty()) {
-            menu_items.push_back({ L"No enabled Groq models - Open Settings...", [this]() { openSettingsDirectly(); } });
+        if (!config->hasAnyAiKey()) {
+            menu_items.push_back({ L"Add API Key (Groq / NVIDIA / Gemini)...", [this]() { openSettingsDirectly(); } });
+        } else if (mixed.empty()) {
+            menu_items.push_back({ L"No enabled models - Open Settings...", [this]() { openSettingsDirectly(); } });
         } else {
-            for (const auto& m : list) {
-                bool active = (GroqModels::lowerCopy(m) == curLow);
+            for (const auto& e : mixed) {
+                bool active = (e.provider == curP && AiModels::lowerCopy(e.model) == curLow);
                 if (active) menu_idx = static_cast<int>(menu_items.size());
-                std::wstring lbl = GroqModels::shortModelName(m) + (GroqModels::isVisionModel(m) ? L"  [Vision]" : L"");
-                menu_items.push_back({ lbl, [this, m]() {
-                    applyAiSelection(m, config->groq_thinking_level);
+                const auto& pi = AiModels::providerInfo(e.provider);
+                std::wstring lbl = std::wstring(pi.short_tag) + L" \u00B7 " + AiModels::shortModelName(e.model) +
+                                   (AiModels::isVisionModel(e.provider, e.model) ? L" [V]" : L"");
+                int ep = e.provider;
+                std::wstring em = e.model;
+                menu_items.push_back({ lbl, [this, ep, em]() {
+                    applyAiSelection(ep, em, config->ai_thinking_level);
                 }, active });
             }
         }
 
         menu_items.push_back({
-            L"Groq AI Settings & Models...",
+            L"AI Provider Settings & Models...",
             [this]() { openSettingsDirectly(); }
         });
 
@@ -2876,10 +2909,10 @@ private:
                      tCopy.find(L"Limit") != std::wstring::npos));
                 if (isLiveStatus) {
                     pillText = tCopy;
-                } else if (!config->hasGroqKey()) {
-                    pillText = L"Add Groq Key";
+                } else if (!config->hasAnyAiKey()) {
+                    pillText = L"Add API Key";
                 } else {
-                    pillText = GroqModels::formatModelPillLabel(activeAiModel(), config->groq_thinking_level);
+                    pillText = AiModels::formatModelPillLabel(activeAiProvider(), activeAiModel(), config->ai_thinking_level);
                 }
                 float maxPillW = std::max(84.0f, rightAnchor - (chipX + chipW + 10.0f));
                 float mw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, pillText);
@@ -3457,7 +3490,7 @@ private:
                 }
 
                 COLORREF pillTint = (recentMode || (hasChip && active_chip->trigger == L"?"))
-                    ? RGB(245, 80, 54)
+                    ? AiModels::providerInfo(activeAiProvider()).color
                     : config->accent_color;
                 BYTE pr = GetRValue(pillTint), pg = GetGValue(pillTint), pb = GetBValue(pillTint);
 
@@ -3634,7 +3667,7 @@ private:
                                 : (!attached_ai_images_.empty()
                                     ? L"Ask about image(s) or press Enter..."
                                     : (isAns ? L"Ask a follow-up..."
-                                             : (activeModelSupportsVision() ? L"Ask Groq anything... (Up for history, Ctrl+V image)" : L"Ask Groq anything... (Up for history)")));
+                                             : (activeModelSupportsVision() ? L"Ask AI anything... (Up for history, Ctrl+V image)" : L"Ask AI anything... (Up for history)")));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }

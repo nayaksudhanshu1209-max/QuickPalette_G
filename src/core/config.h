@@ -6,6 +6,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <array>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -48,6 +49,13 @@ struct ThemePreset {
     int selection_style;
 };
 
+enum AiProviderId : int {
+    AI_PROVIDER_GROQ   = 0,
+    AI_PROVIDER_NVIDIA = 1,
+    AI_PROVIDER_GEMINI = 2,
+    AI_PROVIDER_COUNT  = 3
+};
+
 struct AppConfig {
     std::wstring ini_path;
 
@@ -63,17 +71,29 @@ struct AppConfig {
     bool anim_scroll = true;
     int max_results = 8;
 
-    // [Groq] — Dedicated ultra-reliable Groq AI configuration
-    std::wstring groq_api_key;                        // Decrypted in memory; stored DPAPI-encrypted in config.ini
-    std::wstring groq_model = L"openai/gpt-oss-120b"; // Active Groq model ID
-    std::wstring groq_thinking_level = L"low";        // none | low | medium | high | xhigh (auto-clamped per model)
-    bool groq_show_thinking = false;
-    bool groq_auto_failover = true;
+    // [AI] — Multi-provider support: 0 = Groq, 1 = NVIDIA NIM, 2 = Google Gemini (all DPAPI encrypted, NO max token limit)
+    int ai_provider = AI_PROVIDER_GROQ;
+    std::wstring groq_api_key;
+    std::wstring groq_model = L"openai/gpt-oss-120b";
     std::vector<std::wstring> groq_fetched_models;
     std::vector<std::wstring> groq_custom_models;
-    std::set<std::wstring> groq_disabled_models;      // Lowercase model IDs
 
-    // [Groq] — Chat Display & Markdown Preview
+    std::wstring nvidia_api_key;
+    std::wstring nvidia_model = L"nvidia/nemotron-3-ultra-550b-a55b";
+    std::vector<std::wstring> nvidia_fetched_models;
+    std::vector<std::wstring> nvidia_custom_models;
+
+    std::wstring gemini_api_key;
+    std::wstring gemini_model = L"gemini-helium";
+    std::vector<std::wstring> gemini_fetched_models;
+    std::vector<std::wstring> gemini_custom_models;
+
+    std::wstring ai_thinking_level = L"low"; // off/none | minimal | low | medium | high | xhigh (auto-clamped per provider+model)
+    bool ai_show_thinking = false;
+    bool ai_auto_failover = true;
+    std::set<std::wstring> ai_disabled_models; // lowercase "groq|id", "nvidia|id", "gemini|id"
+
+    // [AI] — Chat Display & Markdown Preview
     int ai_input_pos = 1;           // 1 = Bottom, 0 = Top
     int chat_style = 0;             // 0 = User Pills, 1 = Hairline, 2 = Indented
     bool chat_show_model = true;
@@ -108,7 +128,7 @@ struct AppConfig {
     bool chip_replaces_search_icon = true;
     int chip_style = 0;
     bool show_placeholder = true;
-    std::wstring placeholder_text = L"Search apps, files, or ? to ask Groq...";
+    std::wstring placeholder_text = L"Search apps, files, or ? to ask AI...";
     int caret_style = 0;
     bool caret_blink = true;
     int header_divider = 1;
@@ -154,38 +174,111 @@ struct AppConfig {
     // [Frecency]
     std::map<std::wstring, FrecencyEntry> frecency;
 
-    bool hasGroqKey() const {
-        return !trim(groq_api_key).empty();
-    }
-
     static std::wstring lowerCopyW(std::wstring s) {
         for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
         return s;
     }
 
-    bool isGroqModelDisabled(const std::wstring& model) const {
+    static std::wstring providerKeyPrefix(int p) {
+        if (p == AI_PROVIDER_NVIDIA) return L"nvidia";
+        if (p == AI_PROVIDER_GEMINI) return L"gemini";
+        return L"groq";
+    }
+
+    static int clampProvider(int p) {
+        return std::clamp(p, 0, AI_PROVIDER_COUNT - 1);
+    }
+
+    const std::wstring& providerApiKey(int p) const {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_api_key;
+        if (p == AI_PROVIDER_GEMINI) return gemini_api_key;
+        return groq_api_key;
+    }
+
+    void setProviderApiKey(int p, const std::wstring& key) {
+        if (p == AI_PROVIDER_NVIDIA) nvidia_api_key = key;
+        else if (p == AI_PROVIDER_GEMINI) gemini_api_key = key;
+        else groq_api_key = key;
+    }
+
+    const std::wstring& providerModel(int p) const {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_model;
+        if (p == AI_PROVIDER_GEMINI) return gemini_model;
+        return groq_model;
+    }
+
+    void setProviderModel(int p, const std::wstring& model) {
+        if (p == AI_PROVIDER_NVIDIA) nvidia_model = model;
+        else if (p == AI_PROVIDER_GEMINI) gemini_model = model;
+        else groq_model = model;
+    }
+
+    std::vector<std::wstring>& providerFetched(int p) {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_fetched_models;
+        if (p == AI_PROVIDER_GEMINI) return gemini_fetched_models;
+        return groq_fetched_models;
+    }
+
+    const std::vector<std::wstring>& providerFetched(int p) const {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_fetched_models;
+        if (p == AI_PROVIDER_GEMINI) return gemini_fetched_models;
+        return groq_fetched_models;
+    }
+
+    std::vector<std::wstring>& providerCustom(int p) {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_custom_models;
+        if (p == AI_PROVIDER_GEMINI) return gemini_custom_models;
+        return groq_custom_models;
+    }
+
+    const std::vector<std::wstring>& providerCustom(int p) const {
+        if (p == AI_PROVIDER_NVIDIA) return nvidia_custom_models;
+        if (p == AI_PROVIDER_GEMINI) return gemini_custom_models;
+        return groq_custom_models;
+    }
+
+    bool hasProviderKey(int p) const {
+        return !trim(providerApiKey(p)).empty();
+    }
+
+    bool hasGroqKey() const {
+        return hasProviderKey(AI_PROVIDER_GROQ);
+    }
+
+    bool hasAnyAiKey() const {
+        return hasProviderKey(AI_PROVIDER_GROQ) ||
+               hasProviderKey(AI_PROVIDER_NVIDIA) ||
+               hasProviderKey(AI_PROVIDER_GEMINI);
+    }
+
+    static std::wstring disabledKeyFor(int p, const std::wstring& model) {
+        return providerKeyPrefix(p) + L"|" + lowerCopyW(trim(model));
+    }
+
+    bool isModelDisabled(int p, const std::wstring& model) const {
         if (model.empty()) return false;
-        return groq_disabled_models.count(lowerCopyW(trim(model))) > 0;
+        return ai_disabled_models.count(disabledKeyFor(p, model)) > 0;
     }
 
-    void setGroqModelDisabled(const std::wstring& model, bool disabled) {
-        std::wstring k = lowerCopyW(trim(model));
-        if (k.empty()) return;
-        if (disabled) groq_disabled_models.insert(std::move(k));
-        else groq_disabled_models.erase(k);
+    void setModelDisabled(int p, const std::wstring& model, bool disabled) {
+        std::wstring k = disabledKeyFor(p, model);
+        if (trim(model).empty()) return;
+        if (disabled) ai_disabled_models.insert(std::move(k));
+        else ai_disabled_models.erase(k);
     }
 
-    bool addCustomGroqModel(const std::wstring& rawModel) {
+    bool addCustomModel(int p, const std::wstring& rawModel) {
         std::wstring m = trim(rawModel);
         if (m.empty()) return false;
+        auto& custom = providerCustom(p);
         std::wstring lm = lowerCopyW(m);
         bool exists = false;
-        for (const auto& ex : groq_custom_models) {
+        for (const auto& ex : custom) {
             if (lowerCopyW(ex) == lm) { exists = true; break; }
         }
-        if (!exists) groq_custom_models.push_back(m);
-        setGroqModelDisabled(m, false);
-        if (groq_model.empty()) groq_model = m;
+        if (!exists) custom.push_back(m);
+        setModelDisabled(p, m, false);
+        if (providerModel(p).empty()) setProviderModel(p, m);
         return true;
     }
 
@@ -238,12 +331,6 @@ struct AppConfig {
         return true;
     }
 
-    // Automatic Portable vs Installed mode detection:
-    //  1. portable.txt / portable.marker next to exe -> Portable Mode (data in exe folder)
-    //  2. installed.marker next to exe (dropped by installer) -> Installed Mode (%APPDATA%\QuickPalette)
-    //  3. Running from Program Files, Program Files (x86), or %LOCALAPPDATA%\Programs -> Installed Mode
-    //  4. Non-writable exe folder -> Installed Mode fallback
-    //  5. Otherwise -> Portable Mode
     static bool isInstalledMode() {
         static const bool s_installed = []() -> bool {
             std::error_code ec;
@@ -284,7 +371,6 @@ struct AppConfig {
         return !isInstalledMode();
     }
 
-    // Returns %APPDATA%\QuickPalette in Installed Mode, or getExeDir() in Portable Mode
     static std::wstring getDataDir() {
         if (!isInstalledMode()) {
             return getExeDir();
@@ -340,7 +426,7 @@ struct AppConfig {
         std::string utf8 = toUtf8(plain);
         DATA_BLOB in{ (DWORD)utf8.size(), reinterpret_cast<BYTE*>(utf8.data()) };
         DATA_BLOB out{};
-        if (!CryptProtectData(&in, L"QuickPaletteGroqKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        if (!CryptProtectData(&in, L"QuickPaletteAiKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
             return L"";
 
         static const wchar_t* hex = L"0123456789ABCDEF";
@@ -479,7 +565,7 @@ struct AppConfig {
 
     void setDefaultDock() {
         dock_items = {
-            { L"Ask Groq",   L"internal:ask" },
+            { L"Ask AI",     L"internal:ask" },
             { L"Files",      L"internal:files" },
             { L"Calculator", L"calc.exe" },
             { L"Settings",   L"internal:settings" },
@@ -499,14 +585,26 @@ struct AppConfig {
         anim_scroll = true;
         max_results = 8;
 
+        ai_provider = AI_PROVIDER_GROQ;
         groq_api_key.clear();
         groq_model = L"openai/gpt-oss-120b";
-        groq_thinking_level = L"low";
-        groq_show_thinking = false;
-        groq_auto_failover = true;
         groq_fetched_models.clear();
         groq_custom_models.clear();
-        groq_disabled_models.clear();
+
+        nvidia_api_key.clear();
+        nvidia_model = L"nvidia/nemotron-3-ultra-550b-a55b";
+        nvidia_fetched_models.clear();
+        nvidia_custom_models.clear();
+
+        gemini_api_key.clear();
+        gemini_model = L"gemini-helium";
+        gemini_fetched_models.clear();
+        gemini_custom_models.clear();
+
+        ai_thinking_level = L"low";
+        ai_show_thinking = false;
+        ai_auto_failover = true;
+        ai_disabled_models.clear();
 
         ai_input_pos = 1;
         chat_style = 0;
@@ -540,7 +638,7 @@ struct AppConfig {
         chip_replaces_search_icon = true;
         chip_style = 0;
         show_placeholder = true;
-        placeholder_text = L"Search apps, files, or ? to ask Groq...";
+        placeholder_text = L"Search apps, files, or ? to ask AI...";
         caret_style = 0;
         caret_blink = true;
         header_divider = 1;
@@ -622,6 +720,20 @@ struct AppConfig {
             if (eq == std::wstring::npos) continue;
             std::wstring key = trim(line.substr(0, eq));
             std::wstring val = trim(line.substr(eq + 1));
+            std::wstring secLow = lowerCopyW(section);
+
+            auto loadProviderKV = [&](int p) {
+                if (key == L"api_key_enc") {
+                    std::wstring dec = decryptSecret(val);
+                    if (!dec.empty()) setProviderApiKey(p, dec);
+                } else if (key == L"model" || key == L"active_model") {
+                    if (!val.empty()) setProviderModel(p, val);
+                } else if (key.rfind(L"fetched", 0) == 0 && !val.empty()) {
+                    providerFetched(p).push_back(val);
+                } else if (key.rfind(L"custom", 0) == 0 && !val.empty()) {
+                    providerCustom(p).push_back(val);
+                }
+            };
 
             if (section == L"General") {
                 if (key == L"hotkey") hotkey = val;
@@ -634,49 +746,49 @@ struct AppConfig {
                 else if (key == L"anim_selection") anim_selection = parseBool(val);
                 else if (key == L"anim_scroll") anim_scroll = parseBool(val);
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
-            } else if (section == L"Groq" || section == L"AI") {
-                if ((key == L"api_key_enc" && section == L"Groq") || key == L"groq_api_key_enc") {
-                    std::wstring dec = decryptSecret(val);
-                    if (!dec.empty()) groq_api_key = std::move(dec);
-                } else if ((key == L"model" && section == L"Groq") || key == L"groq_model") {
-                    if (!val.empty()) groq_model = val;
-                } else if (key == L"thinking_level" && !val.empty()) {
-                    groq_thinking_level = val;
-                } else if (key == L"show_thinking") {
-                    groq_show_thinking = parseBool(val);
-                } else if (key == L"auto_failover") {
-                    groq_auto_failover = parseBool(val);
-                } else if (key.rfind(L"fetched", 0) == 0 && !val.empty()) {
-                    groq_fetched_models.push_back(val);
-                } else if (key.rfind(L"custom", 0) == 0 && !val.empty()) {
-                    groq_custom_models.push_back(val);
-                } else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
+            } else if (section == L"AI") {
+                if (key == L"active_provider") ai_provider = clampProvider(_wtoi(val.c_str()));
+                else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
+                else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
+                else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
+                else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
                 else if (key == L"chat_max_height_pct") chat_max_height_pct = std::clamp(_wtoi(val.c_str()), 35, 80);
                 else if (key == L"chat_line_spacing") chat_line_spacing = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_code_style") chat_code_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
-            } else if (lowerCopyW(section) == L"aiprovider:groq") {
-                // Seamless one-time migration from earlier multi-provider config.ini
-                if (key == L"api_key_enc" && groq_api_key.empty()) {
+                else if (key == L"groq_api_key_enc") {
                     std::wstring dec = decryptSecret(val);
                     if (!dec.empty()) groq_api_key = std::move(dec);
-                } else if (key == L"active_model" && !val.empty()) {
-                    groq_model = val;
-                } else if (key.rfind(L"fetched", 0) == 0 && !val.empty()) {
-                    groq_fetched_models.push_back(val);
-                } else if (key.rfind(L"custom", 0) == 0 && !val.empty()) {
-                    groq_custom_models.push_back(val);
-                }
+                } else if (key == L"groq_model" && !val.empty()) groq_model = val;
+            } else if (section == L"Groq") {
+                loadProviderKV(AI_PROVIDER_GROQ);
+                if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
+                else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
+                else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
+                else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
+                else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
+                else if (key == L"chat_show_model") chat_show_model = parseBool(val);
+                else if (key == L"chat_max_height_pct") chat_max_height_pct = std::clamp(_wtoi(val.c_str()), 35, 80);
+                else if (key == L"chat_line_spacing") chat_line_spacing = std::clamp(_wtoi(val.c_str()), 0, 2);
+                else if (key == L"chat_code_style") chat_code_style = std::clamp(_wtoi(val.c_str()), 0, 1);
+                else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
+            } else if (section == L"Nvidia" || secLow == L"aiprovider:nvidia") {
+                loadProviderKV(AI_PROVIDER_NVIDIA);
+            } else if (section == L"Gemini" || secLow == L"aiprovider:gemini") {
+                loadProviderKV(AI_PROVIDER_GEMINI);
+            } else if (secLow == L"aiprovider:groq") {
+                loadProviderKV(AI_PROVIDER_GROQ);
             } else if (section == L"GroqDisabledModels") {
-                if (!val.empty()) groq_disabled_models.insert(lowerCopyW(val));
-            } else if (section == L"DisabledModels") {
+                if (!val.empty()) ai_disabled_models.insert(L"groq|" + lowerCopyW(val));
+            } else if (section == L"AiDisabledModels" || section == L"DisabledModels") {
                 std::wstring lowV = lowerCopyW(val);
-                if (lowV.rfind(L"groq|", 0) == 0 && lowV.size() > 5) {
-                    groq_disabled_models.insert(lowV.substr(5));
+                if (lowV.find(L'|') != std::wstring::npos) {
+                    ai_disabled_models.insert(lowV);
+                } else if (!lowV.empty()) {
+                    ai_disabled_models.insert(L"groq|" + lowV);
                 }
-
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
@@ -762,7 +874,9 @@ struct AppConfig {
         }
 
         if (!sawDockSection) setDefaultDock();
-        if (groq_api_key.empty()) groq_fetched_models.clear();
+        if (!hasProviderKey(AI_PROVIDER_GROQ)) groq_fetched_models.clear();
+        if (!hasProviderKey(AI_PROVIDER_NVIDIA)) nvidia_fetched_models.clear();
+        if (!hasProviderKey(AI_PROVIDER_GEMINI)) gemini_fetched_models.clear();
     }
 
     void save() const {
@@ -788,19 +902,11 @@ struct AppConfig {
         f << "anim_scroll=" << bStr(anim_scroll) << "\n";
         f << "max_results=" << max_results << "\n\n";
 
-        f << "[Groq]\n";
-        if (!groq_api_key.empty())
-            f << "api_key_enc=" << toUtf8(encryptSecret(groq_api_key)) << "\n";
-        f << "model=" << toUtf8(groq_model) << "\n";
-        f << "thinking_level=" << toUtf8(groq_thinking_level) << "\n";
-        f << "show_thinking=" << bStr(groq_show_thinking) << "\n";
-        f << "auto_failover=" << bStr(groq_auto_failover) << "\n";
-        if (!groq_api_key.empty()) {
-            for (size_t i = 0; i < groq_fetched_models.size(); ++i)
-                f << "fetched" << i << "=" << toUtf8(groq_fetched_models[i]) << "\n";
-        }
-        for (size_t i = 0; i < groq_custom_models.size(); ++i)
-            f << "custom" << i << "=" << toUtf8(groq_custom_models[i]) << "\n";
+        f << "[AI]\n";
+        f << "active_provider=" << clampProvider(ai_provider) << "\n";
+        f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
+        f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
+        f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -809,10 +915,27 @@ struct AppConfig {
         f << "chat_code_style=" << chat_code_style << "\n";
         f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n\n";
 
-        if (!groq_disabled_models.empty()) {
-            f << "[GroqDisabledModels]\n";
+        auto writeProviderSec = [&](const char* secName, int p) {
+            f << "[" << secName << "]\n";
+            const auto& k = providerApiKey(p);
+            if (!k.empty()) f << "api_key_enc=" << toUtf8(encryptSecret(k)) << "\n";
+            f << "model=" << toUtf8(providerModel(p)) << "\n";
+            if (!k.empty()) {
+                const auto& fm = providerFetched(p);
+                for (size_t i = 0; i < fm.size(); ++i) f << "fetched" << i << "=" << toUtf8(fm[i]) << "\n";
+            }
+            const auto& cm = providerCustom(p);
+            for (size_t i = 0; i < cm.size(); ++i) f << "custom" << i << "=" << toUtf8(cm[i]) << "\n";
+            f << "\n";
+        };
+        writeProviderSec("Groq",   AI_PROVIDER_GROQ);
+        writeProviderSec("Nvidia", AI_PROVIDER_NVIDIA);
+        writeProviderSec("Gemini", AI_PROVIDER_GEMINI);
+
+        if (!ai_disabled_models.empty()) {
+            f << "[AiDisabledModels]\n";
             int dIdx = 1;
-            for (const auto& dm : groq_disabled_models)
+            for (const auto& dm : ai_disabled_models)
                 f << "item" << dIdx++ << "=" << toUtf8(dm) << "\n";
             f << "\n";
         }
@@ -919,63 +1042,169 @@ struct AppConfig {
     }
 };
 
-// ==================== GROQ-ONLY MODEL CAPABILITIES & REGISTRY (DEC 2026) ====================
-namespace GroqModels {
+// ==================== UNIFIED MULTI-PROVIDER CAPABILITIES & REGISTRY (DEC 2026) ====================
+namespace AiModels {
 
-    inline constexpr const wchar_t* kHost = L"api.groq.com";
-    inline constexpr const wchar_t* kBaseUrl = L"https://api.groq.com/openai/v1";
-    inline constexpr const wchar_t* kModelsPath = L"/openai/v1/models";
-    inline constexpr const wchar_t* kChatPath = L"/openai/v1/chat/completions";
+    struct ProviderInfo {
+        int id;
+        const wchar_t* display_name;
+        const wchar_t* chip_label;
+        const wchar_t* short_tag;
+        const wchar_t* host;
+        const wchar_t* base_url;
+        const wchar_t* models_path;
+        const wchar_t* chat_path;
+        const wchar_t* key_site;
+        const wchar_t* key_prefix_hint;
+        COLORREF color;
+    };
+
+    inline const ProviderInfo& providerInfo(int p) {
+        static const ProviderInfo kInfos[AI_PROVIDER_COUNT] = {
+            {
+                AI_PROVIDER_GROQ,
+                L"Groq",
+                L"Groq",
+                L"Groq",
+                L"api.groq.com",
+                L"https://api.groq.com/openai/v1",
+                L"/openai/v1/models",
+                L"/openai/v1/chat/completions",
+                L"console.groq.com",
+                L"gsk_...",
+                RGB(245, 80, 54)
+            },
+            {
+                AI_PROVIDER_NVIDIA,
+                L"NVIDIA NIM",
+                L"NVIDIA",
+                L"NV",
+                L"integrate.api.nvidia.com",
+                L"https://integrate.api.nvidia.com/v1",
+                L"/v1/models",
+                L"/v1/chat/completions",
+                L"build.nvidia.com",
+                L"nvapi-...",
+                RGB(118, 185, 0)
+            },
+            {
+                AI_PROVIDER_GEMINI,
+                L"Google Gemini",
+                L"Gemini",
+                L"Gem",
+                L"generativelanguage.googleapis.com",
+                L"https://generativelanguage.googleapis.com/v1beta/openai",
+                L"/v1beta/openai/models",
+                L"/v1beta/openai/chat/completions",
+                L"aistudio.google.com",
+                L"AIza...",
+                RGB(96, 165, 250)
+            }
+        };
+        return kInfos[AppConfig::clampProvider(p)];
+    }
 
     inline std::wstring lowerCopy(std::wstring s) {
         return AppConfig::lowerCopyW(std::move(s));
     }
 
-    // Current self-serve Groq models (used immediately before live /models discovery completes)
-    inline const std::vector<std::wstring>& defaultCatalog() {
-        static const std::vector<std::wstring> list = {
+    inline std::string normalizeModelId(int provider, std::string id) {
+        if (provider == AI_PROVIDER_GEMINI && id.rfind("models/", 0) == 0 && id.size() > 7) {
+            id.erase(0, 7);
+        }
+        return id;
+    }
+
+    inline const std::vector<std::wstring>& defaultCatalog(int provider) {
+        static const std::vector<std::wstring> kGroq = {
             L"openai/gpt-oss-120b",
             L"openai/gpt-oss-20b",
             L"qwen/qwen3.8-27b"
         };
-        return list;
+        static const std::vector<std::wstring> kNvidia = {
+            L"nvidia/nemotron-3-ultra-550b-a55b",
+            L"nvidia/nemotron-3.5-super-vl-120b-a12b",
+            L"nvidia/nemotron-3.5-lightning-30b-a3b",
+            L"deepseek-ai/deepseek-v4.1-flash"
+        };
+        static const std::vector<std::wstring> kGemini = {
+            L"gemini-helium",
+            L"gemini-4-hydrogen",
+            L"gemini-3.8-flash",
+            L"gemini-3.5-flash-lite"
+        };
+        if (provider == AI_PROVIDER_NVIDIA) return kNvidia;
+        if (provider == AI_PROVIDER_GEMINI) return kGemini;
+        return kGroq;
     }
 
-    inline bool isExcludedNonChatModel(const std::string& lowId) {
-        static const char* kExcluded[] = {
+    inline bool isExcludedNonChatModel(int provider, const std::string& lowId) {
+        static const char* kCommonExcl[] = {
             "whisper", "orpheus", "guard", "safeguard", "tts", "playai",
             "embed", "rerank", "moderation", "audio", "speech", "compound",
-            "transcribe", "diffusion", "flux", "imagen"
+            "transcribe", "diffusion", "flux", "imagen", "reward", "retriever",
+            "parse", "ocr", "bge-", "e5-", "clip", "sdxl", "canary", "parakeet",
+            "riva", "nemoretriever", "deplot", "kosmos", "paligemma-embed"
         };
-        for (const char* ex : kExcluded) {
+        for (const char* ex : kCommonExcl) {
             if (lowId.find(ex) != std::string::npos) return true;
+        }
+        if (provider == AI_PROVIDER_GEMINI) {
+            static const char* kGemExcl[] = {
+                "veo", "lyria", "live", "robotics", "deep-research", "antigravity",
+                "decision", "nano-banana", "flash-image", "pro-image", "computer-use",
+                "aqa", "genie", "learnlm", "bison", "gecko"
+            };
+            for (const char* ex : kGemExcl) {
+                if (lowId.find(ex) != std::string::npos) return true;
+            }
         }
         return false;
     }
 
-    inline bool isVisionModel(const std::wstring& model) {
+    inline bool isVisionModel(int provider, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
+        if (provider == AI_PROVIDER_GEMINI) {
+            return (low.find(L"gemini") != std::wstring::npos);
+        }
         if (low.find(L"gpt-oss") != std::wstring::npos) return false;
-        return (low.find(L"qwen3.8") != std::wstring::npos ||
-                low.find(L"muse-spark") != std::wstring::npos ||
+        if (provider == AI_PROVIDER_GROQ) {
+            return (low.find(L"qwen3.8") != std::wstring::npos ||
+                    low.find(L"muse-spark") != std::wstring::npos ||
+                    low.find(L"-vl") != std::wstring::npos ||
+                    low.find(L"vl-") != std::wstring::npos ||
+                    low.find(L"vision") != std::wstring::npos ||
+                    low.find(L"multimodal") != std::wstring::npos ||
+                    low.find(L"llama-4") != std::wstring::npos);
+        }
+        // NVIDIA NIM
+        return (low.find(L"super-vl") != std::wstring::npos ||
                 low.find(L"-vl") != std::wstring::npos ||
                 low.find(L"vl-") != std::wstring::npos ||
                 low.find(L"vision") != std::wstring::npos ||
+                low.find(L"omni") != std::wstring::npos ||
                 low.find(L"multimodal") != std::wstring::npos ||
-                low.find(L"llama-4") != std::wstring::npos);
+                low.find(L"pixtral") != std::wstring::npos ||
+                low.find(L"gemma-3") != std::wstring::npos ||
+                low.find(L"kimi-k3") != std::wstring::npos ||
+                low.find(L"kimi-k2.6") != std::wstring::npos);
     }
 
-    // Official Groq vision image count cap per request (qwen/qwen3.8-27b = 3, muse-spark-open = 5)
-    inline size_t maxImagesForModel(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        if (low.find(L"muse-spark") != std::wstring::npos) return 5;
+    inline size_t maxImagesForModel(int provider, const std::wstring& model) {
+        if (provider == AI_PROVIDER_GROQ && lowerCopy(model).find(L"muse-spark") != std::wstring::npos) return 5;
         return 3;
     }
 
-    inline bool isReasoningModel(const std::wstring& model) {
+    inline bool isReasoningModel(int provider, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
+        if (provider == AI_PROVIDER_GEMINI) {
+            return (low.find(L"gemini-4") != std::wstring::npos ||
+                    low.find(L"gemini-helium") != std::wstring::npos ||
+                    low.find(L"gemini-3") != std::wstring::npos ||
+                    low.find(L"gemini-2.5") != std::wstring::npos);
+        }
         return (low.find(L"gpt-oss") != std::wstring::npos ||
                 low.find(L"qwen3") != std::wstring::npos ||
                 low.find(L"muse-spark") != std::wstring::npos ||
@@ -985,35 +1214,69 @@ namespace GroqModels {
                 low.find(L"reasoning") != std::wstring::npos);
     }
 
-    // Exact official Groq reasoning_effort options per model (https://console.groq.com/docs/reasoning)
-    inline std::vector<std::wstring> validThinkingLevels(const std::wstring& model) {
-        if (model.empty() || !isReasoningModel(model)) return {};
+    // Exact Dec 2026 valid reasoning_effort values per provider + model
+    inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
+        if (model.empty()) return {};
         std::wstring low = lowerCopy(model);
+
+        if (provider == AI_PROVIDER_NVIDIA) {
+            // NVIDIA NIM hosted models frequently ignore or reject reasoning_effort; omit for max reliability
+            return {};
+        }
+
+        if (provider == AI_PROVIDER_GEMINI) {
+            if (low.find(L"gemini-helium") != std::wstring::npos ||
+                low.find(L"gemini-4-helium") != std::wstring::npos) {
+                return { L"minimal", L"low", L"medium", L"high", L"xhigh" };
+            }
+            if (low.find(L"gemini-4-hydrogen") != std::wstring::npos ||
+                low.find(L"gemini-4-neon") != std::wstring::npos) {
+                return { L"low", L"medium", L"high", L"xhigh" }; // rejects none & minimal!
+            }
+            if (low.find(L"gemini-4") != std::wstring::npos) {
+                return { L"low", L"medium", L"high" }; // carbon/argon reject none & minimal!
+            }
+            if (low.find(L"gemini-3") != std::wstring::npos) {
+                return { L"minimal", L"low", L"medium", L"high" }; // cannot disable
+            }
+            if (low.find(L"gemini-2.5") != std::wstring::npos) {
+                return { L"none", L"low", L"medium", L"high" };
+            }
+            return {};
+        }
+
+        // Groq
+        if (!isReasoningModel(provider, model)) return {};
         if (low.find(L"gpt-oss") != std::wstring::npos) {
-            return { L"low", L"medium", L"high" }; // GPT-OSS cannot disable reasoning
+            return { L"low", L"medium", L"high" };
         }
         if (low.find(L"qwen3.8") != std::wstring::npos) {
             return { L"none", L"low", L"medium", L"high" };
         }
         if (low.find(L"muse-spark") != std::wstring::npos) {
-            return { L"low", L"medium", L"high", L"xhigh" }; // Muse Spark always reasons & supports xhigh
+            return { L"low", L"medium", L"high", L"xhigh" };
         }
         return { L"none", L"low", L"medium", L"high" };
     }
 
-    inline std::wstring clampThinkingLevel(const std::wstring& model, const std::wstring& requested) {
-        auto valid = validThinkingLevels(model);
+    inline std::wstring clampThinkingLevel(int provider, const std::wstring& model, const std::wstring& requested) {
+        auto valid = validThinkingLevels(provider, model);
         if (valid.empty()) return L"off";
         std::wstring req = lowerCopy(AppConfig::trim(requested));
-        if (req == L"minimal") req = L"none";
         if (req.empty()) req = valid.front();
 
         for (const auto& v : valid) {
             if (v == req) return v;
         }
-        if (req == L"none") return valid.front();
-        if (req == L"xhigh" || req == L"max") return valid.back();
-        if (req == L"high") return valid.back();
+        if (req == L"none") {
+            for (const auto& v : valid) if (v == L"minimal") return v;
+            return valid.front();
+        }
+        if (req == L"minimal") {
+            for (const auto& v : valid) if (v == L"none") return v;
+            return valid.front();
+        }
+        if (req == L"xhigh" || req == L"max" || req == L"high") return valid.back();
         if (req == L"medium") {
             for (const auto& v : valid) if (v == L"high") return v;
             return valid.front();
@@ -1023,7 +1286,8 @@ namespace GroqModels {
 
     inline std::wstring shortThinkingTag(const std::wstring& lvl) {
         std::wstring l = lowerCopy(lvl);
-        if (l == L"none" || l == L"minimal") return L"off";
+        if (l == L"none") return L"off";
+        if (l == L"minimal") return L"min";
         if (l == L"low") return L"low";
         if (l == L"medium") return L"med";
         if (l == L"high") return L"high";
@@ -1033,19 +1297,20 @@ namespace GroqModels {
 
     inline std::wstring friendlyThinkingLabel(const std::wstring& lvl) {
         std::wstring l = lowerCopy(lvl);
-        if (l == L"none" || l == L"minimal") return L"Off (Instant)";
+        if (l == L"none") return L"Off (Instant)";
+        if (l == L"minimal") return L"Minimal (Fast)";
         if (l == L"low") return L"Low";
         if (l == L"medium") return L"Medium";
         if (l == L"high") return L"High";
         if (l == L"xhigh") return L"XHigh";
-        return L"Off";
+        return L"Auto";
     }
 
     inline std::wstring shortModelName(const std::wstring& model) {
-        if (model.empty()) return L"Groq";
+        if (model.empty()) return L"AI";
         size_t slash = model.find(L'/');
         std::wstring base = (slash != std::wstring::npos && slash + 1 < model.size()) ? model.substr(slash + 1) : model;
-        if (base.size() > 24) {
+        if (base.size() > 26) {
             size_t instPos = base.rfind(L"-instruct");
             if (instPos != std::wstring::npos && instPos + 9 == base.size()) {
                 base = base.substr(0, instPos);
@@ -1054,19 +1319,23 @@ namespace GroqModels {
         return base;
     }
 
-    inline std::wstring formatModelPillLabel(const std::wstring& model, const std::wstring& requestedLevel) {
-        if (model.empty()) return L"Add Groq Key";
+    inline std::wstring formatModelPillLabel(int provider, const std::wstring& model, const std::wstring& requestedLevel) {
+        if (model.empty()) return L"Add API Key";
         std::wstring name = shortModelName(model);
         if (name.size() > 24) name = name.substr(0, 22) + L"..";
-        std::wstring eff = clampThinkingLevel(model, requestedLevel);
+        std::wstring eff = clampThinkingLevel(provider, model, requestedLevel);
         return (eff == L"off") ? name : (name + L" \u00B7 " + shortThinkingTag(eff));
     }
 
-    // Thread-safe live model registry for Groq (/openai/v1/models)
+    struct ModelEntry {
+        int provider = 0;
+        std::wstring model;
+    };
+
     class Registry {
         std::mutex mtx_;
-        std::vector<std::wstring> models_;
-        bool loaded_ = false;
+        std::array<std::vector<std::wstring>, AI_PROVIDER_COUNT> models_;
+        std::array<bool, AI_PROVIDER_COUNT> loaded_{ false, false, false };
 
         static std::vector<std::wstring> dedup(const std::vector<std::wstring>& list) {
             std::vector<std::wstring> out;
@@ -1089,52 +1358,58 @@ namespace GroqModels {
 
         void loadFromConfig(const AppConfig& cfg) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (!cfg.hasGroqKey()) {
-                models_.clear();
-                loaded_ = false;
-            } else if (!cfg.groq_fetched_models.empty() && models_.empty()) {
-                models_ = dedup(cfg.groq_fetched_models);
-                loaded_ = !models_.empty();
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (!cfg.hasProviderKey(p)) {
+                    models_[p].clear();
+                    loaded_[p] = false;
+                } else if (!cfg.providerFetched(p).empty() && models_[p].empty()) {
+                    models_[p] = dedup(cfg.providerFetched(p));
+                    loaded_[p] = !models_[p].empty();
+                }
             }
         }
 
         void syncToConfig(AppConfig& cfg) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (!cfg.hasGroqKey()) {
-                cfg.groq_fetched_models.clear();
-                return;
-            }
-            if (!models_.empty()) {
-                cfg.groq_fetched_models = models_;
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (!cfg.hasProviderKey(p)) {
+                    cfg.providerFetched(p).clear();
+                } else if (!models_[p].empty()) {
+                    cfg.providerFetched(p) = models_[p];
+                }
             }
         }
 
-        void setModels(const std::vector<std::wstring>& list) {
+        void setModels(int p, const std::vector<std::wstring>& list) {
+            int cp = AppConfig::clampProvider(p);
             auto clean = dedup(list);
             std::lock_guard<std::mutex> lock(mtx_);
-            models_ = std::move(clean);
-            loaded_ = !models_.empty();
+            models_[cp] = std::move(clean);
+            loaded_[cp] = !models_[cp].empty();
         }
 
-        void clear() {
+        void clearProvider(int p) {
+            int cp = AppConfig::clampProvider(p);
             std::lock_guard<std::mutex> lock(mtx_);
-            models_.clear();
-            loaded_ = false;
+            models_[cp].clear();
+            loaded_[cp] = false;
         }
 
-        bool isLoaded() {
+        bool isLoaded(int p) {
+            int cp = AppConfig::clampProvider(p);
             std::lock_guard<std::mutex> lock(mtx_);
-            return loaded_;
+            return loaded_[cp];
         }
 
-        std::vector<std::wstring> getModels() {
+        std::vector<std::wstring> getModels(int p) {
+            int cp = AppConfig::clampProvider(p);
             std::lock_guard<std::mutex> lock(mtx_);
-            return models_;
+            return models_[cp];
         }
     };
 
-    // Combines user custom models + live fetched models (or default catalog before first fetch)
-    inline std::vector<std::wstring> getAllCatalogModels(const AppConfig& cfg) {
+    inline std::vector<std::wstring> getAllCatalogModels(int provider, const AppConfig& cfg) {
+        int p = AppConfig::clampProvider(provider);
         std::vector<std::wstring> out;
         auto pushUnique = [&](const std::wstring& raw) {
             std::wstring m = AppConfig::trim(raw);
@@ -1144,11 +1419,10 @@ namespace GroqModels {
             out.push_back(std::move(m));
         };
 
-        auto live = Registry::instance().getModels();
-        const auto& fetched = !live.empty() ? live : cfg.groq_fetched_models;
+        auto live = Registry::instance().getModels(p);
+        const auto& fetched = !live.empty() ? live : cfg.providerFetched(p);
 
-        // Keep recommended production models near the top when present
-        for (const auto& d : defaultCatalog()) {
+        for (const auto& d : defaultCatalog(p)) {
             if (fetched.empty()) {
                 pushUnique(d);
             } else {
@@ -1157,40 +1431,64 @@ namespace GroqModels {
                 }
             }
         }
-        for (const auto& m : cfg.groq_custom_models) pushUnique(m);
+        for (const auto& m : cfg.providerCustom(p)) pushUnique(m);
         for (const auto& m : fetched) pushUnique(m);
         return out;
     }
 
-    inline std::vector<std::wstring> getEnabledModels(const AppConfig& cfg) {
-        auto all = getAllCatalogModels(cfg);
+    inline std::vector<std::wstring> getEnabledModels(int provider, const AppConfig& cfg) {
+        int p = AppConfig::clampProvider(provider);
+        auto all = getAllCatalogModels(p, cfg);
         std::vector<std::wstring> out;
         for (const auto& m : all) {
-            if (!cfg.isGroqModelDisabled(m)) out.push_back(m);
+            if (!cfg.isModelDisabled(p, m)) out.push_back(m);
         }
         return out;
     }
 
-    inline std::vector<std::wstring> getEnabledVisionModels(const AppConfig& cfg) {
-        auto enabled = getEnabledModels(cfg);
-        std::vector<std::wstring> vis;
-        for (const auto& m : enabled) {
-            if (isVisionModel(m)) vis.push_back(m);
-        }
-        return vis;
-    }
-
-    inline void ensureActiveModelValid(AppConfig& cfg) {
-        auto enabled = getEnabledModels(cfg);
-        if (enabled.empty()) return;
-        std::wstring curLow = lowerCopy(AppConfig::trim(cfg.groq_model));
-        for (const auto& m : enabled) {
-            if (lowerCopy(m) == curLow) {
-                cfg.groq_model = m;
-                return;
+    inline std::vector<ModelEntry> getAllEnabledMixedModels(const AppConfig& cfg) {
+        std::vector<ModelEntry> out;
+        for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+            if (!cfg.hasProviderKey(p)) continue;
+            auto list = getEnabledModels(p, cfg);
+            for (const auto& m : list) {
+                out.push_back({ p, m });
             }
         }
-        cfg.groq_model = enabled.front();
+        return out;
     }
 
-} // namespace GroqModels
+    inline std::vector<ModelEntry> getAllEnabledVisionModels(const AppConfig& cfg) {
+        std::vector<ModelEntry> out;
+        for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+            if (!cfg.hasProviderKey(p)) continue;
+            for (const auto& m : getEnabledModels(p, cfg)) {
+                if (isVisionModel(p, m)) out.push_back({ p, m });
+            }
+        }
+        return out;
+    }
+
+    inline void ensureActiveSelectionValid(AppConfig& cfg) {
+        cfg.ai_provider = AppConfig::clampProvider(cfg.ai_provider);
+        if (!cfg.hasProviderKey(cfg.ai_provider)) {
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (cfg.hasProviderKey(p) && !getEnabledModels(p, cfg).empty()) {
+                    cfg.ai_provider = p;
+                    break;
+                }
+            }
+        }
+        for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+            auto enabled = getEnabledModels(p, cfg);
+            if (enabled.empty()) continue;
+            std::wstring curLow = lowerCopy(AppConfig::trim(cfg.providerModel(p)));
+            bool ok = false;
+            for (const auto& m : enabled) {
+                if (lowerCopy(m) == curLow) { cfg.setProviderModel(p, m); ok = true; break; }
+            }
+            if (!ok) cfg.setProviderModel(p, enabled.front());
+        }
+    }
+
+} // namespace AiModels

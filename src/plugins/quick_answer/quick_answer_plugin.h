@@ -24,12 +24,12 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kTurnMark  = 0x1E;
     static constexpr wchar_t kFieldMark = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
-    static constexpr size_t  kMaxPromptImages  = 3; // Exact Groq vision cap for qwen/qwen3.8-27b
+    static constexpr size_t  kMaxPromptImages  = 3;
 
     struct ChatTurn {
         bool is_user = true;
         std::wstring text;
-        std::vector<std::wstring> images; // Disk paths under <DataDir>/ai_images/
+        std::vector<std::wstring> images;
     };
 
     struct SavedSession {
@@ -37,6 +37,12 @@ class QuickAnswerPlugin : public IPlugin {
         int64_t updated_at = 0;
         std::wstring model;
         std::vector<ChatTurn> turns;
+    };
+
+    struct ModelTarget {
+        int provider = AI_PROVIDER_GROQ;
+        std::wstring model;
+        std::wstring api_key;
     };
 
     struct ActiveJob {
@@ -62,9 +68,13 @@ class QuickAnswerPlugin : public IPlugin {
     std::atomic<bool> bg_fetching_models_{ false };
     std::vector<SavedSession> saved_sessions_;
 
-    // Per-model cooldown & EMA TTFT (ms) for fast Groq failover
+    // Per-"provider|model" cooldown & EMA TTFT (ms) for fast cross-provider failover
     std::unordered_map<std::wstring, ULONGLONG> model_cooldown_until_;
     std::unordered_map<std::wstring, double> model_ttft_ema_ms_;
+
+    static std::wstring cooldownKey(int provider, const std::wstring& model) {
+        return AppConfig::providerKeyPrefix(provider) + L"|" + AiModels::lowerCopy(model);
+    }
 
     static std::filesystem::path getSessionsFilePath() {
         return std::filesystem::path(AppConfig::getDataDir()) / L"ai_sessions.dat";
@@ -306,10 +316,10 @@ class QuickAnswerPlugin : public IPlugin {
 
     static DWORD extractEmbeddedErrorStatus(const std::string& json) {
         std::string low = toLowerAscii(json);
-        if (low.find("rate_limit") != std::string::npos || low.find("\"code\":429") != std::string::npos) return 429;
+        if (low.find("rate_limit") != std::string::npos || low.find("resource_exhausted") != std::string::npos || low.find("\"code\":429") != std::string::npos) return 429;
         if (low.find("capacity") != std::string::npos || low.find("\"code\":498") != std::string::npos) return 498;
         if (low.find("too large") != std::string::npos || low.find("\"code\":413") != std::string::npos) return 413;
-        if (low.find("invalid_request") != std::string::npos || low.find("\"code\":400") != std::string::npos) return 400;
+        if (low.find("invalid_request") != std::string::npos || low.find("invalid_argument") != std::string::npos || low.find("\"code\":400") != std::string::npos) return 400;
         if (low.find("\"code\":401") != std::string::npos) return 401;
         if (low.find("\"code\":403") != std::string::npos) return 403;
         if (low.find("\"code\":404") != std::string::npos) return 404;
@@ -365,7 +375,7 @@ class QuickAnswerPlugin : public IPlugin {
         return "";
     }
 
-    static void extractGroqDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
+    static void extractOpenAiDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
         outContent.clear();
         outReasoning.clear();
 
@@ -417,14 +427,14 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::string composeGroqDisplayUtf8(const std::string& reasoning, const std::string& content,
-                                              bool showReasoning, bool fallbackReasoningIfEmpty = false) {
+    static std::string composeDisplayUtf8(const std::string& reasoning, const std::string& content,
+                                          bool showReasoning, bool fallbackReasoningIfEmpty = false) {
         std::string cleanContent = showReasoning ? content : stripThinkTags(content);
         if (!showReasoning) {
             if (!cleanContent.empty() || !fallbackReasoningIfEmpty || reasoning.empty()) {
                 return cleanContent;
             }
-            return "> *Thinking (reached token limit before final summary):*\n\n" + reasoning;
+            return "> *Thinking:*\n\n" + reasoning;
         }
         if (reasoning.empty()) return cleanContent;
         std::string out = "> *Thinking:* ";
@@ -444,22 +454,23 @@ class QuickAnswerPlugin : public IPlugin {
                 low.find("has been decommissioned") != std::string::npos ||
                 low.find("model_terms_required") != std::string::npos ||
                 low.find("does not exist") != std::string::npos ||
+                low.find("function '") != std::string::npos ||
+                low.find("not found for account") != std::string::npos ||
                 low.find("does not support chat completions") != std::string::npos);
     }
 
-    static bool isGroqFailoverStatus(DWORD status) {
-        // Includes Groq's custom 498 (Flex Tier Capacity Exceeded) per Dec 2026 Groq error docs
+    static bool isFailoverStatus(DWORD status) {
         return status == 429 || status == 498 || status == 500 || status == 502 ||
                status == 503 || status == 504 || status == 404 || status == 410;
     }
 
-    void markModelCooldownMs(const std::wstring& model, ULONGLONG durationMs) {
+    void markModelCooldownMs(int provider, const std::wstring& model, ULONGLONG durationMs) {
         if (durationMs == 0) return;
         std::lock_guard<std::mutex> lock(model_mtx_);
-        model_cooldown_until_[GroqModels::lowerCopy(model)] = GetTickCount64() + durationMs;
+        model_cooldown_until_[cooldownKey(provider, model)] = GetTickCount64() + durationMs;
     }
 
-    void markModelCooldown(const std::wstring& model, DWORD status, int retryAfterSec = 0) {
+    void markModelCooldown(int provider, const std::wstring& model, DWORD status, int retryAfterSec = 0) {
         ULONGLONG ms = 0;
         if (status == 429) {
             ms = (retryAfterSec > 0 && retryAfterSec <= 300) ? static_cast<ULONGLONG>(retryAfterSec) * 1000ULL : 45000ULL;
@@ -470,47 +481,48 @@ class QuickAnswerPlugin : public IPlugin {
         } else if (status == 404 || status == 410) {
             ms = 86400000ULL;
         }
-        markModelCooldownMs(model, ms);
+        markModelCooldownMs(provider, model, ms);
     }
 
-    bool isModelCoolingDown(const std::wstring& model) {
+    bool isModelCoolingDown(int provider, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_cooldown_until_.find(GroqModels::lowerCopy(model));
+        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
         return it != model_cooldown_until_.end() && GetTickCount64() < it->second;
     }
 
-    bool isModelBlockedForSession(const std::wstring& model) {
+    bool isModelBlockedForSession(int provider, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_cooldown_until_.find(GroqModels::lowerCopy(model));
+        auto it = model_cooldown_until_.find(cooldownKey(provider, model));
         if (it == model_cooldown_until_.end()) return false;
         ULONGLONG now = GetTickCount64();
         return it->second > now && (it->second - now) > 600000ULL;
     }
 
-    void recordModelTtft(const std::wstring& model, double ttftMs) {
+    void recordModelTtft(int provider, const std::wstring& model, double ttftMs) {
         if (ttftMs < 1.0) return;
         std::lock_guard<std::mutex> lock(model_mtx_);
-        std::wstring k = GroqModels::lowerCopy(model);
+        std::wstring k = cooldownKey(provider, model);
         auto it = model_ttft_ema_ms_.find(k);
         if (it == model_ttft_ema_ms_.end()) model_ttft_ema_ms_[k] = ttftMs;
         else it->second = it->second * 0.65 + ttftMs * 0.35;
     }
 
-    double getModelTtftMs(const std::wstring& model) {
+    double getModelTtftMs(int provider, const std::wstring& model) {
         std::lock_guard<std::mutex> lock(model_mtx_);
-        auto it = model_ttft_ema_ms_.find(GroqModels::lowerCopy(model));
+        auto it = model_ttft_ema_ms_.find(cooldownKey(provider, model));
         return (it == model_ttft_ema_ms_.end()) ? 1200.0 : it->second;
     }
 
-    static std::vector<std::wstring> fetchGroqModelsSync(const std::wstring& rawKey) {
+    static std::vector<std::wstring> fetchProviderModelsSync(int provider, const std::wstring& rawKey) {
         std::wstring key = HttpUtils::sanitizeApiKey(rawKey);
         if (key.empty()) return {};
 
+        const auto& pi = AiModels::providerInfo(provider);
         std::string resp;
         DWORD status = 0;
         std::wstring err;
         std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
-        if (!HttpUtils::httpsRequest(L"GET", GroqModels::kHost, GroqModels::kModelsPath, headers, "", 12, resp, status, err) ||
+        if (!HttpUtils::httpsRequest(L"GET", pi.host, pi.models_path, headers, "", 14, resp, status, err) ||
             status != 200) {
             return {};
         }
@@ -521,7 +533,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::vector<std::wstring> out;
         size_t pos = arrStart + 1;
-        while (pos < resp.size() && out.size() < 120) {
+        while (pos < resp.size() && out.size() < 200) {
             while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\n' || resp[pos] == '\r' || resp[pos] == '\t' || resp[pos] == ','))
                 pos++;
             if (pos >= resp.size() || resp[pos] == ']') break;
@@ -535,84 +547,122 @@ class QuickAnswerPlugin : public IPlugin {
             if (findTopLevelFieldPos(obj, "active", actPos) && obj.compare(actPos, 5, "false") == 0) {
                 continue;
             }
-            std::string id = extractTopLevelString(obj, "id");
+            std::string id = AiModels::normalizeModelId(provider, extractTopLevelString(obj, "id"));
             if (id.empty()) continue;
-            if (GroqModels::isExcludedNonChatModel(toLowerAscii(id))) continue;
+            if (AiModels::isExcludedNonChatModel(provider, toLowerAscii(id))) continue;
 
             std::wstring wId = AppConfig::fromUtf8(id);
             bool dup = false;
-            for (const auto& e : out) if (GroqModels::lowerCopy(e) == GroqModels::lowerCopy(wId)) { dup = true; break; }
+            for (const auto& e : out) if (AiModels::lowerCopy(e) == AiModels::lowerCopy(wId)) { dup = true; break; }
             if (!dup) out.push_back(std::move(wId));
         }
         return out;
     }
 
-    void prewarmGroq() const {
-        if (ctx_ && ctx_->config && ctx_->config->hasGroqKey()) {
-            HttpUtils::prewarmUrl(GroqModels::kBaseUrl);
+    void prewarmConfigured() const {
+        if (!ctx_ || !ctx_->config) return;
+        for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+            if (ctx_->config->hasProviderKey(p)) {
+                HttpUtils::prewarmUrl(AiModels::providerInfo(p).base_url);
+            }
         }
     }
 
     void triggerBackgroundModelDiscovery(bool forceRefresh = false) {
-        if (!ctx_ || !ctx_->config || !ctx_->config->hasGroqKey()) return;
-        if (!forceRefresh && GroqModels::Registry::instance().isLoaded()) return;
+        if (!ctx_ || !ctx_->config || !ctx_->config->hasAnyAiKey()) return;
+
+        bool needAny = false;
+        std::array<std::wstring, AI_PROVIDER_COUNT> keys;
+        for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+            if (ctx_->config->hasProviderKey(p) && (forceRefresh || !AiModels::Registry::instance().isLoaded(p))) {
+                keys[p] = ctx_->config->providerApiKey(p);
+                needAny = true;
+            }
+        }
+        if (!needAny) return;
 
         bool expected = false;
         if (!bg_fetching_models_.compare_exchange_strong(expected, true)) return;
 
-        std::wstring key = ctx_->config->groq_api_key;
-        std::thread([this, key]() {
-            auto list = fetchGroqModelsSync(key);
-            if (!list.empty()) {
-                GroqModels::Registry::instance().setModels(list);
-                if (ctx_ && ctx_->config) {
-                    GroqModels::Registry::instance().syncToConfig(*ctx_->config);
-                    GroqModels::ensureActiveModelValid(*ctx_->config);
-                    ctx_->config->save();
+        std::thread([this, keys]() {
+            bool anyUpdated = false;
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (keys[p].empty()) continue;
+                auto list = fetchProviderModelsSync(p, keys[p]);
+                if (!list.empty()) {
+                    AiModels::Registry::instance().setModels(p, list);
+                    anyUpdated = true;
                 }
+            }
+            if (anyUpdated && ctx_ && ctx_->config) {
+                AiModels::Registry::instance().syncToConfig(*ctx_->config);
+                AiModels::ensureActiveSelectionValid(*ctx_->config);
+                ctx_->config->save();
             }
             bg_fetching_models_.store(false, std::memory_order_relaxed);
         }).detach();
     }
 
-    std::vector<std::wstring> buildCandidateModels(const AppConfig& cfg, bool hasImages) {
-        std::vector<std::wstring> ordered;
-        auto pushUnique = [&](const std::wstring& m) {
-            if (m.empty() || cfg.isGroqModelDisabled(m)) return;
-            if (hasImages && !GroqModels::isVisionModel(m)) return;
-            std::wstring lm = GroqModels::lowerCopy(m);
-            for (const auto& ex : ordered) if (GroqModels::lowerCopy(ex) == lm) return;
-            ordered.push_back(m);
+    std::vector<ModelTarget> buildCandidateTargets(const AppConfig& cfg, bool hasImages) {
+        std::vector<ModelTarget> ordered;
+        auto pushUnique = [&](int p, const std::wstring& m) {
+            if (!cfg.hasProviderKey(p) || m.empty() || cfg.isModelDisabled(p, m)) return;
+            if (hasImages && !AiModels::isVisionModel(p, m)) return;
+            std::wstring key = cooldownKey(p, m);
+            for (const auto& ex : ordered) {
+                if (cooldownKey(ex.provider, ex.model) == key) return;
+            }
+            ordered.push_back({ p, m, HttpUtils::sanitizeApiKey(cfg.providerApiKey(p)) });
         };
 
-        // 1. User's active model first (if compatible with images)
-        pushUnique(cfg.groq_model);
+        int activeP = AppConfig::clampProvider(cfg.ai_provider);
+        // 1. User's active provider + active model first
+        pushUnique(activeP, cfg.providerModel(activeP));
 
-        // 2. Remaining enabled Groq models when failover is on (or auto-routing images to qwen/qwen3.8-27b!)
-        if (cfg.groq_auto_failover || (hasImages && ordered.empty())) {
-            for (const auto& m : GroqModels::getEnabledModels(cfg)) {
-                pushUnique(m);
+        // 2. Remaining enabled models on the active provider
+        if (cfg.ai_auto_failover || (hasImages && ordered.empty())) {
+            for (const auto& m : AiModels::getEnabledModels(activeP, cfg)) {
+                pushUnique(activeP, m);
             }
         }
 
-        // If user attached an image and qwen/qwen3.8-27b wasn't in fetched list yet, still include it unless explicitly disabled
-        if (hasImages && ordered.empty() && !cfg.isGroqModelDisabled(L"qwen/qwen3.8-27b")) {
-            ordered.push_back(L"qwen/qwen3.8-27b");
+        // 3. Enabled models across all other configured providers (seamless cross-provider failover & vision auto-routing!)
+        if (cfg.ai_auto_failover || (hasImages && ordered.empty())) {
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (p == activeP || !cfg.hasProviderKey(p)) continue;
+                pushUnique(p, cfg.providerModel(p));
+                for (const auto& m : AiModels::getEnabledModels(p, cfg)) {
+                    pushUnique(p, m);
+                }
+            }
         }
 
-        std::vector<std::wstring> healthy;
-        std::vector<std::wstring> cooling;
+        // Ensure vision fallback model is considered if user attached image on Groq without fetched list yet
+        if (hasImages && ordered.empty()) {
+            if (cfg.hasProviderKey(AI_PROVIDER_GROQ) && !cfg.isModelDisabled(AI_PROVIDER_GROQ, L"qwen/qwen3.8-27b"))
+                ordered.push_back({ AI_PROVIDER_GROQ, L"qwen/qwen3.8-27b", HttpUtils::sanitizeApiKey(cfg.groq_api_key) });
+            else if (cfg.hasProviderKey(AI_PROVIDER_GEMINI) && !cfg.isModelDisabled(AI_PROVIDER_GEMINI, L"gemini-helium"))
+                ordered.push_back({ AI_PROVIDER_GEMINI, L"gemini-helium", HttpUtils::sanitizeApiKey(cfg.gemini_api_key) });
+            else if (cfg.hasProviderKey(AI_PROVIDER_NVIDIA) && !cfg.isModelDisabled(AI_PROVIDER_NVIDIA, L"nvidia/nemotron-3.5-super-vl-120b-a12b"))
+                ordered.push_back({ AI_PROVIDER_NVIDIA, L"nvidia/nemotron-3.5-super-vl-120b-a12b", HttpUtils::sanitizeApiKey(cfg.nvidia_api_key) });
+        }
+
+        std::vector<ModelTarget> healthy;
+        std::vector<ModelTarget> cooling;
         for (size_t i = 0; i < ordered.size(); ++i) {
-            const auto& m = ordered[i];
-            if (i > 0 && isModelBlockedForSession(m)) continue;
-            if (isModelCoolingDown(m)) cooling.push_back(m);
-            else healthy.push_back(m);
+            const auto& t = ordered[i];
+            if (i > 0 && isModelBlockedForSession(t.provider, t.model)) continue;
+            if (isModelCoolingDown(t.provider, t.model)) cooling.push_back(t);
+            else healthy.push_back(t);
         }
 
-        // Keep user's preferred model at index 0; sort healthy backups by fastest observed TTFT
         if (healthy.size() > 2) {
-            std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const std::wstring& a, const std::wstring& b) {
-                return getModelTtftMs(a) < getModelTtftMs(b);
+            std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const ModelTarget& a, const ModelTarget& b) {
+                // Prefer active provider backups slightly ahead of cross-provider, then fastest observed TTFT
+                bool aSame = (a.provider == activeP);
+                bool bSame = (b.provider == activeP);
+                if (aSame != bSame) return aSame;
+                return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
             });
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
@@ -620,7 +670,7 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static std::string mimeFromPath(const std::wstring& path) {
-        std::wstring low = GroqModels::lowerCopy(path);
+        std::wstring low = AiModels::lowerCopy(path);
         if (low.size() > 4 && low.substr(low.size() - 4) == L".png") return "image/png";
         if (low.size() > 5 && low.substr(low.size() - 5) == L".webp") return "image/webp";
         return "image/jpeg";
@@ -853,7 +903,7 @@ class QuickAnswerPlugin : public IPlugin {
         saveSessionsLocked();
     }
 
-    void appendChatHistoryTxt(const std::wstring& model, const std::wstring& promptText,
+    void appendChatHistoryTxt(int provider, const std::wstring& model, const std::wstring& promptText,
                               size_t userImgCount, const std::string& answerUtf8) {
         std::lock_guard<std::mutex> lock(history_mtx_);
 
@@ -875,8 +925,9 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring quote, question;
         parseIncomingPayload(promptText, dummyImgs, quote, question);
 
+        const auto& pi = AiModels::providerInfo(provider);
         f << "============================================================\r\n";
-        f << "[" << timeBuf << "] Groq Model: " << AppConfig::toUtf8(model) << "\r\n";
+        f << "[" << timeBuf << "] " << AppConfig::toUtf8(pi.display_name) << " Model: " << AppConfig::toUtf8(model) << "\r\n";
         if (userImgCount > 0) f << "Attached Images: " << userImgCount << "\r\n";
         if (!quote.empty())   f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
         f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
@@ -917,11 +968,12 @@ class QuickAnswerPlugin : public IPlugin {
             turns_ = found.turns;
         }
 
-        std::wstring activeModel = (ctx_->config && !ctx_->config->groq_model.empty()) ? ctx_->config->groq_model : found.model;
-        std::wstring activeThink = ctx_->config ? ctx_->config->groq_thinking_level : L"low";
+        int ap = ctx_->config ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
+        std::wstring activeModel = (ctx_->config && !ctx_->config->providerModel(ap).empty()) ? ctx_->config->providerModel(ap) : found.model;
+        std::wstring activeThink = ctx_->config ? ctx_->config->ai_thinking_level : L"low";
 
         ctx_->show_answer_card(
-            GroqModels::formatModelPillLabel(activeModel, activeThink),
+            AiModels::formatModelPillLabel(ap, activeModel, activeThink),
             formatTranscript(found.turns)
         );
     }
@@ -949,53 +1001,62 @@ class QuickAnswerPlugin : public IPlugin {
         if (ctx_ && ctx_->refresh_results) ctx_->refresh_results();
     }
 
-    // ==================== EXACT OFFICIAL GROQ CHAT COMPLETIONS JSON BUILDER ====================
-    static std::string buildGroqRequestJson(const std::vector<ChatTurn>& list,
-                                            const std::wstring& model,
-                                            const std::wstring& requestedThinkingLevel,
-                                            bool showReasoning,
-                                            bool minimalPayload = false,
-                                            bool compactHistory = false,
-                                            bool useStream = true,
-                                            const std::unordered_map<std::wstring, std::string>* imgB64Cache = nullptr) {
-        const std::wstring lowModel = GroqModels::lowerCopy(model);
-        const std::wstring effThink = GroqModels::clampThinkingLevel(model, requestedThinkingLevel);
-        const bool isReasoner = GroqModels::isReasoningModel(model);
-        const bool visionOk = GroqModels::isVisionModel(model);
+    // ==================== PER-PROVIDER CHAT COMPLETIONS JSON BUILDER (NO MAX TOKEN LIMIT!) ====================
+    static std::string buildProviderRequestJson(const std::vector<ChatTurn>& list,
+                                                int provider,
+                                                const std::wstring& model,
+                                                const std::wstring& requestedThinkingLevel,
+                                                bool showReasoning,
+                                                bool minimalPayload = false,
+                                                bool compactHistory = false,
+                                                bool useStream = true,
+                                                const std::unordered_map<std::wstring, std::string>* imgB64Cache = nullptr) {
+        const std::wstring lowModel = AiModels::lowerCopy(model);
+        const std::wstring effThink = AiModels::clampThinkingLevel(provider, model, requestedThinkingLevel);
+        const bool visionOk = AiModels::isVisionModel(provider, model);
 
         std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                            "\",\"stream\":" + (useStream ? "true" : "false");
 
-        // Exact official Groq reasoning parameters (include_reasoning & reasoning_format are mutually exclusive!)
-        if (!minimalPayload && isReasoner && effThink != L"off") {
-            if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
-                lowModel.find(L"muse-spark") != std::wstring::npos) {
-                body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
-            } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
-                if (effThink == L"none") {
-                    body += ",\"reasoning_effort\":\"none\"";
+        // Exact provider-specific reasoning fields (NO max_tokens / max_completion_tokens anywhere!)
+        if (!minimalPayload && effThink != L"off") {
+            if (provider == AI_PROVIDER_GROQ) {
+                // Groq: include_reasoning and reasoning_format are mutually exclusive!
+                if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
+                    lowModel.find(L"muse-spark") != std::wstring::npos) {
+                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                    body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
+                } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
+                    if (effThink == L"none") {
+                        body += ",\"reasoning_effort\":\"none\"";
+                    } else {
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                        body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
+                    }
                 } else {
                     body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
                 }
-            } else {
+            } else if (provider == AI_PROVIDER_GEMINI) {
+                // Google Gemini OpenAI compat (Dec 2026): ONLY reasoning_effort (no include_reasoning / reasoning_format!)
+                // AiModels::clampThinkingLevel already prevents sending "none"/"minimal" to Gemini 4 Hydrogen/Carbon/Neon!
                 body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
             }
+            // NVIDIA NIM: intentionally omits reasoning_effort & Groq flags for maximum compatibility across hosted NIMs
         }
 
         body += ",\"messages\":[";
         const std::string sysPrompt =
-            "Direct, accurate, well-structured answers. Use clean Markdown (headings, bold, lists, tables, fenced code blocks). For math/chemistry always use $...$ for inline and $$...$$ for display blocks (never \\(...\\) or \\[...\\]). Use standard ASCII hyphens and punctuation only; no filler.";
+            "Direct, accurate, well-structured answers. Use clean Markdown (headings, bold, lists, tables, fenced code blocks). "
+            "For math/chemistry always use $...$ for inline and $$...$$ for display blocks (never \\(...\\) or \\[...\\], and never \\bigl/\\bigr). "
+            "Use standard ASCII hyphens and punctuation only; no filler.";
         body += "{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
-        // Trim trailing assistant turns (prevents HTTP 400 assistant-prefill issues)
+        // Trim trailing assistant turns (prevents HTTP 400 assistant-prefill errors)
         size_t endIdx = list.size();
         while (endIdx > 0 && !list[endIdx - 1].is_user) endIdx--;
 
         size_t startIdx = endIdx;
         if (compactHistory && endIdx > 0) {
-            // 413 recovery mode: send only the latest user turn so request fits comfortably under Groq's size limit
             startIdx = endIdx - 1;
         } else {
             size_t budgetChars = 0;
@@ -1011,7 +1072,6 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        // Attach images ONLY for the single most recent user turn with images (within last 3 turns)
         size_t activeImgTurnIdx = std::wstring::npos;
         size_t imgLookbackStart = (endIdx > 3) ? (endIdx - 3) : startIdx;
         if (imgLookbackStart < startIdx) imgLookbackStart = startIdx;
@@ -1023,8 +1083,8 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        const size_t maxImgs = GroqModels::maxImagesForModel(model);
-        const size_t maxTotalB64Bytes = compactHistory ? (1400u * 1024u) : (3100u * 1024u); // Safely under Groq's 4MB base64 limit
+        const size_t maxImgs = AiModels::maxImagesForModel(provider, model);
+        const size_t maxTotalB64Bytes = compactHistory ? (1400u * 1024u) : (3100u * 1024u);
 
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& t = list[i];
@@ -1064,15 +1124,15 @@ class QuickAnswerPlugin : public IPlugin {
         return body;
     }
 
-    // ==================== MAIN BULLETPROOF GROQ STREAMING ENGINE ====================
-    void fetchGroqAnswer(const std::wstring& rawPayload, bool retryExistingLastTurn = false) {
+    // ==================== MAIN MULTI-PROVIDER STREAMING ENGINE ====================
+    void fetchAnswer(const std::wstring& rawPayload, bool retryExistingLastTurn = false) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
-        if (!ctx_->config->hasGroqKey()) {
+        if (!ctx_->config->hasAnyAiKey()) {
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"Groq API key not set yet. Open QuickPalette Settings (gear icon or Ctrl+,) -> Groq AI -> paste your Groq API key and click Save & Apply.");
-            ctx_->show_answer_card(L"Add Groq Key", msg);
+                L"No AI API key saved yet. Open Settings (gear icon or Ctrl+,) -> AI Providers -> add a key for Groq, NVIDIA NIM, or Google Gemini and click Save & Apply.");
+            ctx_->show_answer_card(L"Add API Key", msg);
             return;
         }
 
@@ -1081,10 +1141,9 @@ class QuickAnswerPlugin : public IPlugin {
         parseIncomingPayload(rawPayload, rawImages, quote, question);
 
         const AppConfig cfgSnapshot = *ctx_->config;
-        const std::wstring apiKey = HttpUtils::sanitizeApiKey(cfgSnapshot.groq_api_key);
-        const std::wstring thinkingLevel = cfgSnapshot.groq_thinking_level.empty() ? L"low" : cfgSnapshot.groq_thinking_level;
-        const bool showReasoning = cfgSnapshot.groq_show_thinking;
-        const bool autoFailover = cfgSnapshot.groq_auto_failover;
+        const std::wstring thinkingLevel = cfgSnapshot.ai_thinking_level.empty() ? L"low" : cfgSnapshot.ai_thinking_level;
+        const bool showReasoning = cfgSnapshot.ai_show_thinking;
+        const bool autoFailover = cfgSnapshot.ai_auto_failover;
 
         std::wstring storedText;
         if (!quote.empty()) {
@@ -1129,9 +1188,10 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        std::vector<std::wstring> initialTargets = buildCandidateModels(cfgSnapshot, hasImages);
-        std::wstring initialModel = initialTargets.empty() ? cfgSnapshot.groq_model : initialTargets.front();
-        std::wstring initialLabel = GroqModels::formatModelPillLabel(initialModel, thinkingLevel);
+        std::vector<ModelTarget> initialTargets = buildCandidateTargets(cfgSnapshot, hasImages);
+        int initialProv = initialTargets.empty() ? cfgSnapshot.ai_provider : initialTargets.front().provider;
+        std::wstring initialModel = initialTargets.empty() ? cfgSnapshot.providerModel(initialProv) : initialTargets.front().model;
+        std::wstring initialLabel = AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel);
         std::wstring startStatus = (!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...";
 
         {
@@ -1153,7 +1213,7 @@ class QuickAnswerPlugin : public IPlugin {
         );
 
         std::thread([this, storedText, rawImages, retryExistingLastTurn, initialModel, initialLabel,
-                     cfgSnapshot, apiKey, autoFailover, thinkingLevel, showReasoning,
+                     cfgSnapshot, autoFailover, thinkingLevel, showReasoning,
                      hasImages, chatId, myReqId, snapshot, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
@@ -1211,7 +1271,7 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
-            // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px if needed so Groq 4MB base64 limit never hits)
+            // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px to stay well under Groq/Gemini/NIM limits)
             std::vector<std::wstring> savedImages;
             if (retryExistingLastTurn) {
                 savedImages = rawImages;
@@ -1254,7 +1314,6 @@ class QuickAnswerPlugin : public IPlugin {
 
             upsertSavedSession(chatId, initialModel, snapshot);
 
-            // Single-pass Base64 cache in RAM across failovers
             std::unordered_map<std::wstring, std::string> imgB64Cache;
             if (hasImages) {
                 size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;
@@ -1271,18 +1330,19 @@ class QuickAnswerPlugin : public IPlugin {
             }
             if (isCancelled()) return;
 
-            std::vector<std::wstring> candidates = buildCandidateModels(cfgSnapshot, hasImages);
+            std::vector<ModelTarget> candidates = buildCandidateTargets(cfgSnapshot, hasImages);
             if (candidates.empty()) {
                 if (hasImages) {
-                    showError(L"Vision Model Disabled", L"Enable qwen/qwen3.8-27b in Settings -> Groq AI -> Models to analyze images.");
+                    showError(L"Vision Model Disabled", L"Enable a Vision model (Groq qwen3.8-27b, Gemini, or NVIDIA Nemotron Super VL) in Settings -> AI Providers.");
                 } else {
-                    showError(L"No Enabled Models", L"Open Settings -> Groq AI -> Models to enable at least one Groq model.");
+                    showError(L"No Enabled Models", L"Open Settings -> AI Providers -> Models to enable at least one model.");
                 }
                 return;
             }
 
-            std::vector<std::wstring> triedModels;
+            std::vector<std::wstring> triedKeys;
             std::string finalAnswerUtf8;
+            int usedProvider = AI_PROVIDER_GROQ;
             std::wstring usedModel;
             bool succeeded = false;
             bool lastNetOk = false;
@@ -1290,16 +1350,22 @@ class QuickAnswerPlugin : public IPlugin {
             std::string lastErrorBody;
             std::wstring lastNetErr;
             std::wstring lastFailReason;
+            int lastTriedProv = AI_PROVIDER_GROQ;
             std::wstring lastTriedModelShort;
+            bool failedAuthProviders[AI_PROVIDER_COUNT]{ false, false, false };
 
             for (size_t idx = 0; idx < candidates.size() && !succeeded && !isCancelled(); ++idx) {
-                const std::wstring targetModel = candidates[idx];
-                const std::wstring mKey = GroqModels::lowerCopy(targetModel);
-                if (std::find(triedModels.begin(), triedModels.end(), mKey) != triedModels.end()) continue;
-                triedModels.push_back(mKey);
-                lastTriedModelShort = GroqModels::shortModelName(targetModel);
+                const ModelTarget target = candidates[idx];
+                if (failedAuthProviders[target.provider]) continue;
+                const std::wstring mKey = cooldownKey(target.provider, target.model);
+                if (std::find(triedKeys.begin(), triedKeys.end(), mKey) != triedKeys.end()) continue;
+                triedKeys.push_back(mKey);
 
-                const std::wstring pillLabel = GroqModels::formatModelPillLabel(targetModel, thinkingLevel);
+                const auto& pi = AiModels::providerInfo(target.provider);
+                lastTriedProv = target.provider;
+                lastTriedModelShort = std::wstring(pi.short_tag) + L" " + AiModels::shortModelName(target.model);
+
+                const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
                 const bool hasBackups = autoFailover && (idx + 1 < candidates.size());
                 const int maxTries = 2;
                 bool useMinimalRetry = false;
@@ -1309,14 +1375,14 @@ class QuickAnswerPlugin : public IPlugin {
                 for (int attempt = 0; attempt < maxTries && !succeeded && !isCancelled(); ++attempt) {
                     if (idx > 0 && attempt == 0) {
                         std::wstring routeMsg = lastFailReason.empty()
-                            ? (L"Routing to " + pillLabel + L"...")
-                            : (lastFailReason + L" -> Routing to " + pillLabel + L"...");
+                            ? (L"Routing to " + std::wstring(pi.display_name) + L" " + pillLabel + L"...")
+                            : (lastFailReason + L" -> Switching to " + std::wstring(pi.display_name) + L" " + pillLabel + L"...");
                         publishJobUpdate(pillLabel, L"Switching...", routeMsg);
                     }
 
                     const bool nonStream = useNonStreamFallback;
-                    const std::string body = buildGroqRequestJson(
-                        snapshot, targetModel, thinkingLevel, showReasoning,
+                    const std::string body = buildProviderRequestJson(
+                        snapshot, target.provider, target.model, thinkingLevel, showReasoning,
                         useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
                     );
 
@@ -1332,7 +1398,7 @@ class QuickAnswerPlugin : public IPlugin {
                         "Content-Type: application/json",
                         nonStream ? "Accept: application/json" : "Accept: text/event-stream",
                         "Cache-Control: no-cache",
-                        "Authorization: Bearer " + AppConfig::toUtf8(apiKey)
+                        "Authorization: Bearer " + AppConfig::toUtf8(target.api_key)
                     };
 
                     std::string sseBuf;
@@ -1361,18 +1427,18 @@ class QuickAnswerPlugin : public IPlugin {
                         bool changed = false;
                         bool reasonArrived = false;
                         std::string dc, dr;
-                        extractGroqDelta(payload, dc, dr);
+                        extractOpenAiDelta(payload, dc, dr);
                         if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
                         if (!dc.empty()) { repContent += dc; changed = true; }
 
                         if ((changed || reasonArrived) && !ttftRecorded) {
                             ttftRecorded = true;
-                            recordModelTtft(targetModel,
+                            recordModelTtft(target.provider, target.model,
                                 static_cast<double>(std::max<ULONGLONG>(1, GetTickCount64() - reqStartTick)));
                         }
 
                         if (changed) {
-                            std::string disp = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, false);
+                            std::string disp = composeDisplayUtf8(repReasoning, repContent, showReasoning, false);
                             if (!disp.empty()) {
                                 ULONGLONG now = GetTickCount64();
                                 if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
@@ -1391,15 +1457,15 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     };
 
-                    const bool isReasoner = GroqModels::isReasoningModel(targetModel);
+                    const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
                     const int readTimeoutSec = hasBackups
-                        ? ((hasImages || isReasoner) ? 30 : 22)
-                        : ((hasImages || isReasoner) ? 70 : 55);
+                        ? ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 35 : 24)
+                        : ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 75 : 55);
 
                     if (nonStream) {
                         std::string respBody;
                         lastNetOk = HttpUtils::httpsRequest(
-                            L"POST", GroqModels::kHost, GroqModels::kChatPath, headers, body, readTimeoutSec,
+                            L"POST", pi.host, pi.chat_path, headers, body, readTimeoutSec,
                             respBody, lastStatus, lastNetErr
                         );
                         if (lastNetOk && lastStatus == 200) {
@@ -1407,14 +1473,14 @@ class QuickAnswerPlugin : public IPlugin {
                                 sseEmbeddedError = true;
                                 lastErrorBody = respBody;
                             } else {
-                                extractGroqDelta(respBody, repContent, repReasoning);
+                                extractOpenAiDelta(respBody, repContent, repReasoning);
                             }
                         } else {
                             lastErrorBody = std::move(respBody);
                         }
                     } else {
                         lastNetOk = HttpUtils::httpsStreamRequest(
-                            L"POST", GroqModels::kHost, GroqModels::kChatPath, headers, body, readTimeoutSec,
+                            L"POST", pi.host, pi.chat_path, headers, body, readTimeoutSec,
                             [&](const char* data, size_t len) -> bool {
                                 if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
                                 sseBuf.append(data, len);
@@ -1439,13 +1505,14 @@ class QuickAnswerPlugin : public IPlugin {
                                 sseEmbeddedError = true;
                                 lastErrorBody = rawRespAccum;
                             } else {
-                                extractGroqDelta(rawRespAccum, repContent, repReasoning);
+                                extractOpenAiDelta(rawRespAccum, repContent, repReasoning);
                             }
                         }
-                        std::string finalCandidate = composeGroqDisplayUtf8(repReasoning, repContent, showReasoning, true);
+                        std::string finalCandidate = composeDisplayUtf8(repReasoning, repContent, showReasoning, true);
                         if (!finalCandidate.empty()) {
                             finalAnswerUtf8 = std::move(finalCandidate);
-                            usedModel = targetModel;
+                            usedProvider = target.provider;
+                            usedModel = target.model;
                             succeeded = true;
                             break;
                         }
@@ -1458,14 +1525,24 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     }
 
-                    std::wstring shortM = GroqModels::shortModelName(targetModel);
+                    std::wstring shortM = std::wstring(pi.short_tag) + L" " + AiModels::shortModelName(target.model);
                     if (!lastNetOk) lastFailReason = shortM + L" (timeout/net)";
                     else if (lastStatus == 200) lastFailReason = shortM + L" (empty reply)";
                     else lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
 
-                    // Auth error: stop immediately with clear message
-                    if (lastNetOk && (lastStatus == 401 || lastStatus == 403)) {
-                        idx = candidates.size();
+                    // Auth error (401): mark provider failed; fail over to OTHER providers if available!
+                    if (lastNetOk && lastStatus == 401) {
+                        failedAuthProviders[target.provider] = true;
+                        break;
+                    }
+
+                    // HTTP 403: on NVIDIA NIM specific models/vision can return 403; fail over to next model/provider!
+                    if (lastNetOk && lastStatus == 403) {
+                        if (target.provider == AI_PROVIDER_NVIDIA && hasBackups) {
+                            markModelCooldownMs(target.provider, target.model, 3600000ULL);
+                            break;
+                        }
+                        failedAuthProviders[target.provider] = true;
                         break;
                     }
 
@@ -1478,10 +1555,10 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // HTTP 400 / 422: if decommissioned, block for session; else 1 minimal-payload retry
+                    // HTTP 400 / 422: if unavailable/decommissioned, block for session; else 1 minimal-payload retry
                     if (lastNetOk && (lastStatus == 400 || lastStatus == 422)) {
                         if (isModelDecommissionedOrUnsupported(lastErrorBody)) {
-                            markModelCooldownMs(targetModel, 86400000ULL);
+                            markModelCooldownMs(target.provider, target.model, 86400000ULL);
                             lastFailReason = shortM + L" (unavailable)";
                             break;
                         }
@@ -1493,16 +1570,15 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     // HTTP 429 / 498 / 500 / 502 / 503 / 504 / 404 / 410
-                    if (lastNetOk && isGroqFailoverStatus(lastStatus)) {
-                        markModelCooldown(targetModel, lastStatus, retryAfterSec);
+                    if (lastNetOk && isFailoverStatus(lastStatus)) {
+                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
                         if (hasBackups || lastStatus == 404 || lastStatus == 410) {
-                            break; // Hop immediately to next healthy Groq model!
+                            break;
                         }
-                        // Last model: respect short Retry-After (<= 6s) or do 1 brief backoff retry
                         if (attempt + 1 < maxTries) {
                             int waitMs = (retryAfterSec > 0 && retryAfterSec <= 6) ? (retryAfterSec * 1000) : 900;
                             publishJobUpdate(pillLabel, L"Retrying...",
-                                L"Groq busy (HTTP " + std::to_wstring(lastStatus) + L") — retrying in " +
+                                std::wstring(pi.display_name) + L" busy (HTTP " + std::to_wstring(lastStatus) + L") — retrying in " +
                                 std::to_wstring(std::max(1, waitMs / 1000)) + L"s...");
                             if (!sleepInterruptible(waitMs, cancelFlag)) return;
                             continue;
@@ -1513,7 +1589,7 @@ class QuickAnswerPlugin : public IPlugin {
                     // Network / WinHTTP timeout
                     if (!lastNetOk) {
                         if (lastNetErr.find(L"12002") != std::wstring::npos) {
-                            markModelCooldownMs(targetModel, 35000ULL);
+                            markModelCooldownMs(target.provider, target.model, 35000ULL);
                         }
                         if (hasBackups) break;
                         if (attempt + 1 < maxTries) {
@@ -1528,10 +1604,14 @@ class QuickAnswerPlugin : public IPlugin {
             if (isCancelled()) return;
 
             if (!succeeded) {
+                const auto& lpi = AiModels::providerInfo(lastTriedProv);
                 if (!lastNetOk) {
                     showError(L"Connection Error", lastNetErr);
                 } else if (lastStatus == 401 || lastStatus == 403) {
-                    showError(L"Invalid Groq Key", L"Groq rejected your API key (HTTP " + std::to_wstring(lastStatus) + L"). Update it in Settings -> Groq AI.");
+                    std::wstring hint = (lastTriedProv == AI_PROVIDER_NVIDIA && lastStatus == 403)
+                        ? L"NVIDIA NIM returned HTTP 403 (check Public API Endpoints permission at build.nvidia.com or try another provider)."
+                        : (std::wstring(lpi.display_name) + L" rejected your API key (HTTP " + std::to_wstring(lastStatus) + L"). Update it in Settings -> AI Providers.");
+                    showError(L"Auth Error", hint);
                 } else if (lastStatus != 200) {
                     std::string err = extractJsonStringField(lastErrorBody, "message");
                     if (err.empty()) err = extractJsonStringField(lastErrorBody, "detail");
@@ -1539,14 +1619,14 @@ class QuickAnswerPlugin : public IPlugin {
                         ? (L"HTTP Error " + std::to_wstring(lastStatus))
                         : (L"HTTP " + std::to_wstring(lastStatus) + L": " + AppConfig::fromUtf8(err));
                     if (!lastTriedModelShort.empty()) errW = lastTriedModelShort + L" - " + errW;
-                    showError(L"Groq API Error", errW);
+                    showError(std::wstring(lpi.display_name) + L" API Error", errW);
                 } else {
-                    showError(L"Empty Reply", L"Groq returned an empty response.");
+                    showError(L"Empty Reply", std::wstring(lpi.display_name) + L" returned an empty response.");
                 }
                 return;
             }
 
-            appendChatHistoryTxt(usedModel, storedText, savedImages.size(), finalAnswerUtf8);
+            appendChatHistoryTxt(usedProvider, usedModel, storedText, savedImages.size(), finalAnswerUtf8);
             std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
 
             std::vector<ChatTurn> completed = snapshot;
@@ -1567,7 +1647,7 @@ class QuickAnswerPlugin : public IPlugin {
 
             upsertSavedSession(chatId, usedModel, completed);
 
-            std::wstring finalTag = GroqModels::formatModelPillLabel(usedModel, thinkingLevel);
+            std::wstring finalTag = AiModels::formatModelPillLabel(usedProvider, usedModel, thinkingLevel);
             if (stillActive && ctx_ && ctx_->show_answer_card) {
                 ctx_->show_answer_card(finalTag, formatTranscript(completed));
             }
@@ -1575,15 +1655,15 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
 public:
-    std::wstring name() const override { return L"Groq AI"; }
+    std::wstring name() const override { return L"AI Chat"; }
 
     void init(AppContext& ctx) override {
         ctx_ = &ctx;
         loadSessions();
         if (ctx_ && ctx_->config) {
-            GroqModels::Registry::instance().loadFromConfig(*ctx_->config);
-            GroqModels::ensureActiveModelValid(*ctx_->config);
-            prewarmGroq();
+            AiModels::Registry::instance().loadFromConfig(*ctx_->config);
+            AiModels::ensureActiveSelectionValid(*ctx_->config);
+            prewarmConfigured();
             triggerBackgroundModelDiscovery(false);
         }
     }
@@ -1596,9 +1676,9 @@ public:
             model_cooldown_until_.clear();
         }
         if (ctx_ && ctx_->config) {
-            GroqModels::Registry::instance().loadFromConfig(*ctx_->config);
-            GroqModels::ensureActiveModelValid(*ctx_->config);
-            prewarmGroq();
+            AiModels::Registry::instance().loadFromConfig(*ctx_->config);
+            AiModels::ensureActiveSelectionValid(*ctx_->config);
+            prewarmConfigured();
             triggerBackgroundModelDiscovery(false);
         }
     }
@@ -1624,18 +1704,20 @@ public:
         return false;
     }
 
-    void retryActiveChatWithModel(int /*provider*/, const std::wstring& model) override {
+    void retryActiveChatWithModel(int provider, const std::wstring& model) override {
         if (!ctx_ || !ctx_->config || model.empty()) return;
+        int p = AppConfig::clampProvider(provider);
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             if (active_chat_id_ == 0 || active_jobs_.count(active_chat_id_) > 0 || turns_.empty()) return;
             while (!turns_.empty() && !turns_.back().is_user) turns_.pop_back();
             if (turns_.empty()) return;
         }
-        ctx_->config->groq_model = model;
-        ctx_->config->groq_thinking_level = GroqModels::clampThinkingLevel(model, ctx_->config->groq_thinking_level);
+        ctx_->config->ai_provider = p;
+        ctx_->config->setProviderModel(p, model);
+        ctx_->config->ai_thinking_level = AiModels::clampThinkingLevel(p, model, ctx_->config->ai_thinking_level);
         ctx_->config->save();
-        fetchGroqAnswer(L"", true);
+        fetchAnswer(L"", true);
     }
 
     void stopActiveGeneration() override {
@@ -1655,9 +1737,10 @@ public:
         }
         if (!found) return;
 
-        std::wstring activeModel = (ctx_ && ctx_->config) ? ctx_->config->groq_model : L"";
-        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->groq_thinking_level : L"low";
-        std::wstring cleanTitle = GroqModels::formatModelPillLabel(activeModel, activeThink);
+        int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
+        std::wstring activeModel = (ctx_ && ctx_->config) ? ctx_->config->providerModel(ap) : L"";
+        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->ai_thinking_level : L"low";
+        std::wstring cleanTitle = AiModels::formatModelPillLabel(ap, activeModel, activeThink);
 
         std::vector<ChatTurn> finalTurns = stoppedJob.base_turns;
         if (!stoppedJob.partial_text.empty()) {
@@ -1683,11 +1766,14 @@ public:
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
+            int ap = AI_PROVIDER_GROQ;
             if (ctx_ && ctx_->config) {
-                prewarmGroq();
+                ap = AppConfig::clampProvider(ctx_->config->ai_provider);
+                prewarmConfigured();
                 const_cast<QuickAnswerPlugin*>(this)->triggerBackgroundModelDiscovery(false);
             }
-            return ChipInfo{ L"?", L"Groq", RGB(245, 80, 54) };
+            const auto& pi = AiModels::providerInfo(ap);
+            return ChipInfo{ L"?", pi.chip_label, pi.color };
         }
         return std::nullopt;
     }
@@ -1695,6 +1781,9 @@ public:
     void query(const std::wstring& text, const std::optional<ChipInfo>& active_chip,
                std::vector<SearchResult>& out) override {
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
+
+        int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
+        const auto& pi = AiModels::providerInfo(ap);
 
         std::vector<std::wstring> imgs;
         std::wstring quote, question;
@@ -1705,25 +1794,24 @@ public:
             r.id = L"qa:ask";
             if (!imgs.empty() && question.empty()) {
                 r.title = (imgs.size() == 1)
-                    ? L"Ask Groq about attached image"
-                    : (L"Ask Groq about " + std::to_wstring(imgs.size()) + L" attached images");
-                r.subtitle = L"Press Enter to analyze with Qwen 3.8 Vision, or type a question";
+                    ? L"Ask AI about attached image"
+                    : (L"Ask AI about " + std::to_wstring(imgs.size()) + L" attached images");
+                r.subtitle = L"Press Enter to analyze with Vision";
             } else {
-                r.title = quote.empty() ? (L"Ask Groq: \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
+                r.title = quote.empty() ? (L"Ask " + std::wstring(pi.display_name) + L": \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
                 r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + L" image(s) attached (auto-routes to Vision)");
             }
             r.category = L"Quick Answer";
             r.badge = L"?";
             r.score = 3000;
             r.keep_open = true;
-            r.accent = RGB(245, 80, 54);
+            r.accent = pi.color;
             std::wstring fullPayload = text;
-            r.on_execute = [this, fullPayload]() { fetchGroqAnswer(fullPayload); };
+            r.on_execute = [this, fullPayload]() { fetchAnswer(fullPayload); };
             out.push_back(std::move(r));
             return;
         }
 
-        // Empty search box -> show saved recent chats right inside the AI window
         std::vector<SavedSession> snap;
         {
             std::lock_guard<std::mutex> lock(history_mtx_);
@@ -1762,7 +1850,7 @@ public:
             r.badge = L"CHAT";
             r.score = 2500 - static_cast<int>(i);
             r.keep_open = true;
-            r.accent = RGB(245, 80, 54);
+            r.accent = pi.color;
             uint64_t sid = sess.id;
             r.on_execute = [this, sid]() { openSavedSession(sid); };
             r.on_delete  = [this, sid]() { deleteSavedSession(sid); };
