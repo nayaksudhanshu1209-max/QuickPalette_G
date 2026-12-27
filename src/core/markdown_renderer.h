@@ -1,0 +1,1810 @@
+#pragma once
+#include <windows.h>
+#include <gdiplus.h>
+#include <ole2.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cwctype>
+#include <fstream>
+#include <filesystem>
+#include <utility>
+#include "config.h"
+
+namespace QpMarkdown {
+
+    inline constexpr wchar_t kImgMark   = 0x1C;
+    inline constexpr wchar_t kQuoteMark = 0x1D;
+    inline constexpr wchar_t kTurnMark  = 0x1E;
+    inline constexpr wchar_t kFieldMark = 0x1F;
+
+    inline float spacingFactor(int lineSpacing) {
+        if (lineSpacing == 0) return 1.28f;
+        if (lineSpacing == 2) return 1.62f;
+        return 1.44f;
+    }
+
+    inline COLORREF blendColor(COLORREF base, COLORREF target, int alpha255) {
+        int a = std::clamp(alpha255, 0, 255);
+        int inv = 255 - a;
+        int r = (GetRValue(base) * inv + GetRValue(target) * a + 127) / 255;
+        int g = (GetGValue(base) * inv + GetGValue(target) * a + 127) / 255;
+        int b = (GetBValue(base) * inv + GetBValue(target) * a + 127) / 255;
+        return RGB(r, g, b);
+    }
+
+    inline Gdiplus::Color toGdipColor(COLORREF c, BYTE a = 255) {
+        return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
+    }
+
+    inline void addRoundedPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+        if (w <= 0.5f || h <= 0.5f) return;
+        if (r <= 0.5f) {
+            path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+            return;
+        }
+        float d = (std::min)(r * 2.0f, (std::min)(w, h));
+        path.AddArc(x, y, d, d, 180.0f, 90.0f);
+        path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+        path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+        path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+        path.CloseFigure();
+    }
+
+    // ==================== NON-LOCKING CACHED IMAGE LOADER ====================
+    namespace Detail {
+        struct CachedThumb {
+            std::unique_ptr<Gdiplus::Bitmap> bmp;
+            int src_w = 0;
+            int src_h = 0;
+            uint64_t stamp = 0;
+        };
+
+        class ImageCache {
+            std::mutex mtx_;
+            std::unordered_map<std::wstring, CachedThumb> map_;
+            uint64_t seq_ = 0;
+
+            static std::unique_ptr<Gdiplus::Bitmap> loadBitmapNoLock(const std::wstring& path) {
+                std::filesystem::path fp(path);
+                std::ifstream f(fp, std::ios::binary | std::ios::ate);
+                if (!f.is_open()) return nullptr;
+                auto sz = f.tellg();
+                if (sz <= 0 || sz > 32 * 1024 * 1024) return nullptr;
+                f.seekg(0);
+
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(sz));
+                if (!hMem) return nullptr;
+                void* ptr = GlobalLock(hMem);
+                if (!ptr) { GlobalFree(hMem); return nullptr; }
+                bool ok = static_cast<bool>(f.read(reinterpret_cast<char*>(ptr), sz));
+                GlobalUnlock(hMem);
+                if (!ok) { GlobalFree(hMem); return nullptr; }
+
+                IStream* stream = nullptr;
+                if (FAILED(CreateStreamOnHGlobal(hMem, TRUE, &stream)) || !stream) {
+                    GlobalFree(hMem);
+                    return nullptr;
+                }
+                std::unique_ptr<Gdiplus::Bitmap> raw{ Gdiplus::Bitmap::FromStream(stream) };
+                stream->Release();
+                if (!raw || raw->GetLastStatus() != Gdiplus::Ok || raw->GetWidth() == 0 || raw->GetHeight() == 0) {
+                    return nullptr;
+                }
+                return raw;
+            }
+
+        public:
+            static ImageCache& instance() {
+                static ImageCache* inst = new ImageCache();
+                return *inst;
+            }
+
+            bool getBitmapAndDims(const std::wstring& path, int maxW, int maxH,
+                                  Gdiplus::Bitmap*& outBmp, int& outSrcW, int& outSrcH) {
+                if (path.empty()) return false;
+                std::wstring key = path + L"|" + std::to_wstring(maxW) + L"x" + std::to_wstring(maxH);
+                {
+                    std::lock_guard<std::mutex> lock(mtx_);
+                    auto it = map_.find(key);
+                    if (it != map_.end()) {
+                        it->second.stamp = ++seq_;
+                        outBmp = it->second.bmp.get();
+                        outSrcW = it->second.src_w;
+                        outSrcH = it->second.src_h;
+                        return outBmp != nullptr;
+                    }
+                }
+
+                auto raw = loadBitmapNoLock(path);
+                if (!raw) return false;
+                int sw = static_cast<int>(raw->GetWidth());
+                int sh = static_cast<int>(raw->GetHeight());
+                int tw = sw, th = sh;
+                if (maxW > 0 && maxH > 0 && (sw > maxW || sh > maxH)) {
+                    float scale = (std::min)(static_cast<float>(maxW) / sw, static_cast<float>(maxH) / sh);
+                    tw = (std::max)(1, static_cast<int>(std::round(sw * scale)));
+                    th = (std::max)(1, static_cast<int>(std::round(sh * scale)));
+                }
+
+                auto scaled = std::make_unique<Gdiplus::Bitmap>(tw, th, PixelFormat32bppPARGB);
+                if (scaled->GetLastStatus() != Gdiplus::Ok) return false;
+                {
+                    Gdiplus::Graphics sg(scaled.get());
+                    sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                    sg.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                    sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                    sg.DrawImage(raw.get(), 0, 0, tw, th);
+                }
+
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (map_.size() >= 48) {
+                    auto oldest = map_.begin();
+                    for (auto it = map_.begin(); it != map_.end(); ++it) {
+                        if (it->second.stamp < oldest->second.stamp) oldest = it;
+                    }
+                    if (oldest != map_.end()) map_.erase(oldest);
+                }
+                CachedThumb entry;
+                entry.bmp = std::move(scaled);
+                entry.src_w = sw;
+                entry.src_h = sh;
+                entry.stamp = ++seq_;
+                auto [it, ins] = map_.emplace(key, std::move(entry));
+                outBmp = it->second.bmp.get();
+                outSrcW = it->second.src_w;
+                outSrcH = it->second.src_h;
+                return outBmp != nullptr;
+            }
+        };
+
+        // ==================== LATEX MATH & CHEMISTRY UNICODE PRETTY-PRINTER ====================
+        inline std::wstring toSuperscript(const std::wstring& s) {
+            std::wstring out;
+            for (wchar_t c : s) {
+                switch (c) {
+                case L'0': out += L"\u2070"; break;
+                case L'1': out += L"\u00B9"; break;
+                case L'2': out += L"\u00B2"; break;
+                case L'3': out += L"\u00B3"; break;
+                case L'4': out += L"\u2074"; break;
+                case L'5': out += L"\u2075"; break;
+                case L'6': out += L"\u2076"; break;
+                case L'7': out += L"\u2077"; break;
+                case L'8': out += L"\u2078"; break;
+                case L'9': out += L"\u2079"; break;
+                case L'+': out += L"\u207A"; break;
+                case L'-': out += L"\u207B"; break;
+                case L'=': out += L"\u207C"; break;
+                case L'(': out += L"\u207D"; break;
+                case L')': out += L"\u207E"; break;
+                case L'n': out += L"\u207F"; break;
+                case L'i': out += L"\u2071"; break;
+                default: out.push_back(c); break;
+                }
+            }
+            return out;
+        }
+
+        inline std::wstring toSubscript(const std::wstring& s) {
+            std::wstring out;
+            for (wchar_t c : s) {
+                switch (c) {
+                case L'0': out += L"\u2080"; break;
+                case L'1': out += L"\u2081"; break;
+                case L'2': out += L"\u2082"; break;
+                case L'3': out += L"\u2083"; break;
+                case L'4': out += L"\u2084"; break;
+                case L'5': out += L"\u2085"; break;
+                case L'6': out += L"\u2086"; break;
+                case L'7': out += L"\u2087"; break;
+                case L'8': out += L"\u2088"; break;
+                case L'9': out += L"\u2089"; break;
+                case L'+': out += L"\u208A"; break;
+                case L'-': out += L"\u208B"; break;
+                case L'=': out += L"\u208C"; break;
+                case L'(': out += L"\u208D"; break;
+                case L')': out += L"\u208E"; break;
+                case L'a': out += L"\u2090"; break;
+                case L'e': out += L"\u2091"; break;
+                case L'o': out += L"\u2092"; break;
+                case L'x': out += L"\u2093"; break;
+                case L'i': out += L"\u1D62"; break;
+                case L'r': out += L"\u1D63"; break;
+                case L'u': out += L"\u1D64"; break;
+                case L'v': out += L"\u1D65"; break;
+                default: out.push_back(c); break;
+                }
+            }
+            return out;
+        }
+
+        inline std::wstring readBracedGroup(const std::wstring& s, size_t& pos) {
+            while (pos < s.size() && s[pos] == L' ') pos++;
+            if (pos >= s.size()) return L"";
+            if (s[pos] != L'{') {
+                std::wstring single(1, s[pos++]);
+                return single;
+            }
+            pos++;
+            int depth = 1;
+            size_t start = pos;
+            while (pos < s.size() && depth > 0) {
+                if (s[pos] == L'{') depth++;
+                else if (s[pos] == L'}') depth--;
+                if (depth > 0) pos++;
+            }
+            std::wstring inner = s.substr(start, pos - start);
+            if (pos < s.size() && s[pos] == L'}') pos++;
+            return inner;
+        }
+
+        inline std::wstring formatLatexExpr(const std::wstring& raw) {
+            static const std::unordered_map<std::wstring, std::wstring> kSyms = {
+                {L"alpha", L"\u03B1"}, {L"beta", L"\u03B2"}, {L"gamma", L"\u03B3"}, {L"delta", L"\u03B4"},
+                {L"epsilon", L"\u03B5"}, {L"varepsilon", L"\u03B5"}, {L"zeta", L"\u03B6"}, {L"eta", L"\u03B7"},
+                {L"theta", L"\u03B8"}, {L"iota", L"\u03B9"}, {L"kappa", L"\u03BA"}, {L"lambda", L"\u03BB"},
+                {L"mu", L"\u03BC"}, {L"nu", L"\u03BD"}, {L"xi", L"\u03BE"}, {L"pi", L"\u03C0"},
+                {L"rho", L"\u03C1"}, {L"sigma", L"\u03C3"}, {L"tau", L"\u03C4"}, {L"phi", L"\u03C6"},
+                {L"varphi", L"\u03C6"}, {L"chi", L"\u03C7"}, {L"psi", L"\u03C8"}, {L"omega", L"\u03C9"},
+                {L"Gamma", L"\u0393"}, {L"Delta", L"\u0394"}, {L"Theta", L"\u0398"}, {L"Lambda", L"\u039B"},
+                {L"Xi", L"\u039E"}, {L"Pi", L"\u03A0"}, {L"Sigma", L"\u03A3"}, {L"Phi", L"\u03A6"},
+                {L"Psi", L"\u03A8"}, {L"Omega", L"\u03A9"},
+                {L"times", L"\u00D7"}, {L"cdot", L"\u00B7"}, {L"div", L"\u00F7"}, {L"pm", L"\u00B1"},
+                {L"mp", L"\u2213"}, {L"le", L"\u2264"}, {L"leq", L"\u2264"}, {L"ge", L"\u2265"},
+                {L"geq", L"\u2265"}, {L"ne", L"\u2260"}, {L"neq", L"\u2260"}, {L"approx", L"\u2248"},
+                {L"equiv", L"\u2261"}, {L"propto", L"\u221D"}, {L"infty", L"\u221E"},
+                {L"partial", L"\u2202"}, {L"nabla", L"\u2207"}, {L"int", L"\u222B"}, {L"sum", L"\u2211"},
+                {L"prod", L"\u220F"}, {L"in", L"\u2208"}, {L"notin", L"\u2209"}, {L"subset", L"\u2282"},
+                {L"subseteq", L"\u2286"}, {L"cup", L"\u222A"}, {L"cap", L"\u2229"}, {L"forall", L"\u2200"},
+                {L"exists", L"\u2203"}, {L"emptyset", L"\u2205"}, {L"degree", L"\u00B0"}, {L"circ", L"\u00B0"},
+                {L"to", L"\u2192"}, {L"rightarrow", L"\u2192"}, {L"leftarrow", L"\u2190"},
+                {L"leftrightarrow", L"\u2194"}, {L"rightleftharpoons", L"\u21CC"},
+                {L"Rightarrow", L"\u21D2"}, {L"Leftarrow", L"\u21D0"}, {L"Leftrightarrow", L"\u21D4"},
+                {L"therefore", L"\u2234"}, {L"because", L"\u2235"}, {L"angle", L"\u2220"},
+                {L"perp", L"\u22A5"}, {L"parallel", L"\u2225"}, {L"dots", L"\u2026"}, {L"ldots", L"\u2026"},
+                {L"cdots", L"\u22EF"}, {L"quad", L"  "}, {L"qquad", L"   "},
+                {L"sin", L"sin"}, {L"cos", L"cos"}, {L"tan", L"tan"}, {L"cot", L"cot"},
+                {L"sec", L"sec"}, {L"csc", L"csc"}, {L"log", L"log"}, {L"ln", L"ln"},
+                {L"lim", L"lim"}, {L"exp", L"exp"}, {L"max", L"max"}, {L"min", L"min"}
+            };
+
+            std::wstring out;
+            out.reserve(raw.size());
+            size_t i = 0;
+            while (i < raw.size()) {
+                wchar_t c = raw[i];
+                if (c == L'\\') {
+                    i++;
+                    if (i >= raw.size()) break;
+                    if (!iswalpha(raw[i])) {
+                        wchar_t esc = raw[i++];
+                        if (esc == L',' || esc == L';' || esc == L':' || esc == L' ') out.push_back(L' ');
+                        else if (esc == L'\\') out.push_back(L'\n');
+                        else if (esc == L'!' ) {}
+                        else out.push_back(esc);
+                        continue;
+                    }
+                    size_t st = i;
+                    while (i < raw.size() && iswalpha(raw[i])) i++;
+                    std::wstring cmd = raw.substr(st, i - st);
+                    if (cmd == L"frac" || cmd == L"dfrac" || cmd == L"tfrac") {
+                        std::wstring num = formatLatexExpr(readBracedGroup(raw, i));
+                        std::wstring den = formatLatexExpr(readBracedGroup(raw, i));
+                        bool needNumP = num.find_first_of(L"+- ") != std::wstring::npos;
+                        bool needDenP = den.find_first_of(L"+- ") != std::wstring::npos;
+                        out += (needNumP ? (L"(" + num + L")") : num) + L"/" + (needDenP ? (L"(" + den + L")") : den);
+                    } else if (cmd == L"sqrt") {
+                        if (i < raw.size() && raw[i] == L'[') {
+                            size_t rb = raw.find(L']', i + 1);
+                            if (rb != std::wstring::npos) {
+                                out += toSuperscript(formatLatexExpr(raw.substr(i + 1, rb - i - 1)));
+                                i = rb + 1;
+                            }
+                        }
+                        std::wstring arg = formatLatexExpr(readBracedGroup(raw, i));
+                        out += L"\u221A(" + arg + L")";
+                    } else if (cmd == L"text" || cmd == L"mathrm" || cmd == L"mathbf" || cmd == L"mathit" ||
+                               cmd == L"textbf" || cmd == L"ce" || cmd == L"operatorname") {
+                        out += formatLatexExpr(readBracedGroup(raw, i));
+                    } else if (cmd == L"vec" || cmd == L"hat" || cmd == L"bar" || cmd == L"overline") {
+                        out += formatLatexExpr(readBracedGroup(raw, i));
+                    } else if (cmd == L"left" || cmd == L"right" || cmd == L"big" || cmd == L"Big" || cmd == L"displaystyle") {
+                        // Skip sizing directives
+                    } else {
+                        auto it = kSyms.find(cmd);
+                        if (it != kSyms.end()) out += it->second;
+                        else out += cmd;
+                    }
+                } else if (c == L'^') {
+                    i++;
+                    std::wstring grp = formatLatexExpr(readBracedGroup(raw, i));
+                    out += toSuperscript(grp);
+                } else if (c == L'_') {
+                    i++;
+                    std::wstring grp = formatLatexExpr(readBracedGroup(raw, i));
+                    out += toSubscript(grp);
+                } else if (c == L'{' || c == L'}') {
+                    i++;
+                } else {
+                    out.push_back(c);
+                    i++;
+                }
+            }
+            return out;
+        }
+    } // namespace Detail
+
+    inline bool drawRoundedImage(Gdiplus::Graphics& g, const std::wstring& path,
+                                 float x, float y, float w, float h, float rad,
+                                 bool cover = true, int cacheW = 0, int cacheH = 0) {
+        if (path.empty() || w <= 1.0f || h <= 1.0f) return false;
+        Gdiplus::Bitmap* bmp = nullptr;
+        int sw = 0, sh = 0;
+        int cw = (cacheW > 0) ? cacheW : static_cast<int>(std::ceil(w * 1.5f));
+        int ch = (cacheH > 0) ? cacheH : static_cast<int>(std::ceil(h * 1.5f));
+        if (!Detail::ImageCache::instance().getBitmapAndDims(path, cw, ch, bmp, sw, sh) || !bmp) {
+            return false;
+        }
+
+        float bw = static_cast<float>(bmp->GetWidth());
+        float bh = static_cast<float>(bmp->GetHeight());
+        if (bw <= 0.0f || bh <= 0.0f) return false;
+
+        Gdiplus::GraphicsState st = g.Save();
+        Gdiplus::GraphicsPath clipP;
+        addRoundedPath(clipP, x, y, w, h, rad);
+        g.SetClip(&clipP, Gdiplus::CombineModeIntersect);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+
+        if (cover) {
+            float scale = (std::max)(w / bw, h / bh);
+            float dw = bw * scale;
+            float dh = bh * scale;
+            float dx = x + (w - dw) * 0.5f;
+            float dy = y + (h - dh) * 0.5f;
+            g.DrawImage(bmp, Gdiplus::RectF(dx, dy, dw, dh));
+        } else {
+            float scale = (std::min)(w / bw, h / bh);
+            float dw = bw * scale;
+            float dh = bh * scale;
+            float dx = x + (w - dw) * 0.5f;
+            float dy = y + (h - dh) * 0.5f;
+            g.DrawImage(bmp, Gdiplus::RectF(dx, dy, dw, dh));
+        }
+
+        g.Restore(st);
+        return true;
+    }
+
+    // ==================== HIT-TEST TARGETS ====================
+    struct CodeCopyHit {
+        RECT rc{};
+        std::wstring code;
+    };
+
+    struct LinkHit {
+        RECT rc{};
+        std::wstring url;
+    };
+
+    struct ImageActionHit {
+        RECT rc{};
+        std::wstring path;
+        bool is_open = false;
+    };
+
+    // ==================== DOCUMENT LAYOUT & MARKDOWN ENGINE ====================
+    enum class SpanStyle : uint8_t {
+        Normal = 0,
+        Bold,
+        Italic,
+        BoldItalic,
+        Code,
+        Link,
+        Strike,
+        Math,
+        Muted,
+        MutedItalic,
+        H1,
+        H2,
+        H3,
+        CodeBlock,
+        TableHeader
+    };
+
+    struct StyledSpan {
+        std::wstring text;
+        SpanStyle style = SpanStyle::Normal;
+        std::wstring url;
+    };
+
+    struct LayoutSegment {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        std::wstring text;
+        SpanStyle style = SpanStyle::Normal;
+        std::wstring url;
+        size_t sel_start = 0;
+        size_t sel_end = 0;
+        std::vector<float> char_xs; // size = text.size() + 1 (relative to x)
+    };
+
+    struct LayoutBox {
+        enum class Kind : uint8_t {
+            UserPill = 0,
+            UserHairline,
+            UserAccentBar,
+            QuoteBar,
+            CodeCard,
+            HorizontalRule,
+            TableBg,
+            TableHeaderBg,
+            TableGridLine,
+            InfoBanner,
+            InlineImage
+        };
+        Kind kind = Kind::UserPill;
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        float r = 6.0f;
+        std::wstring label;     // Code language, or image path
+        std::wstring code_body; // Raw code text for Copy button
+    };
+
+    struct FontBucket {
+        std::wstring family;
+        int base_px = 0;
+        HFONT normal = nullptr;
+        HFONT bold = nullptr;
+        HFONT italic = nullptr;
+        HFONT bold_italic = nullptr;
+        HFONT mono = nullptr;
+        HFONT mono_sm = nullptr;
+        HFONT h1 = nullptr;
+        HFONT h2 = nullptr;
+        HFONT h3 = nullptr;
+        HFONT small_ui = nullptr;
+
+        static HFONT make(float px, int weight, BOOL ital, BOOL strike, BOOL under, const wchar_t* face) {
+            return CreateFontW(
+                -static_cast<int>(std::round(px)), 0, 0, 0, weight,
+                ital, under, strike, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face
+            );
+        }
+
+        void destroy() {
+            auto del = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
+            del(normal); del(bold); del(italic); del(bold_italic);
+            del(mono); del(mono_sm); del(h1); del(h2); del(h3); del(small_ui);
+            family.clear();
+            base_px = 0;
+        }
+
+        ~FontBucket() { destroy(); }
+
+        void ensure(const std::wstring& reqFam, float basePx) {
+            std::wstring f = reqFam.empty() ? L"Segoe UI" : reqFam;
+            int px = (std::max)(11, static_cast<int>(std::round(basePx)));
+            if (normal && family == f && base_px == px) return;
+            destroy();
+            family = f;
+            base_px = px;
+            float bp = static_cast<float>(px);
+
+            normal      = make(bp,          FW_NORMAL,   FALSE, FALSE, FALSE, f.c_str());
+            bold        = make(bp,          FW_SEMIBOLD, FALSE, FALSE, FALSE, f.c_str());
+            italic      = make(bp,          FW_NORMAL,   TRUE,  FALSE, FALSE, f.c_str());
+            bold_italic = make(bp,          FW_SEMIBOLD, TRUE,  FALSE, FALSE, f.c_str());
+            mono        = make((std::max)(11.0f, bp - 1.0f), FW_NORMAL, FALSE, FALSE, FALSE, L"Consolas");
+            mono_sm     = make((std::max)(10.5f, bp - 2.0f), FW_NORMAL, FALSE, FALSE, FALSE, L"Consolas");
+            h1          = make(bp * 1.32f,  FW_BOLD,     FALSE, FALSE, FALSE, f.c_str());
+            h2          = make(bp * 1.18f,  FW_BOLD,     FALSE, FALSE, FALSE, f.c_str());
+            h3          = make(bp * 1.07f,  FW_SEMIBOLD, FALSE, FALSE, FALSE, f.c_str());
+            small_ui    = make(11.0f,       FW_SEMIBOLD, FALSE, FALSE, FALSE, f.c_str());
+        }
+
+        HFONT fontFor(SpanStyle st) const {
+            switch (st) {
+            case SpanStyle::Bold:
+            case SpanStyle::TableHeader: return bold;
+            case SpanStyle::Italic:
+            case SpanStyle::MutedItalic: return italic;
+            case SpanStyle::BoldItalic:  return bold_italic;
+            case SpanStyle::Code:        return mono;
+            case SpanStyle::CodeBlock:   return mono_sm;
+            case SpanStyle::H1:          return h1;
+            case SpanStyle::H2:          return h2;
+            case SpanStyle::H3:          return h3;
+            case SpanStyle::Math:        return bold_italic;
+            default:                     return normal;
+            }
+        }
+    };
+
+    struct DocumentLayout {
+        float total_height = 0.0f;
+        float last_turn_y = 0.0f;
+        std::wstring latest_code_block;
+        std::vector<CodeCopyHit> code_copy_hits;
+        std::vector<LinkHit> link_hits;
+        std::vector<ImageActionHit> image_action_hits;
+
+        std::vector<LayoutBox> boxes;
+        std::vector<LayoutSegment> segments;
+        std::wstring selectable_text;
+        uint64_t version = 0;
+
+    private:
+        bool valid_ = false;
+        std::wstring key_raw_;
+        float key_w_ = 0.0f;
+        float key_font_px_ = 0.0f;
+        std::wstring key_family_;
+        int key_chat_style_ = -1;
+        int key_spacing_ = -1;
+        FontBucket meas_fonts_;
+
+        static std::wstring trimW(const std::wstring& s) {
+            size_t a = s.find_first_not_of(L" \t\r\n");
+            if (a == std::wstring::npos) return L"";
+            size_t b = s.find_last_not_of(L" \t\r\n");
+            return s.substr(a, b - a + 1);
+        }
+
+        static std::vector<std::wstring> splitLines(const std::wstring& text) {
+            std::vector<std::wstring> out;
+            size_t pos = 0;
+            while (pos <= text.size()) {
+                size_t nl = text.find(L'\n', pos);
+                std::wstring line = (nl == std::wstring::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                out.push_back(std::move(line));
+                if (nl == std::wstring::npos) break;
+                pos = nl + 1;
+            }
+            return out;
+        }
+
+        static std::vector<StyledSpan> parseInlineMarkdown(const std::wstring& line, SpanStyle baseStyle = SpanStyle::Normal) {
+            std::vector<StyledSpan> spans;
+            auto pushSpan = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url = L"") {
+                if (txt.empty()) return;
+                if (!spans.empty() && spans.back().style == st && spans.back().url == url &&
+                    st != SpanStyle::Code && st != SpanStyle::Link) {
+                    spans.back().text += txt;
+                } else {
+                    spans.push_back({ txt, st, url });
+                }
+            };
+
+            size_t i = 0;
+            const size_t n = line.size();
+            std::wstring acc;
+            auto flushAcc = [&]() {
+                if (!acc.empty()) { pushSpan(acc, baseStyle); acc.clear(); }
+            };
+
+            while (i < n) {
+                // 1. Display/Inline LaTeX math: $$...$$ or $...$
+                if (line[i] == L'$') {
+                    bool dbl = (i + 1 < n && line[i + 1] == L'$');
+                    size_t delimLen = dbl ? 2 : 1;
+                    size_t close = line.find(dbl ? L"$$" : L"$", i + delimLen);
+                    if (close != std::wstring::npos && close > i + delimLen) {
+                        std::wstring expr = line.substr(i + delimLen, close - (i + delimLen));
+                        // Avoid treating currency like "$5 to $10" as math unless it has math tokens
+                        bool looksCurrency = (!dbl && !expr.empty() && iswdigit(expr[0]) &&
+                            expr.find_first_of(L"\\^_+-=/*<>()[]{}") == std::wstring::npos &&
+                            expr.find(L' ') != std::wstring::npos);
+                        if (!looksCurrency) {
+                            flushAcc();
+                            pushSpan(Detail::formatLatexExpr(expr), SpanStyle::Math);
+                            i = close + delimLen;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2. Inline code `...`
+                if (line[i] == L'`') {
+                    size_t close = line.find(L'`', i + 1);
+                    if (close != std::wstring::npos && close > i + 1) {
+                        flushAcc();
+                        pushSpan(line.substr(i + 1, close - i - 1), SpanStyle::Code);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+
+                // 3. Markdown link [label](url)
+                if (line[i] == L'[') {
+                    size_t rb = line.find(L']', i + 1);
+                    if (rb != std::wstring::npos && rb + 1 < n && line[rb + 1] == L'(') {
+                        size_t rp = line.find(L')', rb + 2);
+                        if (rp != std::wstring::npos) {
+                            std::wstring lbl = line.substr(i + 1, rb - i - 1);
+                            std::wstring url = trimW(line.substr(rb + 2, rp - rb - 2));
+                            if (!lbl.empty() && !url.empty()) {
+                                flushAcc();
+                                pushSpan(lbl, SpanStyle::Link, url);
+                                i = rp + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Bare https:// or http:// auto-link
+                if ((line.compare(i, 8, L"https://") == 0 || line.compare(i, 7, L"http://") == 0)) {
+                    size_t end = i;
+                    while (end < n && !iswspace(line[end]) && line[end] != L')' && line[end] != L']' && line[end] != L'>') {
+                        end++;
+                    }
+                    while (end > i && (line[end - 1] == L'.' || line[end - 1] == L',' || line[end - 1] == L';')) {
+                        end--;
+                    }
+                    if (end > i + 8) {
+                        flushAcc();
+                        std::wstring url = line.substr(i, end - i);
+                        pushSpan(url, SpanStyle::Link, url);
+                        i = end;
+                        continue;
+                    }
+                }
+
+                // 5. Bold+Italic ***...***
+                if (i + 2 < n && line[i] == L'*' && line[i + 1] == L'*' && line[i + 2] == L'*') {
+                    size_t close = line.find(L"***", i + 3);
+                    if (close != std::wstring::npos && close > i + 3) {
+                        flushAcc();
+                        pushSpan(line.substr(i + 3, close - i - 3), SpanStyle::BoldItalic);
+                        i = close + 3;
+                        continue;
+                    }
+                }
+
+                // 6. Bold **...** or __...__
+                if (i + 1 < n && ((line[i] == L'*' && line[i + 1] == L'*') || (line[i] == L'_' && line[i + 1] == L'_'))) {
+                    std::wstring delim = line.substr(i, 2);
+                    size_t close = line.find(delim, i + 2);
+                    if (close != std::wstring::npos && close > i + 2) {
+                        flushAcc();
+                        SpanStyle st = (baseStyle == SpanStyle::H1 || baseStyle == SpanStyle::H2 || baseStyle == SpanStyle::H3)
+                            ? baseStyle : SpanStyle::Bold;
+                        pushSpan(line.substr(i + 2, close - i - 2), st);
+                        i = close + 2;
+                        continue;
+                    }
+                }
+
+                // 7. Strikethrough ~~...~~
+                if (i + 1 < n && line[i] == L'~' && line[i + 1] == L'~') {
+                    size_t close = line.find(L"~~", i + 2);
+                    if (close != std::wstring::npos && close > i + 2) {
+                        flushAcc();
+                        pushSpan(line.substr(i + 2, close - i - 2), SpanStyle::Strike);
+                        i = close + 2;
+                        continue;
+                    }
+                }
+
+                // 8. Italic *...* (avoid breaking list bullets or math multiplication)
+                if (line[i] == L'*' && i + 1 < n && line[i + 1] != L' ' && line[i + 1] != L'*') {
+                    size_t close = line.find(L'*', i + 1);
+                    if (close != std::wstring::npos && close > i + 1 && line[close - 1] != L' ') {
+                        flushAcc();
+                        SpanStyle st = (baseStyle == SpanStyle::Muted) ? SpanStyle::MutedItalic : SpanStyle::Italic;
+                        pushSpan(line.substr(i + 1, close - i - 1), st);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+
+                // 9. Backslash escape
+                if (line[i] == L'\\' && i + 1 < n && wcschr(L"*_`~[]()#$\\", line[i + 1]) != nullptr) {
+                    acc.push_back(line[i + 1]);
+                    i += 2;
+                    continue;
+                }
+
+                acc.push_back(line[i++]);
+            }
+            flushAcc();
+            return spans;
+        }
+
+        static float measureTextW(HDC hdc, HFONT font, const std::wstring& s) {
+            if (s.empty() || !hdc || !font) return 0.0f;
+            HGDIOBJ old = SelectObject(hdc, font);
+            SIZE sz{};
+            GetTextExtentPoint32W(hdc, s.c_str(), static_cast<int>(s.size()), &sz);
+            SelectObject(hdc, old);
+            return static_cast<float>(sz.cx);
+        }
+
+        static void computeCharXs(HDC hdc, HFONT font, const std::wstring& s, std::vector<float>& outXs) {
+            outXs.resize(s.size() + 1, 0.0f);
+            if (s.empty() || !hdc || !font) return;
+            HGDIOBJ old = SelectObject(hdc, font);
+            std::vector<INT> dx(s.size(), 0);
+            SIZE sz{};
+            int fit = 0;
+            if (GetTextExtentExPointW(hdc, s.c_str(), static_cast<int>(s.size()), 0x7FFFFFFF, &fit, dx.data(), &sz)) {
+                for (size_t i = 0; i < s.size(); ++i) outXs[i + 1] = static_cast<float>(dx[i]);
+            } else {
+                float acc = 0.0f;
+                for (size_t i = 0; i < s.size(); ++i) {
+                    SIZE csz{};
+                    GetTextExtentPoint32W(hdc, &s[i], 1, &csz);
+                    acc += static_cast<float>(csz.cx);
+                    outXs[i + 1] = acc;
+                }
+            }
+            SelectObject(hdc, old);
+        }
+
+        void appendSelectableNewline() {
+            if (!selectable_text.empty() && selectable_text.back() != L'\n') {
+                selectable_text.push_back(L'\n');
+            }
+        }
+
+        // Wraps and emits a sequence of styled spans starting at (xStart, yCur), returning new yCur
+        float layoutStyledSpans(HDC hdc, const std::vector<StyledSpan>& spans,
+                                float xStart, float maxW, float yStart, float lineH, bool addNewlineAtEnd = true) {
+            if (spans.empty()) return yStart;
+
+            struct WordToken {
+                std::wstring text;
+                SpanStyle style;
+                std::wstring url;
+                float w = 0.0f;
+                bool is_space = false;
+            };
+
+            std::vector<WordToken> tokens;
+            for (const auto& sp : spans) {
+                HFONT f = meas_fonts_.fontFor(sp.style);
+                float extraPad = (sp.style == SpanStyle::Code) ? 8.0f : 0.0f;
+                if (sp.style == SpanStyle::Code) {
+                    float tw = measureTextW(hdc, f, sp.text) + extraPad;
+                    tokens.push_back({ sp.text, sp.style, sp.url, tw, false });
+                    continue;
+                }
+                size_t p = 0;
+                while (p < sp.text.size()) {
+                    bool ws = (sp.text[p] == L' ' || sp.text[p] == L'\t');
+                    size_t st = p;
+                    while (p < sp.text.size() && ((sp.text[p] == L' ' || sp.text[p] == L'\t') == ws)) p++;
+                    std::wstring piece = sp.text.substr(st, p - st);
+                    float tw = measureTextW(hdc, f, piece);
+                    tokens.push_back({ std::move(piece), sp.style, sp.url, tw, ws });
+                }
+            }
+
+            float curX = xStart;
+            float curY = yStart;
+            bool lineHasContent = false;
+
+            auto emitSeg = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url, float x, float y, float w) {
+                if (txt.empty()) return;
+                LayoutSegment seg;
+                seg.x = x;
+                seg.y = y;
+                seg.w = w;
+                seg.h = lineH;
+                seg.text = txt;
+                seg.style = st;
+                seg.url = url;
+                seg.sel_start = selectable_text.size();
+                selectable_text += txt;
+                seg.sel_end = selectable_text.size();
+                computeCharXs(hdc, meas_fonts_.fontFor(st), txt, seg.char_xs);
+                if (st == SpanStyle::Code) {
+                    for (auto& cx : seg.char_xs) cx += 4.0f;
+                }
+                segments.push_back(std::move(seg));
+            };
+
+            for (const auto& tok : tokens) {
+                if (tok.is_space && !lineHasContent) continue;
+                if (lineHasContent && (curX - xStart) + tok.w > maxW) {
+                    curY += lineH;
+                    curX = xStart;
+                    lineHasContent = false;
+                    if (!selectable_text.empty() && selectable_text.back() != L' ' && selectable_text.back() != L'\n') {
+                        selectable_text.push_back(L' ');
+                    }
+                    if (tok.is_space) continue;
+                }
+
+                // Break overlong single tokens (URLs / long identifiers) across lines
+                if (tok.w > maxW && tok.text.size() > 1) {
+                    HFONT f = meas_fonts_.fontFor(tok.style);
+                    size_t off = 0;
+                    while (off < tok.text.size()) {
+                        float avail = (std::max)(24.0f, maxW - (curX - xStart));
+                        HGDIOBJ old = SelectObject(hdc, f);
+                        int fit = 0;
+                        SIZE sz{};
+                        GetTextExtentExPointW(hdc, tok.text.c_str() + off, static_cast<int>(tok.text.size() - off),
+                            static_cast<int>(std::floor(avail)), &fit, nullptr, &sz);
+                        SelectObject(hdc, old);
+                        if (fit <= 0) fit = 1;
+                        std::wstring part = tok.text.substr(off, static_cast<size_t>(fit));
+                        float pw = measureTextW(hdc, f, part) + (tok.style == SpanStyle::Code ? 8.0f : 0.0f);
+                        emitSeg(part, tok.style, tok.url, curX, curY, pw);
+                        curX += pw;
+                        lineHasContent = true;
+                        off += static_cast<size_t>(fit);
+                        if (off < tok.text.size()) {
+                            curY += lineH;
+                            curX = xStart;
+                            lineHasContent = false;
+                        }
+                    }
+                    continue;
+                }
+
+                emitSeg(tok.text, tok.style, tok.url, curX, curY, tok.w);
+                curX += tok.w;
+                lineHasContent = true;
+            }
+
+            if (addNewlineAtEnd) appendSelectableNewline();
+            return curY + lineH;
+        }
+
+        static bool isTableSeparatorLine(const std::wstring& line) {
+            std::wstring t = trimW(line);
+            if (t.find(L'|') == std::wstring::npos || t.find(L'-') == std::wstring::npos) return false;
+            for (wchar_t c : t) {
+                if (c != L'|' && c != L'-' && c != L':' && c != L' ' && c != L'\t') return false;
+            }
+            return true;
+        }
+
+        static std::vector<std::wstring> parseTableRow(const std::wstring& line) {
+            std::wstring t = trimW(line);
+            if (!t.empty() && t.front() == L'|') t.erase(0, 1);
+            if (!t.empty() && t.back() == L'|') t.pop_back();
+            std::vector<std::wstring> cells;
+            size_t pos = 0;
+            while (pos <= t.size()) {
+                size_t bar = t.find(L'|', pos);
+                std::wstring cell = (bar == std::wstring::npos) ? t.substr(pos) : t.substr(pos, bar - pos);
+                cells.push_back(trimW(cell));
+                if (bar == std::wstring::npos) break;
+                pos = bar + 1;
+            }
+            return cells;
+        }
+
+        static bool isHorizontalRule(const std::wstring& line) {
+            std::wstring t = trimW(line);
+            if (t.size() < 3) return false;
+            wchar_t ch = t[0];
+            if (ch != L'-' && ch != L'*' && ch != L'_') return false;
+            int count = 0;
+            for (wchar_t c : t) {
+                if (c == ch) count++;
+                else if (c != L' ') return false;
+            }
+            return count >= 3;
+        }
+
+        float layoutMarkdownBlock(HDC hdc, const std::wstring& text, float xLeft, float width,
+                                  float yCur, float baseFontPx, float lineH, bool rawPlainMode = false) {
+            auto lines = splitLines(text);
+            size_t i = 0;
+
+            if (rawPlainMode) {
+                for (const auto& ln : lines) {
+                    if (ln.empty()) { yCur += lineH * 0.55f; continue; }
+                    std::vector<StyledSpan> sps = { { ln, SpanStyle::Normal, L"" } };
+                    yCur = layoutStyledSpans(hdc, sps, xLeft, width, yCur, lineH);
+                }
+                return yCur;
+            }
+
+            while (i < lines.size()) {
+                const std::wstring& rawLn = lines[i];
+                std::wstring trimmed = trimW(rawLn);
+
+                if (trimmed.empty()) {
+                    yCur += lineH * 0.45f;
+                    i++;
+                    continue;
+                }
+
+                // 1. Fenced code block ```lang
+                if (trimmed.rfind(L"```", 0) == 0) {
+                    std::wstring lang = trimW(trimmed.substr(3));
+                    std::vector<std::wstring> codeLines;
+                    i++;
+                    while (i < lines.size()) {
+                        if (trimW(lines[i]).rfind(L"```", 0) == 0) { i++; break; }
+                        codeLines.push_back(lines[i]);
+                        i++;
+                    }
+                    std::wstring fullCode;
+                    for (size_t ci = 0; ci < codeLines.size(); ++ci) {
+                        if (ci > 0) fullCode += L"\n";
+                        fullCode += codeLines[ci];
+                    }
+                    latest_code_block = fullCode;
+
+                    float codeLineH = (std::max)(15.0f, (baseFontPx - 1.5f) * 1.42f);
+                    float cardTop = yCur + 3.0f;
+                    float headerH = 26.0f;
+                    float innerY = cardTop + headerH + 6.0f;
+                    float codeX = xLeft + 10.0f;
+                    float codeMaxW = (std::max)(80.0f, width - 20.0f);
+
+                    size_t boxIdx = boxes.size();
+                    LayoutBox card;
+                    card.kind = LayoutBox::Kind::CodeCard;
+                    card.x = xLeft;
+                    card.y = cardTop;
+                    card.w = width;
+                    card.r = 8.0f;
+                    card.label = lang.empty() ? L"code" : lang;
+                    card.code_body = fullCode;
+                    boxes.push_back(std::move(card));
+
+                    if (codeLines.empty()) {
+                        innerY += codeLineH;
+                    } else {
+                        for (const auto& cl : codeLines) {
+                            if (cl.empty()) {
+                                innerY += codeLineH * 0.85f;
+                                appendSelectableNewline();
+                            } else {
+                                std::vector<StyledSpan> cs = { { cl, SpanStyle::CodeBlock, L"" } };
+                                innerY = layoutStyledSpans(hdc, cs, codeX, codeMaxW, innerY, codeLineH);
+                            }
+                        }
+                    }
+
+                    boxes[boxIdx].h = (innerY + 8.0f) - cardTop;
+                    yCur = cardTop + boxes[boxIdx].h + 8.0f;
+                    continue;
+                }
+
+                // 2. Display LaTeX math block $$ ... $$
+                if (trimmed == L"$$" || (trimmed.size() > 4 && trimmed.rfind(L"$$", 0) == 0 && trimmed.substr(trimmed.size() - 2) == L"$$")) {
+                    std::wstring expr;
+                    if (trimmed == L"$$") {
+                        i++;
+                        while (i < lines.size()) {
+                            std::wstring t2 = trimW(lines[i]);
+                            if (t2 == L"$$") { i++; break; }
+                            if (!expr.empty()) expr += L" ";
+                            expr += t2;
+                            i++;
+                        }
+                    } else {
+                        expr = trimW(trimmed.substr(2, trimmed.size() - 4));
+                        i++;
+                    }
+                    std::wstring pretty = Detail::formatLatexExpr(expr);
+                    std::vector<StyledSpan> ms = { { pretty, SpanStyle::Math, L"" } };
+                    yCur = layoutStyledSpans(hdc, ms, xLeft + 12.0f, (std::max)(60.0f, width - 24.0f), yCur + 2.0f, lineH * 1.08f);
+                    yCur += 4.0f;
+                    continue;
+                }
+
+                // 3. Markdown Table (header | row followed by |---| separator)
+                if (trimmed.find(L'|') != std::wstring::npos && i + 1 < lines.size() && isTableSeparatorLine(lines[i + 1])) {
+                    auto headerCells = parseTableRow(trimmed);
+                    i += 2;
+                    std::vector<std::vector<std::wstring>> bodyRows;
+                    while (i < lines.size()) {
+                        std::wstring rt = trimW(lines[i]);
+                        if (rt.empty() || rt.find(L'|') == std::wstring::npos) break;
+                        bodyRows.push_back(parseTableRow(rt));
+                        i++;
+                    }
+
+                    size_t numCols = headerCells.size();
+                    for (const auto& br : bodyRows) numCols = (std::max)(numCols, br.size());
+                    if (numCols > 0) {
+                        float tableTop = yCur + 4.0f;
+                        float colW = width / static_cast<float>(numCols);
+                        float cellPadX = 8.0f;
+                        float cellPadY = 5.0f;
+                        float tLineH = lineH * 0.94f;
+
+                        size_t bgBoxIdx = boxes.size();
+                        boxes.push_back({ LayoutBox::Kind::TableBg, xLeft, tableTop, width, 0.0f, 7.0f, L"", L"" });
+
+                        // Header row
+                        float hdrBottom = tableTop + cellPadY;
+                        for (size_t c = 0; c < numCols; ++c) {
+                            std::wstring cellTxt = (c < headerCells.size()) ? headerCells[c] : L"";
+                            auto sps = parseInlineMarkdown(cellTxt, SpanStyle::TableHeader);
+                            float cy = layoutStyledSpans(hdc, sps, xLeft + c * colW + cellPadX,
+                                (std::max)(24.0f, colW - cellPadX * 2.0f), tableTop + cellPadY, tLineH, false);
+                            hdrBottom = (std::max)(hdrBottom, cy);
+                            if (c + 1 < numCols) selectable_text += L"\t";
+                        }
+                        appendSelectableNewline();
+                        float hdrH = (hdrBottom + cellPadY) - tableTop;
+                        boxes.push_back({ LayoutBox::Kind::TableHeaderBg, xLeft, tableTop, width, hdrH, 7.0f, L"", L"" });
+
+                        float rowY = tableTop + hdrH;
+                        for (const auto& br : bodyRows) {
+                            boxes.push_back({ LayoutBox::Kind::TableGridLine, xLeft, rowY, width, 1.0f, 0.0f, L"", L"" });
+                            float rBottom = rowY + cellPadY;
+                            for (size_t c = 0; c < numCols; ++c) {
+                                std::wstring cellTxt = (c < br.size()) ? br[c] : L"";
+                                auto sps = parseInlineMarkdown(cellTxt, SpanStyle::Normal);
+                                float cy = layoutStyledSpans(hdc, sps, xLeft + c * colW + cellPadX,
+                                    (std::max)(24.0f, colW - cellPadX * 2.0f), rowY + cellPadY, tLineH, false);
+                                rBottom = (std::max)(rBottom, cy);
+                                if (c + 1 < numCols) selectable_text += L"\t";
+                            }
+                            appendSelectableNewline();
+                            rowY = rBottom + cellPadY;
+                        }
+
+                        boxes[bgBoxIdx].h = rowY - tableTop;
+                        yCur = rowY + 8.0f;
+                        continue;
+                    }
+                }
+
+                // 4. Horizontal Rule
+                if (isHorizontalRule(trimmed)) {
+                    boxes.push_back({ LayoutBox::Kind::HorizontalRule, xLeft, yCur + 6.0f, width, 1.0f, 0.0f, L"", L"" });
+                    yCur += 14.0f;
+                    i++;
+                    continue;
+                }
+
+                // 5. Headings (# / ## / ### / ####)
+                if (trimmed[0] == L'#') {
+                    size_t hashes = 0;
+                    while (hashes < trimmed.size() && hashes < 6 && trimmed[hashes] == L'#') hashes++;
+                    if (hashes < trimmed.size() && trimmed[hashes] == L' ') {
+                        std::wstring hTxt = trimW(trimmed.substr(hashes + 1));
+                        SpanStyle hSt = (hashes == 1) ? SpanStyle::H1 : (hashes == 2 ? SpanStyle::H2 : SpanStyle::H3);
+                        float hLineH = (hashes == 1) ? (lineH * 1.30f) : (hashes == 2 ? (lineH * 1.18f) : (lineH * 1.08f));
+                        yCur += 4.0f;
+                        auto sps = parseInlineMarkdown(hTxt, hSt);
+                        yCur = layoutStyledSpans(hdc, sps, xLeft, width, yCur, hLineH);
+                        yCur += 3.0f;
+                        i++;
+                        continue;
+                    }
+                }
+
+                // 6. Blockquote (> ...)
+                if (trimmed[0] == L'>') {
+                    float qTop = yCur + 2.0f;
+                    float qY = qTop;
+                    while (i < lines.size()) {
+                        std::wstring qt = trimW(lines[i]);
+                        if (qt.empty() || qt[0] != L'>') break;
+                        std::wstring inner = trimW(qt.substr(1));
+                        auto sps = parseInlineMarkdown(inner, SpanStyle::Muted);
+                        qY = layoutStyledSpans(hdc, sps, xLeft + 12.0f, (std::max)(60.0f, width - 14.0f), qY, lineH * 0.96f);
+                        i++;
+                    }
+                    boxes.push_back({ LayoutBox::Kind::QuoteBar, xLeft + 2.0f, qTop + 1.0f, 3.0f, (std::max)(12.0f, qY - qTop - 2.0f), 1.5f, L"", L"" });
+                    yCur = qY + 4.0f;
+                    continue;
+                }
+
+                // 7. Unordered list (- , * , • )
+                size_t indentSpaces = 0;
+                while (indentSpaces < rawLn.size() && rawLn[indentSpaces] == L' ') indentSpaces++;
+                float extraIndent = (std::min)(36.0f, static_cast<float>(indentSpaces / 2) * 14.0f);
+                if (trimmed.size() > 2 &&
+                    ((trimmed[0] == L'-' || trimmed[0] == L'*' || trimmed[0] == L'\u2022') && trimmed[1] == L' ')) {
+                    std::wstring itemBody = trimW(trimmed.substr(2));
+                    std::vector<StyledSpan> bullet = { { L"\u2022", SpanStyle::Bold, L"" } };
+                    layoutStyledSpans(hdc, bullet, xLeft + extraIndent + 4.0f, 14.0f, yCur, lineH, false);
+                    selectable_text += L" ";
+                    auto sps = parseInlineMarkdown(itemBody, SpanStyle::Normal);
+                    yCur = layoutStyledSpans(hdc, sps, xLeft + extraIndent + 18.0f,
+                        (std::max)(60.0f, width - extraIndent - 18.0f), yCur, lineH);
+                    yCur += 2.0f;
+                    i++;
+                    continue;
+                }
+
+                // 8. Ordered list (1. , 2. , ...)
+                {
+                    size_t d = 0;
+                    while (d < trimmed.size() && iswdigit(trimmed[d])) d++;
+                    if (d > 0 && d + 1 < trimmed.size() && (trimmed[d] == L'.' || trimmed[d] == L')') && trimmed[d + 1] == L' ') {
+                        std::wstring numLbl = trimmed.substr(0, d + 1);
+                        std::wstring itemBody = trimW(trimmed.substr(d + 2));
+                        float numW = (std::max)(20.0f, measureTextW(hdc, meas_fonts_.bold, numLbl) + 6.0f);
+                        std::vector<StyledSpan> numSp = { { numLbl, SpanStyle::Bold, L"" } };
+                        layoutStyledSpans(hdc, numSp, xLeft + extraIndent + 2.0f, numW, yCur, lineH, false);
+                        selectable_text += L" ";
+                        auto sps = parseInlineMarkdown(itemBody, SpanStyle::Normal);
+                        yCur = layoutStyledSpans(hdc, sps, xLeft + extraIndent + numW + 2.0f,
+                            (std::max)(60.0f, width - extraIndent - numW - 2.0f), yCur, lineH);
+                        yCur += 2.0f;
+                        i++;
+                        continue;
+                    }
+                }
+
+                // 9. Standard paragraph line
+                auto sps = parseInlineMarkdown(trimmed, SpanStyle::Normal);
+                yCur = layoutStyledSpans(hdc, sps, xLeft, width, yCur, lineH);
+                yCur += 2.0f;
+                i++;
+            }
+            return yCur;
+        }
+
+        struct ParsedTurn {
+            std::wstring tag;
+            std::vector<std::wstring> images;
+            std::wstring quote;
+            std::wstring body;
+        };
+
+        static std::vector<ParsedTurn> parseTurns(const std::wstring& raw) {
+            std::vector<ParsedTurn> out;
+            if (raw.empty()) return out;
+
+            size_t pos = 0;
+            if (raw.find(kTurnMark) == std::wstring::npos) {
+                out.push_back({ L"AI", {}, L"", raw });
+                return out;
+            }
+
+            while (pos < raw.size()) {
+                size_t tm = raw.find(kTurnMark, pos);
+                if (tm == std::wstring::npos) break;
+                size_t fm = raw.find(kFieldMark, tm + 1);
+                if (fm == std::wstring::npos) break;
+                size_t nextTm = raw.find(kTurnMark, fm + 1);
+
+                ParsedTurn pt;
+                pt.tag = raw.substr(tm + 1, fm - (tm + 1));
+                std::wstring payload = (nextTm == std::wstring::npos)
+                    ? raw.substr(fm + 1)
+                    : raw.substr(fm + 1, nextTm - (fm + 1));
+
+                size_t p = 0;
+                if (p < payload.size() && payload[p] == kImgMark) {
+                    size_t endI = payload.find(kImgMark, p + 1);
+                    if (endI != std::wstring::npos) {
+                        std::wstring joined = payload.substr(p + 1, endI - (p + 1));
+                        size_t cur = 0;
+                        while (cur <= joined.size()) {
+                            size_t sep = joined.find(kFieldMark, cur);
+                            std::wstring ip = trimW((sep == std::wstring::npos) ? joined.substr(cur) : joined.substr(cur, sep - cur));
+                            if (!ip.empty()) pt.images.push_back(std::move(ip));
+                            if (sep == std::wstring::npos) break;
+                            cur = sep + 1;
+                        }
+                        p = endI + 1;
+                    }
+                }
+                if (p < payload.size() && payload[p] == kQuoteMark) {
+                    size_t endQ = payload.find(kQuoteMark, p + 1);
+                    if (endQ != std::wstring::npos) {
+                        pt.quote = trimW(payload.substr(p + 1, endQ - (p + 1)));
+                        p = endQ + 1;
+                    }
+                }
+                pt.body = payload.substr(p);
+                out.push_back(std::move(pt));
+                if (nextTm == std::wstring::npos) break;
+                pos = nextTm;
+            }
+            return out;
+        }
+
+    public:
+        void invalidate() {
+            valid_ = false;
+        }
+
+        void ensureBuilt(HDC hdc, const std::wstring& rawTranscript, float width, float baseFontPx,
+                         const std::wstring& fontFamily, int chatStyle, int lineSpacing) {
+            if (valid_ && key_raw_ == rawTranscript && std::abs(key_w_ - width) < 0.5f &&
+                std::abs(key_font_px_ - baseFontPx) < 0.1f && key_family_ == fontFamily &&
+                key_chat_style_ == chatStyle && key_spacing_ == lineSpacing) {
+                return;
+            }
+
+            key_raw_ = rawTranscript;
+            key_w_ = width;
+            key_font_px_ = baseFontPx;
+            key_family_ = fontFamily;
+            key_chat_style_ = chatStyle;
+            key_spacing_ = lineSpacing;
+            valid_ = true;
+            version++;
+
+            boxes.clear();
+            segments.clear();
+            selectable_text.clear();
+            latest_code_block.clear();
+            code_copy_hits.clear();
+            link_hits.clear();
+            image_action_hits.clear();
+            total_height = 0.0f;
+            last_turn_y = 0.0f;
+
+            meas_fonts_.ensure(fontFamily, baseFontPx);
+            float lineH = (std::max)(16.0f, baseFontPx * spacingFactor(lineSpacing));
+            float y = 4.0f;
+
+            auto turns = parseTurns(rawTranscript);
+            for (size_t ti = 0; ti < turns.size(); ++ti) {
+                const auto& t = turns[ti];
+                if (ti > 0) {
+                    y += 8.0f;
+                    appendSelectableNewline();
+                }
+                if (t.tag == L"USER" || ti == turns.size() - 1) {
+                    last_turn_y = (std::max)(0.0f, y - 4.0f);
+                }
+
+                if (t.tag == L"USER") {
+                    // Render attached images above user text if any
+                    if (!t.images.empty()) {
+                        float imgX = 6.0f;
+                        float imgMaxH = 128.0f;
+                        float rowMaxH = 0.0f;
+                        for (const auto& ip : t.images) {
+                            Gdiplus::Bitmap* bmp = nullptr;
+                            int sw = 0, sh = 0;
+                            float dw = 120.0f, dh = 96.0f;
+                            if (Detail::ImageCache::instance().getBitmapAndDims(ip, 360, 240, bmp, sw, sh) && sw > 0 && sh > 0) {
+                                float aspect = static_cast<float>(sw) / static_cast<float>(sh);
+                                dh = (std::min)(imgMaxH, (std::max)(72.0f, 110.0f));
+                                dw = std::clamp(dh * aspect, 76.0f, (std::min)(220.0f, width - 16.0f));
+                            }
+                            if (imgX + dw > width - 4.0f && imgX > 6.0f) {
+                                y += rowMaxH + 8.0f;
+                                imgX = 6.0f;
+                                rowMaxH = 0.0f;
+                            }
+                            boxes.push_back({ LayoutBox::Kind::InlineImage, imgX, y, dw, dh, 8.0f, ip, L"" });
+                            imgX += dw + 10.0f;
+                            rowMaxH = (std::max)(rowMaxH, dh);
+                        }
+                        if (rowMaxH > 0.0f) y += rowMaxH + 8.0f;
+                    }
+
+                    if (!t.quote.empty()) {
+                        float qtTop = y;
+                        std::vector<StyledSpan> qsp = { { L"\"" + t.quote + L"\"", SpanStyle::MutedItalic, L"" } };
+                        float qtEnd = layoutStyledSpans(hdc, qsp, 14.0f, (std::max)(60.0f, width - 22.0f), qtTop, lineH * 0.92f);
+                        boxes.push_back({ LayoutBox::Kind::QuoteBar, 4.0f, qtTop + 1.0f, 2.5f, (std::max)(12.0f, qtEnd - qtTop - 2.0f), 1.2f, L"", L"" });
+                        y = qtEnd + 4.0f;
+                    }
+
+                    if (!t.body.empty()) {
+                        if (chatStyle == 0) {
+                            // User Pill
+                            float pillTop = y;
+                            size_t bIdx = boxes.size();
+                            boxes.push_back({ LayoutBox::Kind::UserPill, 0.0f, pillTop, width, 0.0f, 9.0f, L"", L"" });
+                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 24.0f), pillTop + 7.0f, baseFontPx, lineH, true);
+                            boxes[bIdx].h = (endY + 5.0f) - pillTop;
+                            y = pillTop + boxes[bIdx].h + 4.0f;
+                        } else if (chatStyle == 1) {
+                            // Hairline
+                            float endY = layoutMarkdownBlock(hdc, t.body, 4.0f, (std::max)(60.0f, width - 8.0f), y, baseFontPx, lineH, true);
+                            boxes.push_back({ LayoutBox::Kind::UserHairline, 4.0f, endY + 4.0f, width - 8.0f, 1.0f, 0.0f, L"", L"" });
+                            y = endY + 10.0f;
+                        } else {
+                            // Indented with accent bar
+                            float barTop = y;
+                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 16.0f), y, baseFontPx, lineH, true);
+                            boxes.push_back({ LayoutBox::Kind::UserAccentBar, 2.0f, barTop + 2.0f, 3.0f, (std::max)(14.0f, endY - barTop - 4.0f), 1.5f, L"", L"" });
+                            y = endY + 4.0f;
+                        }
+                    }
+                } else if (t.tag == L"INFO") {
+                    float boxTop = y;
+                    size_t bIdx = boxes.size();
+                    boxes.push_back({ LayoutBox::Kind::InfoBanner, 0.0f, boxTop, width, 0.0f, 8.0f, L"", L"" });
+                    std::vector<StyledSpan> isp = { { t.body, SpanStyle::Muted, L"" } };
+                    float endY = layoutStyledSpans(hdc, isp, 11.0f, (std::max)(60.0f, width - 22.0f), boxTop + 7.0f, lineH * 0.96f);
+                    boxes[bIdx].h = (endY + 5.0f) - boxTop;
+                    y = boxTop + boxes[bIdx].h + 4.0f;
+                } else if (t.tag == L"RAW") {
+                    y = layoutMarkdownBlock(hdc, t.body, 4.0f, (std::max)(60.0f, width - 8.0f), y, baseFontPx, lineH, true);
+                } else {
+                    // AI Markdown turn
+                    y = layoutMarkdownBlock(hdc, t.body, 4.0f, (std::max)(60.0f, width - 8.0f), y, baseFontPx, lineH, false);
+                }
+            }
+
+            total_height = y + 8.0f;
+        }
+
+        size_t hitTestChar(float docX, float docY) const {
+            if (segments.empty()) return 0;
+
+            const LayoutSegment* best = nullptr;
+            float bestDist = 1e9f;
+
+            for (const auto& seg : segments) {
+                float dy = 0.0f;
+                if (docY < seg.y) dy = seg.y - docY;
+                else if (docY > seg.y + seg.h) dy = docY - (seg.y + seg.h);
+
+                float dx = 0.0f;
+                if (docX < seg.x) dx = seg.x - docX;
+                else if (docX > seg.x + seg.w) dx = docX - (seg.x + seg.w);
+
+                float dist = dy * 100.0f + dx;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = &seg;
+                }
+            }
+            if (!best || best->char_xs.empty()) return 0;
+
+            float relX = docX - best->x;
+            size_t bestOff = 0;
+            float bestXDiff = 1e9f;
+            for (size_t i = 0; i < best->char_xs.size(); ++i) {
+                float d = std::abs(best->char_xs[i] - relX);
+                if (d < bestXDiff) {
+                    bestXDiff = d;
+                    bestOff = i;
+                }
+            }
+            return (std::min)(selectable_text.size(), best->sel_start + bestOff);
+        }
+
+        std::pair<size_t, size_t> wordBoundsAt(size_t idx) const {
+            if (selectable_text.empty()) return { 0, 0 };
+            size_t n = selectable_text.size();
+            size_t p = (std::min)(idx, n > 0 ? n - 1 : 0);
+            auto isWord = [](wchar_t c) { return iswalnum(c) || c == L'_'; };
+            size_t a = p, b = p;
+            if (isWord(selectable_text[p])) {
+                while (a > 0 && isWord(selectable_text[a - 1])) a--;
+                while (b < n && isWord(selectable_text[b])) b++;
+            } else {
+                while (a > 0 && !iswspace(selectable_text[a - 1]) && !isWord(selectable_text[a - 1])) a--;
+                while (b < n && !iswspace(selectable_text[b]) && !isWord(selectable_text[b])) b++;
+            }
+            return { a, b };
+        }
+
+        std::wstring getSelectedText(size_t a, size_t b) const {
+            if (a == b || selectable_text.empty()) return L"";
+            size_t s = (std::min)(a, b);
+            size_t e = (std::min)(selectable_text.size(), (std::max)(a, b));
+            return (e > s) ? selectable_text.substr(s, e - s) : L"";
+        }
+
+        bool getSelectionViewportRect(size_t a, size_t b, float scrollY, RECT& outRel) const {
+            if (a == b || segments.empty()) return false;
+            size_t s = (std::min)(a, b);
+            size_t e = (std::max)(a, b);
+            bool found = false;
+            float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+
+            for (const auto& seg : segments) {
+                if (seg.sel_end <= s || seg.sel_start >= e) continue;
+                size_t lo = (std::max)(s, seg.sel_start) - seg.sel_start;
+                size_t hi = (std::min)(e, seg.sel_end) - seg.sel_start;
+                if (lo >= seg.char_xs.size() || hi >= seg.char_xs.size()) continue;
+                float x1 = seg.x + seg.char_xs[lo];
+                float x2 = seg.x + seg.char_xs[hi];
+                float y1 = seg.y - scrollY;
+                float y2 = seg.y + seg.h - scrollY;
+                minX = (std::min)(minX, x1);
+                minY = (std::min)(minY, y1);
+                maxX = (std::max)(maxX, x2);
+                maxY = (std::max)(maxY, y2);
+                found = true;
+            }
+            if (!found) return false;
+            outRel = {
+                static_cast<LONG>(std::floor(minX)),
+                static_cast<LONG>(std::floor(minY)),
+                static_cast<LONG>(std::ceil(maxX)),
+                static_cast<LONG>(std::ceil(maxY))
+            };
+            return true;
+        }
+    };
+
+    // ==================== CLEARTYPE VIEWPORT CACHE ====================
+    struct ViewportCache {
+        uint32_t* bits = nullptr;
+        int w = 0;
+        int h = 0;
+
+    private:
+        HDC dc_ = nullptr;
+        HBITMAP bmp_ = nullptr;
+        HBITMAP old_ = nullptr;
+        FontBucket fonts_;
+
+        bool valid_ = false;
+        uint64_t last_ver_ = 0;
+        int last_scroll_px_ = -999999;
+        COLORREF last_bg_ = 0;
+        COLORREF last_acc_ = 0;
+        COLORREF last_fg_ = 0;
+        std::wstring last_copied_;
+        size_t last_sel_a_ = 0;
+        size_t last_sel_b_ = 0;
+
+        bool ensureSurface(HDC refDC, int nw, int nh) {
+            if (dc_ && bmp_ && bits && w == nw && h == nh) return true;
+            destroy();
+            if (nw <= 0 || nh <= 0) return false;
+            dc_ = CreateCompatibleDC(refDC);
+            if (!dc_) return false;
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = nw;
+            bmi.bmiHeader.biHeight = -nh;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            void* rawBits = nullptr;
+            bmp_ = CreateDIBSection(dc_, &bmi, DIB_RGB_COLORS, &rawBits, nullptr, 0);
+            if (!bmp_ || !rawBits) {
+                destroy();
+                return false;
+            }
+            old_ = static_cast<HBITMAP>(SelectObject(dc_, bmp_));
+            bits = static_cast<uint32_t*>(rawBits);
+            w = nw;
+            h = nh;
+            return true;
+        }
+
+    public:
+        ~ViewportCache() { destroy(); }
+
+        void invalidate() {
+            valid_ = false;
+        }
+
+        void destroy() {
+            if (dc_) {
+                if (old_) SelectObject(dc_, old_);
+                if (bmp_) DeleteObject(bmp_);
+                DeleteDC(dc_);
+            }
+            dc_ = nullptr;
+            bmp_ = nullptr;
+            old_ = nullptr;
+            bits = nullptr;
+            w = 0;
+            h = 0;
+            valid_ = false;
+            fonts_.destroy();
+        }
+
+        void ensureRendered(HDC refDC, DocumentLayout& layout, int viewW, int viewH,
+                            float scrollY, const AppConfig& cfg,
+                            const std::wstring& copiedCodeSnippet,
+                            size_t selAnchor, size_t selPos) {
+            int scrollPx = static_cast<int>(std::round(scrollY));
+            COLORREF fgCol = cfg.effectiveTextColor();
+            if (valid_ && bits && w == viewW && h == viewH &&
+                last_ver_ == layout.version && last_scroll_px_ == scrollPx &&
+                last_bg_ == cfg.bg_color && last_acc_ == cfg.accent_color && last_fg_ == fgCol &&
+                last_copied_ == copiedCodeSnippet && last_sel_a_ == selAnchor && last_sel_b_ == selPos) {
+                return;
+            }
+
+            if (!ensureSurface(refDC, viewW, viewH)) return;
+
+            valid_ = true;
+            last_ver_ = layout.version;
+            last_scroll_px_ = scrollPx;
+            last_bg_ = cfg.bg_color;
+            last_acc_ = cfg.accent_color;
+            last_fg_ = fgCol;
+            last_copied_ = copiedCodeSnippet;
+            last_sel_a_ = selAnchor;
+            last_sel_b_ = selPos;
+
+            layout.code_copy_hits.clear();
+            layout.link_hits.clear();
+            layout.image_action_hits.clear();
+
+            float baseFontPx = (std::max)(12.0f, static_cast<float>(cfg.font_size) - 2.0f);
+            fonts_.ensure(cfg.font_family, baseFontPx);
+
+            bool isLight = cfg.isLightTheme();
+            COLORREF bgCol  = cfg.bg_color;
+            COLORREF accCol = cfg.accent_color;
+            COLORREF mutCol = cfg.effectiveMutedColor();
+            COLORREF pillBg = isLight ? blendColor(bgCol, accCol, 28) : blendColor(bgCol, RGB(255, 255, 255), 18);
+            COLORREF codeBg = isLight ? blendColor(bgCol, RGB(0, 0, 0), 14) : blendColor(bgCol, RGB(0, 0, 0), 72);
+            COLORREF codeHdrBg = isLight ? blendColor(bgCol, RGB(0, 0, 0), 24) : blendColor(bgCol, RGB(255, 255, 255), 12);
+            COLORREF inlineCodeBg = isLight ? blendColor(bgCol, RGB(0, 0, 0), 20) : blendColor(bgCol, RGB(255, 255, 255), 22);
+            COLORREF tableBg = isLight ? blendColor(bgCol, RGB(0, 0, 0), 8) : blendColor(bgCol, RGB(255, 255, 255), 10);
+            COLORREF tableHdrBg = isLight ? blendColor(bgCol, accCol, 32) : blendColor(bgCol, accCol, 36);
+            COLORREF infoBg = isLight ? blendColor(bgCol, accCol, 20) : blendColor(bgCol, RGB(255, 255, 255), 14);
+            COLORREF linkCol = isLight ? blendColor(accCol, RGB(0, 0, 0), 35) : blendColor(accCol, RGB(255, 255, 255), 55);
+            COLORREF mathCol = isLight ? blendColor(accCol, RGB(0, 0, 0), 50) : blendColor(accCol, RGB(255, 255, 255), 95);
+            COLORREF selBg = isLight ? blendColor(bgCol, accCol, 85) : blendColor(bgCol, accCol, 95);
+
+            // Store deferred labels to draw cleanly in the GDI ClearType text pass
+            struct BadgeText {
+                RECT rc;
+                std::wstring text;
+                COLORREF col;
+                int align;
+            };
+            std::vector<BadgeText> badgeTexts;
+
+            // ==================== PASS 1: GDI+ BOXES, BORDERS, IMAGES & HIGHLIGHTS ====================
+            {
+                Gdiplus::Bitmap canvas(viewW, viewH, viewW * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(bits));
+                Gdiplus::Graphics g(&canvas);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                g.Clear(toGdipColor(bgCol, 255));
+
+                for (const auto& bx : layout.boxes) {
+                    float by = bx.y - scrollY;
+                    if (by + bx.h < -8.0f || by > static_cast<float>(viewH) + 8.0f) continue;
+
+                    switch (bx.kind) {
+                    case LayoutBox::Kind::UserPill: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(pillBg, 255));
+                        Gdiplus::Pen pen(toGdipColor(accCol, 65), 1.0f);
+                        g.FillPath(&br, &p);
+                        g.DrawPath(&pen, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::UserHairline:
+                    case LayoutBox::Kind::HorizontalRule: {
+                        Gdiplus::Pen pen(Gdiplus::Color(isLight ? 38 : 34, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.DrawLine(&pen, bx.x, by, bx.x + bx.w, by);
+                        break;
+                    }
+                    case LayoutBox::Kind::UserAccentBar:
+                    case LayoutBox::Kind::QuoteBar: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(accCol, bx.kind == LayoutBox::Kind::UserAccentBar ? 230 : 175));
+                        g.FillPath(&br, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::InfoBanner: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(infoBg, 255));
+                        Gdiplus::Pen pen(Gdiplus::Color(isLight ? 36 : 32, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&br, &p);
+                        g.DrawPath(&pen, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::CodeCard: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(codeBg, 255));
+                        g.FillPath(&br, &p);
+
+                        // Top header bar
+                        Gdiplus::GraphicsState st = g.Save();
+                        g.SetClip(&p, Gdiplus::CombineModeIntersect);
+                        Gdiplus::SolidBrush hbr(toGdipColor(codeHdrBg, 255));
+                        g.FillRectangle(&hbr, bx.x, by, bx.w, 26.0f);
+                        g.Restore(st);
+
+                        Gdiplus::Pen borderPen(Gdiplus::Color(isLight ? 42 : 40, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.DrawPath(&borderPen, &p);
+
+                        // Language label (left)
+                        badgeTexts.push_back({
+                            { static_cast<LONG>(bx.x + 10.0f), static_cast<LONG>(by), static_cast<LONG>(bx.x + bx.w - 72.0f), static_cast<LONG>(by + 26.0f) },
+                            bx.label, mutCol, 0
+                        });
+
+                        // Copy / Copied button (right)
+                        bool copied = (!copiedCodeSnippet.empty() && copiedCodeSnippet == bx.code_body);
+                        float btnW = copied ? 58.0f : 48.0f;
+                        float btnH = 19.0f;
+                        float btnX = bx.x + bx.w - btnW - 7.0f;
+                        float btnY = by + 3.5f;
+                        Gdiplus::GraphicsPath bp;
+                        addRoundedPath(bp, btnX, btnY, btnW, btnH, 5.0f);
+                        Gdiplus::SolidBrush bBg(copied ? toGdipColor(accCol, 65) : Gdiplus::Color(24, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen bPen(copied ? toGdipColor(accCol, 165) : Gdiplus::Color(44, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&bBg, &bp);
+                        g.DrawPath(&bPen, &bp);
+
+                        RECT hitRc{ static_cast<LONG>(btnX), static_cast<LONG>(btnY), static_cast<LONG>(btnX + btnW), static_cast<LONG>(btnY + btnH) };
+                        layout.code_copy_hits.push_back({ hitRc, bx.code_body });
+                        badgeTexts.push_back({ hitRc, copied ? L"Copied" : L"Copy", copied ? accCol : fgCol, 1 });
+                        break;
+                    }
+                    case LayoutBox::Kind::TableBg: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(tableBg, 255));
+                        Gdiplus::Pen pen(Gdiplus::Color(isLight ? 40 : 38, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&br, &p);
+                        g.DrawPath(&pen, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::TableHeaderBg: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::SolidBrush br(toGdipColor(tableHdrBg, 255));
+                        g.FillPath(&br, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::TableGridLine: {
+                        Gdiplus::Pen pen(Gdiplus::Color(isLight ? 30 : 28, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.DrawLine(&pen, bx.x + 1.0f, by, bx.x + bx.w - 1.0f, by);
+                        break;
+                    }
+                    case LayoutBox::Kind::InlineImage: {
+                        drawRoundedImage(g, bx.label, bx.x, by, bx.w, bx.h, bx.r, true, 320, 220);
+                        Gdiplus::GraphicsPath ip;
+                        addRoundedPath(ip, bx.x, by, bx.w, bx.h, bx.r);
+                        Gdiplus::Pen iPen(toGdipColor(accCol, 85), 1.0f);
+                        g.DrawPath(&iPen, &ip);
+
+                        // Bottom-right Copy / Open mini overlay buttons
+                        bool copiedImg = (!copiedCodeSnippet.empty() && copiedCodeSnippet == bx.label);
+                        float bH = 18.0f;
+                        float openW = 36.0f;
+                        float copyW = copiedImg ? 46.0f : 36.0f;
+                        float oX = bx.x + bx.w - openW - 4.0f;
+                        float cX = oX - copyW - 4.0f;
+                        float bY = by + bx.h - bH - 4.0f;
+
+                        auto drawImgBtn = [&](float rx, float rw, const wchar_t* lbl, bool isOpen) {
+                            Gdiplus::GraphicsPath bp;
+                            addRoundedPath(bp, rx, bY, rw, bH, 5.0f);
+                            Gdiplus::SolidBrush bBg(Gdiplus::Color(205, 18, 20, 26));
+                            g.FillPath(&bBg, &bp);
+                            RECT rc{ static_cast<LONG>(rx), static_cast<LONG>(bY), static_cast<LONG>(rx + rw), static_cast<LONG>(bY + bH) };
+                            layout.image_action_hits.push_back({ rc, bx.label, isOpen });
+                            badgeTexts.push_back({ rc, lbl, RGB(242, 244, 250), 1 });
+                        };
+                        if (bx.w >= 96.0f) {
+                            drawImgBtn(cX, copyW, copiedImg ? L"Copied" : L"Copy", false);
+                            drawImgBtn(oX, openW, L"Open", true);
+                        }
+                        break;
+                    }
+                    }
+                }
+
+                // Inline code pills & text selection highlights
+                size_t selS = (std::min)(selAnchor, selPos);
+                size_t selE = (std::max)(selAnchor, selPos);
+                bool hasSel = (selS != selE);
+
+                for (const auto& seg : layout.segments) {
+                    float sy = seg.y - scrollY;
+                    if (sy + seg.h < -4.0f || sy > static_cast<float>(viewH) + 4.0f) continue;
+
+                    if (seg.style == SpanStyle::Code) {
+                        Gdiplus::GraphicsPath cp;
+                        addRoundedPath(cp, seg.x, sy + 1.0f, seg.w, seg.h - 2.0f, 4.0f);
+                        Gdiplus::SolidBrush cBr(toGdipColor(inlineCodeBg, 255));
+                        g.FillPath(&cBr, &cp);
+                    }
+
+                    if (hasSel && seg.sel_end > selS && seg.sel_start < selE) {
+                        size_t lo = (std::max)(selS, seg.sel_start) - seg.sel_start;
+                        size_t hi = (std::min)(selE, seg.sel_end) - seg.sel_start;
+                        if (lo < seg.char_xs.size() && hi < seg.char_xs.size()) {
+                            float hx1 = seg.x + seg.char_xs[lo];
+                            float hx2 = seg.x + seg.char_xs[hi];
+                            Gdiplus::SolidBrush sBr(toGdipColor(selBg, 210));
+                            g.FillRectangle(&sBr, hx1, sy, (std::max)(2.0f, hx2 - hx1), seg.h);
+                        }
+                    }
+                }
+            }
+
+            // ==================== PASS 2: CRISP GDI CLEARTYPE TEXT ====================
+            {
+                int saved = SaveDC(dc_);
+                SetBkMode(dc_, TRANSPARENT);
+                RECT fullClip{ 0, 0, viewW, viewH };
+
+                for (const auto& seg : layout.segments) {
+                    float sy = seg.y - scrollY;
+                    if (sy + seg.h < -4.0f || sy > static_cast<float>(viewH) + 4.0f) continue;
+
+                    HFONT font = fonts_.fontFor(seg.style);
+                    COLORREF col = fgCol;
+                    if (seg.style == SpanStyle::Link) col = linkCol;
+                    else if (seg.style == SpanStyle::Math) col = mathCol;
+                    else if (seg.style == SpanStyle::Muted || seg.style == SpanStyle::MutedItalic || seg.style == SpanStyle::Strike) col = mutCol;
+                    else if (seg.style == SpanStyle::Code) col = isLight ? blendColor(accCol, RGB(0, 0, 0), 65) : blendColor(accCol, RGB(255, 255, 255), 110);
+
+                    HGDIOBJ oldF = SelectObject(dc_, font);
+                    SetTextColor(dc_, col);
+
+                    SIZE sz{};
+                    GetTextExtentPoint32W(dc_, seg.text.c_str(), static_cast<int>(seg.text.size()), &sz);
+                    int drawX = static_cast<int>(std::round(seg.x + (seg.style == SpanStyle::Code ? 4.0f : 0.0f)));
+                    int drawY = static_cast<int>(std::round(sy + (seg.h - sz.cy) * 0.5f));
+
+                    ExtTextOutW(dc_, drawX, drawY, ETO_CLIPPED, &fullClip,
+                        seg.text.c_str(), static_cast<UINT>(seg.text.size()), nullptr);
+
+                    if (seg.style == SpanStyle::Link) {
+                        HPEN uPen = CreatePen(PS_SOLID, 1, col);
+                        HGDIOBJ oldP = SelectObject(dc_, uPen);
+                        int uy = drawY + sz.cy - 1;
+                        MoveToEx(dc_, drawX, uy, nullptr);
+                        LineTo(dc_, drawX + sz.cx, uy);
+                        SelectObject(dc_, oldP);
+                        DeleteObject(uPen);
+
+                        RECT lrc{ drawX, static_cast<LONG>(std::floor(sy)), drawX + sz.cx, static_cast<LONG>(std::ceil(sy + seg.h)) };
+                        layout.link_hits.push_back({ lrc, seg.url });
+                    } else if (seg.style == SpanStyle::Strike) {
+                        HPEN sPen = CreatePen(PS_SOLID, 1, col);
+                        HGDIOBJ oldP = SelectObject(dc_, sPen);
+                        int midY = drawY + sz.cy / 2;
+                        MoveToEx(dc_, drawX, midY, nullptr);
+                        LineTo(dc_, drawX + sz.cx, midY);
+                        SelectObject(dc_, oldP);
+                        DeleteObject(sPen);
+                    }
+
+                    SelectObject(dc_, oldF);
+                }
+
+                // Draw code header language & Copy/Open badge texts
+                HGDIOBJ oldF = SelectObject(dc_, fonts_.small_ui);
+                for (const auto& bt : badgeTexts) {
+                    SetTextColor(dc_, bt.col);
+                    SIZE sz{};
+                    GetTextExtentPoint32W(dc_, bt.text.c_str(), static_cast<int>(bt.text.size()), &sz);
+                    int dx = bt.rc.left;
+                    if (bt.align == 1) dx = bt.rc.left + ((bt.rc.right - bt.rc.left) - sz.cx) / 2;
+                    int dy = bt.rc.top + ((bt.rc.bottom - bt.rc.top) - sz.cy) / 2;
+                    ExtTextOutW(dc_, dx, dy, ETO_CLIPPED, &bt.rc, bt.text.c_str(), static_cast<UINT>(bt.text.size()), nullptr);
+                }
+                SelectObject(dc_, oldF);
+
+                RestoreDC(dc_, saved);
+            }
+
+            // ==================== PASS 3: ENSURE OPAQUE 0xFF ALPHA FOR FAST COMPOSITING ====================
+            GdiFlush();
+            size_t totalPx = static_cast<size_t>(viewW) * static_cast<size_t>(viewH);
+            for (size_t i = 0; i < totalPx; ++i) {
+                bits[i] |= 0xFF000000u;
+            }
+        }
+    };
+
+} // namespace QpMarkdown

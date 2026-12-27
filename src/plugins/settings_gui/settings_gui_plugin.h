@@ -1,6 +1,9 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -10,12 +13,17 @@
 #include <filesystem>
 #include <vector>
 #include <set>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <memory>
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
 #include "../../core/shell_utils.h"
+#include "../../core/http_utils.h"
 #include "../../core/line_icons.h"
 
 class SettingsGuiPlugin : public IPlugin {
@@ -44,17 +52,29 @@ class SettingsGuiPlugin : public IPlugin {
     int prev_buf_w_ = 0;
     int prev_buf_h_ = 0;
 
-    // 4 clean tabs: 0=General, 1=Appearance, 2=Quick-Dock, 3=Search & Rules
+    // 5 clean tabs: 0=General, 1=Appearance, 2=Groq AI, 3=Quick-Dock, 4=Search & Rules
     int active_tab_ = 0;
+    bool syncing_ai_ui_ = false;
+    bool manage_models_view_ = false;
+    std::wstring ui_shown_model_;
+    std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
+
+    // Live Groq /models fetch state
+    std::shared_ptr<std::atomic<bool>> dlg_alive_;
+    std::mutex models_mtx_;
+    std::wstring fetched_model_status_;
+    bool models_loaded_once_ = false;
+    bool models_loading_ = false;
 
     static constexpr int WIN_W = 920;
     static constexpr int WIN_H = 680;
     static constexpr int SIDEBAR_W = 186;
     static constexpr int FOOTER_H = 56;
-    static constexpr int NUM_TABS = 4;
+    static constexpr int NUM_TABS = 5;
     static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
+    static constexpr UINT WM_MODELS_LOADED = WM_APP + 20;
     bool is_dragging_slider_ = false;
 
     enum {
@@ -71,6 +91,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ANIM_FADE,
         IDC_ANIM_HEIGHT,
         IDC_ANIM_SEL,
+        IDC_ANIM_SCROLL,
 
         // Tab 1: Appearance
         IDC_THEME_BASE = 430, // 430..437
@@ -112,7 +133,39 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_ICONSZ,
         IDC_ICON_CLEAR_BTN,
 
-        // Tab 2: Quick-Dock
+        // Tab 2: Groq AI
+        IDC_AI_KEY_LABEL = 520,
+        IDC_API_KEY,
+        IDC_CLEAR_KEY,
+        IDC_REFRESH_MODELS,
+        IDC_MANAGE_MODELS,
+        IDC_AI_MODEL_LABEL,
+        IDC_AI_MODEL,
+        IDC_AI_MAXTOK_LABEL,
+        IDC_AI_MAXTOK,
+        IDC_AI_THINK_LABEL,
+        IDC_AI_THINKING,
+        IDC_AI_FAILOVER,
+        IDC_SHOW_THINK,
+        IDC_MODEL_STATUS,
+        IDC_MGR_SUBTITLE,
+        IDC_MGR_CUSTOM_EDIT,
+        IDC_MGR_CUSTOM_ADD,
+        IDC_MGR_LIST,
+        IDC_MGR_ENABLE_ALL,
+        IDC_MGR_ONLY_PRIMARY,
+        IDC_MGR_BACK,
+        IDC_AI_INPUT_POS,
+        IDC_CHAT_STYLE,
+        IDC_CHAT_SPACING,
+        IDC_CHAT_SCROLLBAR,
+        IDC_SLD_CHATH,
+        IDC_VAL_CHATH,
+        IDC_CHAT_SHOW_MODEL,
+        IDC_OPEN_HISTORY,
+        IDC_CLEAR_HISTORY,
+
+        // Tab 3: Quick-Dock
         IDC_DOCK_ENABLE = 580,
         IDC_DOCK_STYLE,
         IDC_DOCK_POS,
@@ -121,7 +174,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_DOCK_RESET,
         IDC_DOCK_EDIT,
 
-        // Tab 3: Search & Rules
+        // Tab 4: Search & Rules
         IDC_FOLDERS = 620,
         IDC_ADD_FOLDER,
         IDC_BANGS,
@@ -173,6 +226,18 @@ private:
         return s;
     }
 
+    static std::wstring getHistoryPath() {
+        return (std::filesystem::path(AppConfig::getDataDir()) / L"ai_history.txt").wstring();
+    }
+
+    static std::wstring getSessionsPath() {
+        return (std::filesystem::path(AppConfig::getDataDir()) / L"ai_sessions.dat").wstring();
+    }
+
+    static std::wstring getAiImagesDirPath() {
+        return (std::filesystem::path(AppConfig::getDataDir()) / L"ai_images").wstring();
+    }
+
     static COLORREF shadeColor(COLORREF c, int delta) {
         int r = std::clamp((int)GetRValue(c) + delta, 0, 255);
         int g = std::clamp((int)GetGValue(c) + delta, 0, 255);
@@ -217,6 +282,318 @@ private:
         }
     }
 
+    // ==================== GROQ LIVE /models FETCH & JSON PARSING ====================
+    static std::string toLowerAscii(std::string s) {
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s;
+    }
+
+    static void skipJsonWs(const std::string& json, size_t& pos) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+    }
+
+    static std::string readJsonStr(const std::string& json, size_t& pos) {
+        std::string out;
+        while (pos < json.size()) {
+            char c = json[pos++];
+            if (c == '"') break;
+            if (c == '\\' && pos < json.size()) {
+                char e = json[pos++];
+                if (e == 'n') out.push_back('\n');
+                else if (e == 'r') {}
+                else if (e == 't') out.push_back('\t');
+                else out.push_back(e);
+            } else out.push_back(c);
+        }
+        return out;
+    }
+
+    static void skipJsonValue(const std::string& json, size_t& pos) {
+        skipJsonWs(json, pos);
+        if (pos >= json.size()) return;
+        char c = json[pos];
+        if (c == '"') {
+            pos++;
+            while (pos < json.size()) {
+                char ch = json[pos++];
+                if (ch == '\\' && pos < json.size()) pos++;
+                else if (ch == '"') break;
+            }
+        } else if (c == '{' || c == '[') {
+            char open = c, close = (c == '{') ? '}' : ']';
+            int depth = 0;
+            bool inStr = false;
+            while (pos < json.size()) {
+                char ch = json[pos++];
+                if (inStr) {
+                    if (ch == '\\' && pos < json.size()) pos++;
+                    else if (ch == '"') inStr = false;
+                } else {
+                    if (ch == '"') inStr = true;
+                    else if (ch == open) depth++;
+                    else if (ch == close) { depth--; if (depth == 0) break; }
+                }
+            }
+        } else {
+            while (pos < json.size() && json[pos] != ',' && json[pos] != '}' && json[pos] != ']') pos++;
+        }
+    }
+
+    static std::string extractTopLevelStr(const std::string& obj, const std::string& targetKey) {
+        size_t pos = 0;
+        skipJsonWs(obj, pos);
+        if (pos >= obj.size() || obj[pos] != '{') return "";
+        pos++;
+        while (pos < obj.size()) {
+            skipJsonWs(obj, pos);
+            if (pos >= obj.size() || obj[pos] == '}') return "";
+            if (obj[pos] == ',') { pos++; continue; }
+            if (obj[pos] != '"') { pos++; continue; }
+            pos++;
+            std::string key = readJsonStr(obj, pos);
+            skipJsonWs(obj, pos);
+            if (pos >= obj.size() || obj[pos] != ':') return "";
+            pos++;
+            skipJsonWs(obj, pos);
+            if (key == targetKey) {
+                if (pos >= obj.size() || obj[pos] != '"') return "";
+                pos++;
+                return readJsonStr(obj, pos);
+            }
+            skipJsonValue(obj, pos);
+        }
+        return "";
+    }
+
+    static std::vector<std::wstring> parseGroqModelsJson(const std::string& json) {
+        std::vector<std::wstring> out;
+        size_t dataPos = json.find("\"data\"");
+        size_t arrStart = (dataPos != std::string::npos) ? json.find('[', dataPos) : json.find('[');
+        if (arrStart == std::string::npos) return out;
+        size_t pos = arrStart + 1;
+        while (pos < json.size() && out.size() < 120) {
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ',')) pos++;
+            if (pos >= json.size() || json[pos] == ']') break;
+            if (json[pos] != '{') { pos++; continue; }
+            size_t objStart = pos;
+            skipJsonValue(json, pos);
+            std::string obj = json.substr(objStart, pos - objStart);
+
+            if (obj.find("\"active\":false") != std::string::npos || obj.find("\"active\": false") != std::string::npos) {
+                continue;
+            }
+            std::string id = extractTopLevelStr(obj, "id");
+            if (id.empty()) continue;
+            if (GroqModels::isExcludedNonChatModel(toLowerAscii(id))) continue;
+
+            std::wstring w = AppConfig::fromUtf8(id);
+            bool dup = false;
+            for (const auto& ex : out) if (GroqModels::lowerCopy(ex) == GroqModels::lowerCopy(w)) { dup = true; break; }
+            if (!dup) out.push_back(std::move(w));
+        }
+        return out;
+    }
+
+    static std::wstring thinkingLevelFromIndex(int idx) {
+        switch (idx) {
+        case 0: return L"none";
+        case 1: return L"low";
+        case 2: return L"medium";
+        case 3: return L"high";
+        case 4: return L"xhigh";
+        default: return L"low";
+        }
+    }
+
+    static int thinkingIndexFromLevel(const std::wstring& lvl) {
+        std::wstring low = GroqModels::lowerCopy(AppConfig::trim(lvl));
+        if (low == L"none" || low == L"minimal") return 0;
+        if (low == L"low") return 1;
+        if (low == L"medium") return 2;
+        if (low == L"high") return 3;
+        if (low == L"xhigh") return 4;
+        return 1;
+    }
+
+    static int parseMaxTokensField(HWND h) {
+        std::wstring raw = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MAXTOK)));
+        if (raw.empty()) return 0;
+        int v = _wtoi(raw.c_str());
+        return (v > 0) ? std::clamp(v, 16, 131072) : 0;
+    }
+
+    void syncMaxTokensControl(HWND h, const std::wstring& modelId) {
+        ui_shown_model_ = modelId;
+        HWND ed = GetDlgItem(h, IDC_AI_MAXTOK);
+        if (!ed) return;
+        if (modelId.empty()) {
+            SetWindowTextW(ed, L"");
+            EnableWindow(ed, FALSE);
+            return;
+        }
+        int lim = draft_.getGroqModelMaxTokens(modelId);
+        SetWindowTextW(ed, (lim > 0) ? std::to_wstring(lim).c_str() : L"");
+        EnableWindow(ed, TRUE);
+    }
+
+    void refreshManageModelsList(HWND h, bool rebuildItems = true) {
+        if (!h) return;
+        GroqModels::ensureActiveModelValid(draft_);
+
+        HWND lb = GetDlgItem(h, IDC_MGR_LIST);
+        if (rebuildItems) {
+            manage_model_items_ = GroqModels::getAllCatalogModels(draft_);
+            if (lb) {
+                SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+                SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                for (const auto& m : manage_model_items_) {
+                    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)m.c_str());
+                }
+                SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+                SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+                InvalidateRect(lb, nullptr, FALSE);
+            }
+        } else if (lb) {
+            int topIdx = (int)SendMessageW(lb, LB_GETTOPINDEX, 0, 0);
+            SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+            if (topIdx >= 0) SendMessageW(lb, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+            InvalidateRect(lb, nullptr, FALSE);
+        }
+
+        int enabledCnt = 0;
+        for (const auto& m : manage_model_items_) {
+            if (!draft_.isGroqModelDisabled(m)) enabledCnt++;
+        }
+
+        bool allEnabled = (!manage_model_items_.empty() && enabledCnt == (int)manage_model_items_.size());
+        SetWindowTextW(GetDlgItem(h, IDC_MGR_ENABLE_ALL), allEnabled ? L"Disable All" : L"Enable All");
+
+        std::wstring sub = L"Click any Groq model to enable/disable it (" +
+            std::to_wstring(enabledCnt) + L" of " + std::to_wstring(manage_model_items_.size()) + L" enabled).";
+        SetWindowTextW(GetDlgItem(h, IDC_MGR_SUBTITLE), sub.c_str());
+
+        std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
+            std::to_wstring(manage_model_items_.size()) + L")";
+        SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
+        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL });
+    }
+
+    void updateGroqSubViewVisibility(HWND h) {
+        if (!h || active_tab_ != 2) return;
+        static const int kMgrIds[] = {
+            IDC_MGR_SUBTITLE, IDC_MGR_CUSTOM_EDIT, IDC_MGR_CUSTOM_ADD,
+            IDC_MGR_LIST, IDC_MGR_ENABLE_ALL, IDC_MGR_ONLY_PRIMARY, IDC_MGR_BACK
+        };
+        auto isMgr = [&](int id) {
+            for (int m : kMgrIds) if (m == id) return true;
+            return false;
+        };
+        for (const auto& tc : tab_controls_) {
+            if (tc.tab != 2) continue;
+            int cid = GetDlgCtrlID(tc.hwnd);
+            bool show = manage_models_view_ ? isMgr(cid) : !isMgr(cid);
+            ShowWindow(tc.hwnd, show ? SW_SHOW : SW_HIDE);
+        }
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
+    void syncGroqControls(HWND h) {
+        if (!h) return;
+        syncing_ai_ui_ = true;
+
+        GroqModels::ensureActiveModelValid(draft_);
+        bool hasSaved = draft_.hasGroqKey();
+        SetWindowTextW(GetDlgItem(h, IDC_AI_KEY_LABEL), hasSaved
+            ? L"Groq API Key  (Saved \u2014 leave blank to keep current key)"
+            : L"Groq API Key  (Not saved yet \u2014 get a free key at console.groq.com; encrypted via Windows DPAPI)");
+
+        std::wstring selectedModel;
+        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+        if (mCombo) {
+            SendMessageW(mCombo, CB_RESETCONTENT, 0, 0);
+            auto list = GroqModels::getEnabledModels(draft_);
+            if (list.empty()) {
+                SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)L"(All models disabled - open Models to enable)");
+                SendMessageW(mCombo, CB_SETCURSEL, 0, 0);
+            } else {
+                int matchIdx = 0;
+                for (int i = 0; i < (int)list.size(); ++i) {
+                    SendMessageW(mCombo, CB_ADDSTRING, 0, (LPARAM)list[i].c_str());
+                    if (GroqModels::lowerCopy(list[i]) == GroqModels::lowerCopy(draft_.groq_model)) matchIdx = i;
+                }
+                SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
+                selectedModel = list[static_cast<size_t>(matchIdx)];
+            }
+        }
+        syncMaxTokensControl(h, selectedModel);
+        refreshManageModelsList(h, true);
+        if (active_tab_ == 2) updateGroqSubViewVisibility(h);
+        syncing_ai_ui_ = false;
+    }
+
+    void refreshGroqModels(HWND h) {
+        if (!h || models_loading_) return;
+        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        std::wstring key = !typedKey.empty() ? typedKey : HttpUtils::sanitizeApiKey(draft_.groq_api_key);
+        if (key.empty()) {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Paste your Groq API key first.");
+            return;
+        }
+
+        models_loading_ = true;
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), L"Testing Groq key & fetching live models...");
+        auto alive = dlg_alive_;
+
+        std::thread([this, h, key, alive]() {
+            std::string resp;
+            DWORD sc = 0;
+            std::wstring err;
+            std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
+            bool ok = HttpUtils::httpsRequest(L"GET", GroqModels::kHost, GroqModels::kModelsPath, headers, "", 14, resp, sc, err);
+
+            std::wstring status;
+            if (!ok) {
+                status = L"Network error: " + err;
+            } else if (sc == 401 || sc == 403) {
+                status = L"Invalid Groq API key (HTTP " + std::to_wstring(sc) + L")";
+            } else if (sc != 200) {
+                status = L"Groq HTTP " + std::to_wstring(sc);
+            } else {
+                auto parsed = parseGroqModelsJson(resp);
+                if (!parsed.empty()) {
+                    GroqModels::Registry::instance().setModels(parsed);
+                    status = L"Connected! " + std::to_wstring(parsed.size()) + L" live Groq chat models";
+                } else {
+                    status = L"Connected (using default Groq catalog)";
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(models_mtx_);
+                fetched_model_status_ = std::move(status);
+            }
+            if (alive && alive->load()) PostMessageW(h, WM_MODELS_LOADED, 0, 0);
+        }).detach();
+    }
+
+    void applyLoadedModelsToCombo(HWND h) {
+        models_loading_ = false;
+        models_loaded_once_ = true;
+        std::wstring status;
+        {
+            std::lock_guard<std::mutex> lock(models_mtx_);
+            status = fetched_model_status_;
+        }
+        GroqModels::Registry::instance().syncToConfig(draft_);
+        if (ctx_ && ctx_->config && ctx_->config->hasGroqKey()) {
+            GroqModels::Registry::instance().syncToConfig(*ctx_->config);
+            GroqModels::ensureActiveModelValid(*ctx_->config);
+            ctx_->config->save();
+        }
+        syncGroqControls(h);
+        SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), status.c_str());
+    }
+
+    // ==================== BUFFER & THEME RESOURCES ====================
     void destroyDlgBuffer() {
         if (dlg_buf_dc_) {
             if (dlg_buf_old_) SelectObject(dlg_buf_dc_, dlg_buf_old_);
@@ -347,6 +724,7 @@ private:
         draft_.font_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_FONTSIZE), TBM_GETPOS, 0, 0), 12, 22);
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
         draft_.icon_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
+        draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
 
         draft_.bg_color     = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
         draft_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), draft_.accent_color);
@@ -379,6 +757,11 @@ private:
         draft_.show_settings_icon  = (SendMessageW(GetDlgItem(h, IDC_SHOW_GEAR), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.icon_tint           = (SendMessageW(GetDlgItem(h, IDC_ICON_FOLLOW_THEME), BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
+        draft_.ai_input_pos        = (getComboIdx(h, IDC_AI_INPUT_POS, draft_.ai_input_pos == 1 ? 0 : 1) == 0) ? 1 : 0;
+        draft_.chat_style          = std::clamp(getComboIdx(h, IDC_CHAT_STYLE, draft_.chat_style), 0, 2);
+        draft_.chat_line_spacing   = std::clamp(getComboIdx(h, IDC_CHAT_SPACING, draft_.chat_line_spacing), 0, 2);
+        draft_.chat_scrollbar_style = std::clamp(getComboIdx(h, IDC_CHAT_SCROLLBAR, draft_.chat_scrollbar_style), 0, 2);
+
         draft_.launcher_style      = (SendMessageW(GetDlgItem(h, IDC_DOCK_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
         draft_.dock_style          = std::clamp(getComboIdx(h, IDC_DOCK_STYLE, draft_.dock_style), 0, 2);
         draft_.dock_position       = std::clamp(getComboIdx(h, IDC_DOCK_POS, draft_.dock_position), 0, 1);
@@ -395,6 +778,7 @@ private:
         setVal(IDC_VAL_FONTSIZE,  std::to_wstring(draft_.font_size) + L"px");
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
         setVal(IDC_VAL_ICONSZ,    std::to_wstring(draft_.icon_size) + L"px");
+        setVal(IDC_VAL_CHATH,     std::to_wstring(draft_.chat_max_height_pct) + L"%");
     }
 
     void showLivePreview(HWND h, int autoHideMs = 0) {
@@ -568,6 +952,7 @@ private:
         InitCommonControlsEx(&icex);
 
         draft_ = *ctx_->config;
+        manage_models_view_ = false;
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -582,6 +967,10 @@ private:
         int sy = GetSystemMetrics(SM_CYSCREEN);
         int x = (sx - WIN_W) / 2;
         int y = std::max(40, (sy - WIN_H) / 2 + 20);
+
+        dlg_alive_ = std::make_shared<std::atomic<bool>>(true);
+        models_loaded_once_ = false;
+        models_loading_ = false;
 
         dlg_ = CreateWindowExW(0, wc.lpszClassName, L"QuickPalette Settings",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -598,12 +987,20 @@ private:
 
     void switchTab(int tab) {
         active_tab_ = std::clamp(tab, 0, NUM_TABS - 1);
+        if (active_tab_ != 2) manage_models_view_ = false;
         SendMessageW(dlg_, WM_SETREDRAW, FALSE, 0);
         for (const auto& tc : tab_controls_) {
             ShowWindow(tc.hwnd, (tc.tab == active_tab_) ? SW_SHOW : SW_HIDE);
         }
         SendMessageW(dlg_, WM_SETREDRAW, TRUE, 0);
+
         if (active_tab_ != 1) hidePreviewWindow();
+        if (active_tab_ == 2) {
+            syncGroqControls(dlg_);
+            if (!models_loaded_once_ && ctx_->config->hasGroqKey()) {
+                refreshGroqModels(dlg_);
+            }
+        }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
@@ -666,7 +1063,6 @@ private:
         int iw = cw - 28;
 
         // ==================== TAB 0: GENERAL ====================
-        // Card 1 (y=52, h=156): Launch & Shortcut
         addCtrl(0, L"STATIC", L"Global Hotkey:", 0, ix, 86, 98, 18, 0);
         addCtrl(0, L"EDIT", draft_.hotkey.c_str(), WS_BORDER | ES_AUTOHSCROLL, ix + 102, 82, 160, 24, IDC_HOTKEY,
             L"Global keyboard shortcut (e.g. Ctrl+Space, Alt+Space).");
@@ -684,27 +1080,26 @@ private:
         setChk(addCtrl(0, L"BUTTON", L"Run silently at Windows Startup (0 boot lag)", BS_AUTOCHECKBOX, ix, 148, 360, 22, IDC_STARTUP,
             L"Starts QuickPalette hidden in the system tray on Windows sign-in."), draft_.run_at_startup);
 
-        addCtrl(0, L"STATIC", L"Shortcuts:  Win+F File Search  |  Ctrl+, Settings  |  Type g / yt / w / gh + Space for Web Bangs.", 0, ix, 178, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Shortcuts:  Win+C Groq AI  |  Win+F File Search  |  Ctrl+, Settings  |  g / yt / w / gh + Space", 0, ix, 178, iw, 18, 0);
 
-        // Card 2 (y=220, h=144): Motion & Animations
         setChk(addCtrl(0, L"BUTTON", L"Enable Smooth Animations", BS_AUTOCHECKBOX, ix, 252, 210, 22, IDC_ANIM,
             L"Master toggle for all UI animations. Turn off for instant 0ms transitions."), draft_.animations);
         addCompactSlider(0, ix + 240, 252, L"Speed:", 1, 10, draft_.anim_speed, IDC_SLD_ANIMSPEED, IDC_VAL_ANIMSPEED,
             L"Animation speed (1 = relaxed, 10 = ultra-snappy).");
 
-        setChk(addCtrl(0, L"BUTTON", L"Fade-In", BS_AUTOCHECKBOX, ix, 290, 145, 22, IDC_ANIM_FADE, L"Fade window on open."), draft_.anim_fade);
-        setChk(addCtrl(0, L"BUTTON", L"Height Rollout", BS_AUTOCHECKBOX, ix + 165, 290, 155, 22, IDC_ANIM_HEIGHT, L"Smoothly animate height."), draft_.anim_height);
-        setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 340, 290, 155, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
+        setChk(addCtrl(0, L"BUTTON", L"Fade-In", BS_AUTOCHECKBOX, ix, 290, 125, 22, IDC_ANIM_FADE, L"Fade window on open."), draft_.anim_fade);
+        setChk(addCtrl(0, L"BUTTON", L"Height Rollout", BS_AUTOCHECKBOX, ix + 145, 290, 140, 22, IDC_ANIM_HEIGHT, L"Smoothly animate height."), draft_.anim_height);
+        setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 305, 290, 135, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
+        setChk(addCtrl(0, L"BUTTON", L"Smooth Chat Scroll", BS_AUTOCHECKBOX, ix + 460, 290, 165, 22, IDC_ANIM_SCROLL, L"Eased scrolling in Groq AI chat."), draft_.anim_scroll);
 
-        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or 'f ' for Files.", 0, ix, 328, iw, 18, 0);
+        addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or '? ' for Groq AI.", 0, ix, 328, iw, 18, 0);
 
-        // Card 3 (y=376, h=104): Storage Mode (Installed vs Portable)
         std::wstring modeStr = AppConfig::isInstalledMode()
-            ? (L"Mode: Installed  (config stored in " + AppConfig::getDataDir() + L")")
-            : (L"Mode: Portable  (config stored next to QuickPalette.exe in " + AppConfig::getDataDir() + L")");
+            ? (L"Mode: Installed  (data in " + AppConfig::getDataDir() + L")")
+            : (L"Mode: Portable  (data in " + AppConfig::getDataDir() + L")");
         addCtrl(0, L"STATIC", modeStr.c_str(), 0, ix, 412, iw - 156, 20, 0);
         addCtrl(0, L"BUTTON", L"Open Data Folder", BS_OWNERDRAW, ix + iw - 146, 408, 146, 26, IDC_OPEN_DATA_DIR,
-            L"Opens the folder where QuickPalette stores config.ini.");
+            L"Opens the folder where QuickPalette stores config.ini and Groq chat history.");
         addCtrl(0, L"STATIC", L"Tip: Create an empty 'portable.txt' next to QuickPalette.exe to force Portable mode anywhere.", 0, ix, 444, iw, 18, 0);
 
         // ==================== TAB 1: APPEARANCE ====================
@@ -779,42 +1174,119 @@ private:
         addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 500, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
         addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
 
-        // ==================== TAB 2: QUICK-DOCK ====================
-        setChk(addCtrl(2, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
+        // ==================== TAB 2: GROQ AI ====================
+        // Card 1 (y=52, h=222): Groq API Key, Model & Reasoning
+        addCtrl(2, L"STATIC", L"Groq API Key:", 0, ix, 80, iw, 16, IDC_AI_KEY_LABEL);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 100, iw - 230, 26, IDC_API_KEY,
+            L"Your GroqCloud API key (gsk_...). Encrypted locally via Windows DPAPI.");
+        addCtrl(2, L"BUTTON", L"Test & Refresh", BS_OWNERDRAW, ix + iw - 222, 99, 120, 28, IDC_REFRESH_MODELS,
+            L"Tests your Groq API key and fetches live active models from api.groq.com.");
+        addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  99, 94,  28, IDC_CLEAR_KEY,
+            L"Removes the saved Groq API key and clears cached models.");
+
+        int tokW = 98;
+        int thinkW = 166;
+        int modelW = iw - tokW - thinkW - 20;
+        addCtrl(2, L"STATIC", L"Active Groq Model:", 0, ix, 138, modelW, 16, IDC_AI_MODEL_LABEL);
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 156, modelW, 220, IDC_AI_MODEL,
+            L"Primary Groq model (images auto-route to Qwen 3.8 Vision when attached).", true);
+
+        int tokX = ix + modelW + 10;
+        addCtrl(2, L"STATIC", L"Max Tokens:", 0, tokX, 138, tokW, 16, IDC_AI_MAXTOK_LABEL);
+        HWND tokEd = addCtrl(2, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, tokX, 156, tokW, 24, IDC_AI_MAXTOK,
+            L"Optional max_completion_tokens for this model. Leave blank (or 0) for model default.", true);
+        SendMessageW(tokEd, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Default"));
+
+        int thinkX = tokX + tokW + 10;
+        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 138, thinkW, 16, IDC_AI_THINK_LABEL);
+        addDrop(2, thinkX, 156, thinkW,
+            { L"Off / Instant", L"Low (Fast)", L"Medium", L"High (Deep)", L"XHigh (Muse)" },
+            thinkingIndexFromLevel(draft_.groq_thinking_level), IDC_AI_THINKING,
+            L"Reasoning effort (auto-clamped to each Groq model's exact supported values).");
+
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 200, 114, 22, IDC_AI_FAILOVER,
+            L"Automatically switches to another enabled Groq model on 429/498/503/timeout."), draft_.groq_auto_failover);
+        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 200, 122, 22, IDC_SHOW_THINK,
+            L"Shows reasoning trace above answers for reasoning models."), draft_.groq_show_thinking);
+        addCtrl(2, L"BUTTON", L"Models", BS_OWNERDRAW, ix + 250, 197, 114, 28, IDC_MANAGE_MODELS,
+            L"Enable or disable individual Groq models, or add a custom Groq model ID.");
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 203, iw - 372, 18, IDC_MODEL_STATUS);
+
+        addCtrl(2, L"STATIC", L"Endpoint: https://api.groq.com/openai/v1  |  Images (up to 3) auto-route to qwen/qwen3.8-27b.", 0, ix, 240, iw, 18, 0);
+
+        // Manage Models sub-view (covers Tab 2 cleanly when open)
+        addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
+            L"Toggles all Groq models off or on.");
+        addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 80, 98, 28, IDC_MGR_ONLY_PRIMARY,
+            L"Keeps only the current active Groq model enabled.");
+        addCtrl(2, L"BUTTON", L"< Back",      BS_OWNERDRAW, ix + iw - 92,  80, 92, 28, IDC_MGR_BACK,
+            L"Returns to Groq AI settings.");
+        addCtrl(2, L"STATIC", L"", 0, ix, 116, iw, 18, IDC_MGR_SUBTITLE);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 140, iw - 114, 26, IDC_MGR_CUSTOM_EDIT,
+            L"Type any Groq model ID (e.g. openai/gpt-oss-120b) to add it manually.", true);
+        addCtrl(2, L"BUTTON", L"+ Add Model", BS_OWNERDRAW, ix + iw - 106, 139, 106, 28, IDC_MGR_CUSTOM_ADD,
+            L"Adds the custom model ID to your Groq model list.");
+        addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
+            ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
+
+        // Card 2 (y=288, h=222): Markdown Preview, Chat Display & History
+        int cW = (iw - 30) / 4;
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 322, cW, 18, 0);
+        addDrop(2, ix, 342, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+
+        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 322, cW, 18, 0);
+        addDrop(2, ix + (cW + 10), 342, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 322, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 2, 342, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
+
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 322, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 3, 342, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+
+        addCompactSlider(2, ix, 388, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 388, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable Groq model pill in Win+C / ? mode."), draft_.chat_show_model);
+
+        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       436, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
+        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 436, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+V Image", SS_RIGHT, ix + 244, 442, iw - 244, 18, 0);
+        addCtrl(2, L"STATIC", L"Markdown Preview renders headings, bold, tables, LaTeX math, clickable links & copyable code blocks.", 0, ix, 480, iw, 18, 0);
+
+        // ==================== TAB 3: QUICK-DOCK ====================
+        setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
             L"Shows your pinned quick-action buttons when opening QuickPalette."), draft_.launcher_style == 1);
-        addCtrl(2, L"STATIC", L"Style:", 0, ix + 195, 86, 42, 18, 0);
-        addDrop(2, ix + 240, 82, 130, { L"Rounded Pills", L"Ghost Text", L"Icon Only" }, draft_.dock_style, IDC_DOCK_STYLE, L"Quick-Dock button appearance.");
-        addCtrl(2, L"STATIC", L"Position:", 0, ix + 390, 86, 56, 18, 0);
-        addDrop(2, ix + 450, 82, 130, { L"Below Search", L"Above Search" }, draft_.dock_position, IDC_DOCK_POS, L"Quick-Dock placement.");
+        addCtrl(3, L"STATIC", L"Style:", 0, ix + 195, 86, 42, 18, 0);
+        addDrop(3, ix + 240, 82, 130, { L"Rounded Pills", L"Ghost Text", L"Icon Only" }, draft_.dock_style, IDC_DOCK_STYLE, L"Quick-Dock button appearance.");
+        addCtrl(3, L"STATIC", L"Position:", 0, ix + 390, 86, 56, 18, 0);
+        addDrop(3, ix + 450, 82, 130, { L"Below Search", L"Above Search" }, draft_.dock_position, IDC_DOCK_POS, L"Quick-Dock placement.");
 
-        addCtrl(2, L"STATIC", L"Add Preset:", 0, ix, 124, 78, 18, 0);
-        addDrop(2, ix + 82, 120, 220,
-            { L"Files", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
+        addCtrl(3, L"STATIC", L"Add Preset:", 0, ix, 124, 78, 18, 0);
+        addDrop(3, ix + 82, 120, 220,
+            { L"Ask Groq", L"Files", L"Calculator", L"Settings", L"Lock PC", L"Sleep PC", L"Hibernate PC", L"Terminal", L"Microsoft Edge" },
             0, IDC_DOCK_PRESET, L"Pick a preset action to append to your Quick-Dock.");
-        addCtrl(2, L"BUTTON", L"+ Add Preset", BS_OWNERDRAW, ix + 312, 119, 108, 26, IDC_DOCK_ADD_BTN, L"Appends the chosen preset to your Quick-Dock list.");
-        addCtrl(2, L"BUTTON", L"Reset Default Dock", BS_OWNERDRAW, ix + iw - 148, 119, 148, 26, IDC_DOCK_RESET, L"Restores the default Quick-Dock buttons.");
+        addCtrl(3, L"BUTTON", L"+ Add Preset", BS_OWNERDRAW, ix + 312, 119, 108, 26, IDC_DOCK_ADD_BTN, L"Appends the chosen preset to your Quick-Dock list.");
+        addCtrl(3, L"BUTTON", L"Reset Default Dock", BS_OWNERDRAW, ix + iw - 148, 119, 148, 26, IDC_DOCK_RESET, L"Restores the default Quick-Dock buttons.");
 
-        addCtrl(2, L"STATIC", L"Dock Buttons (Format: Label|Action — one per line):", 0, ix, 158, iw, 18, 0);
+        addCtrl(3, L"STATIC", L"Dock Buttons (Format: Label|Action — one per line):", 0, ix, 158, iw, 18, 0);
         std::wstring dockTxt;
         for (const auto& d : draft_.dock_items) dockTxt += d.label + L"|" + d.action + L"\r\n";
-        addCtrl(2, L"EDIT", dockTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 180, iw, 362, IDC_DOCK_EDIT,
-            L"Supports apps, folders, URLs, and internal:files / internal:settings / internal:lock / internal:sleep / internal:hibernate.", true);
+        addCtrl(3, L"EDIT", dockTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 180, iw, 362, IDC_DOCK_EDIT,
+            L"Supports apps, folders, URLs, and internal:ask / internal:files / internal:settings / internal:lock / internal:sleep / internal:hibernate.", true);
 
-        // ==================== TAB 3: SEARCH & RULES ====================
-        addCtrl(3, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 60, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
+        // ==================== TAB 4: SEARCH & RULES ====================
+        addCtrl(4, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 60, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
         std::wstring foldersTxt;
         for (const auto& f : draft_.search_folders) foldersTxt += f + L"\r\n";
-        addCtrl(3, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 90, iw, 98, IDC_FOLDERS,
+        addCtrl(4, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 90, iw, 98, IDC_FOLDERS,
             L"One folder path per line.", true);
 
         std::wstring bangsTxt;
         for (const auto& b : draft_.bangs) bangsTxt += b.trigger + L"=" + b.label + L"|" + b.url_template + L"\r\n";
-        addCtrl(3, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 240, iw, 122, IDC_BANGS,
+        addCtrl(4, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 240, iw, 122, IDC_BANGS,
             L"Format: trigger=Chip Label|https://site.com/search?q={q}", true);
 
         std::wstring cmdsTxt;
         for (const auto& c : draft_.custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
-        addCtrl(3, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 414, iw, 134, IDC_CMDS,
+        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 414, iw, 134, IDC_CMDS,
             L"Format: Command Name=executable or shell command", true);
 
         // ==================== PERSISTENT FOOTER ====================
@@ -902,8 +1374,40 @@ private:
         draft_.anim_fade = (SendMessageW(GetDlgItem(h, IDC_ANIM_FADE), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_height = (SendMessageW(GetDlgItem(h, IDC_ANIM_HEIGHT), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-        // Tab 2: Quick-Dock
+        // Tab 2: Groq AI
+        bool keyUpdated = false;
+        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        if (!typedKey.empty()) {
+            draft_.groq_api_key = typedKey;
+            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+            keyUpdated = true;
+        }
+        if (!ui_shown_model_.empty()) {
+            draft_.setGroqModelMaxTokens(ui_shown_model_, parseMaxTokensField(h));
+        }
+        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+        if (mCombo) {
+            int sel = (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) {
+                wchar_t buf[256]{};
+                if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                    std::wstring m = AppConfig::trim(buf);
+                    if (!m.empty() && m.front() != L'(') draft_.groq_model = m;
+                }
+            }
+        }
+        int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
+        if (thinkSel >= 0) draft_.groq_thinking_level = thinkingLevelFromIndex(thinkSel);
+
+        draft_.groq_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.groq_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        GroqModels::Registry::instance().syncToConfig(draft_);
+        GroqModels::ensureActiveModelValid(draft_);
+
+        // Tab 3: Quick-Dock
         draft_.dock_items.clear();
         std::wstringstream ds(getEditText(GetDlgItem(h, IDC_DOCK_EDIT)));
         std::wstring line;
@@ -917,7 +1421,7 @@ private:
             }
         }
 
-        // Tab 3: Search & Rules
+        // Tab 4: Search & Rules
         draft_.search_folders.clear();
         std::wstringstream fs(getEditText(GetDlgItem(h, IDC_FOLDERS)));
         while (std::getline(fs, line)) {
@@ -968,9 +1472,16 @@ private:
 
         if (ctx_->reload_config) ctx_->reload_config();
         PostMessageW(ctx_->main_hwnd, WM_APP + 2, 0, 0);
+        if (active_tab_ == 2) syncGroqControls(h);
         setStatus(h, L"Saved to config.ini & applied!");
+
+        if (keyUpdated) {
+            models_loaded_once_ = false;
+            refreshGroqModels(h);
+        }
     }
 
+    // ==================== DOUBLE-BUFFERED CARD-BASED PAINT ====================
     void paintWindow(HWND h, HDC hdc) {
         RECT rc;
         GetClientRect(h, &rc);
@@ -1015,11 +1526,12 @@ private:
             g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 18.0f), &fgBr);
 
             static const wchar_t* tabs[NUM_TABS] = {
-                L"General", L"Appearance", L"Quick-Dock", L"Search & Rules"
+                L"General", L"Appearance", L"Groq AI", L"Quick-Dock", L"Search & Rules"
             };
             static const LineIcons::IconKind tabIcons[NUM_TABS] = {
                 LineIcons::IconKind::Gear,
                 LineIcons::IconKind::Sliders,
+                LineIcons::IconKind::Sparkles,
                 LineIcons::IconKind::App,
                 LineIcons::IconKind::Folder
             };
@@ -1077,8 +1589,15 @@ private:
                 drawSw(ix + 174, cAc);
                 drawSw(ix + 328, cTx);
             } else if (active_tab_ == 2) {
-                drawCard(52, 504, L"QUICK-DOCK BAR");
+                if (manage_models_view_) {
+                    drawCard(52, 504, L"MANAGE ENABLED GROQ MODELS");
+                } else {
+                    drawCard(52, 222, L"GROQ API KEY, MODEL & REASONING");
+                    drawCard(288, 222, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
+                }
             } else if (active_tab_ == 3) {
+                drawCard(52, 504, L"QUICK-DOCK BAR");
+            } else if (active_tab_ == 4) {
                 drawCard(52, 148, L"INDEXED FOLDERS");
                 drawCard(210, 164, L"WEB BANGS (trigger=Label|https://...{q})");
                 drawCard(384, 176, L"CUSTOM COMMANDS (Name=executable or command)");
@@ -1104,6 +1623,101 @@ private:
         case IDC_ICON_HIDDEN:   return draft_.icon_mode == 3;
         default: return false;
         }
+    }
+
+    void drawManageModelItem(LPDRAWITEMSTRUCT dis) {
+        if ((int)dis->itemID < 0 || dis->itemID >= manage_model_items_.size()) return;
+        RECT r = dis->rcItem;
+        int bw = r.right - r.left;
+        int bh = r.bottom - r.top;
+        if (bw <= 0 || bh <= 0) return;
+
+        const std::wstring& modelId = manage_model_items_[dis->itemID];
+        bool enabled = !draft_.isGroqModelDisabled(modelId);
+        bool isPrimary = enabled && (GroqModels::lowerCopy(modelId) == GroqModels::lowerCopy(draft_.groq_model));
+        bool isVis = GroqModels::isVisionModel(modelId);
+
+        HDC memDC = CreateCompatibleDC(dis->hDC);
+        HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
+        HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
+
+        {
+            Gdiplus::Graphics g(memDC);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            bool light = draft_.isLightTheme();
+            COLORREF inputBg = shadeColor(draft_.bg_color, light ? -12 : 18);
+            COLORREF rowBg = (dis->itemID % 2 == 1) ? shadeColor(inputBg, light ? -4 : 5) : inputBg;
+            COLORREF acc = draft_.accent_color;
+            COLORREF fg = draft_.effectiveTextColor();
+            COLORREF mut = draft_.effectiveMutedColor();
+
+            Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, GetRValue(rowBg), GetGValue(rowBg), GetBValue(rowBg)));
+            g.FillRectangle(&bgBr, 0, 0, bw, bh);
+
+            float cbX = 12.0f, cbY = ((float)bh - 16.0f) * 0.5f;
+            Gdiplus::GraphicsPath cbPath;
+            addRoundedRect(cbPath, cbX, cbY, 16.0f, 16.0f, 4.0f);
+            if (enabled) {
+                Gdiplus::SolidBrush cbFill(Gdiplus::Color(235, GetRValue(acc), GetGValue(acc), GetBValue(acc)));
+                g.FillPath(&cbFill, &cbPath);
+                Gdiplus::Pen chkPen(ShellUtils::isLightColor(acc) ? Gdiplus::Color(255, 18, 20, 26) : Gdiplus::Color(255, 250, 252, 255), 1.9f);
+                chkPen.SetStartCap(Gdiplus::LineCapRound);
+                chkPen.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawLine(&chkPen, cbX + 3.6f, cbY + 8.3f, cbX + 6.7f, cbY + 11.4f);
+                g.DrawLine(&chkPen, cbX + 6.7f, cbY + 11.4f, cbX + 12.6f, cbY + 5.0f);
+            } else {
+                Gdiplus::Pen cbBorder(Gdiplus::Color(135, GetRValue(mut), GetGValue(mut), GetBValue(mut)), 1.3f);
+                g.DrawPath(&cbBorder, &cbPath);
+            }
+
+            float rightCursor = (float)bw - 10.0f;
+            Gdiplus::FontFamily uiFam(L"Segoe UI");
+            Gdiplus::StringFormat csf;
+            csf.SetAlignment(Gdiplus::StringAlignmentCenter);
+            csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+            auto drawTag = [&](const wchar_t* txt, float tagW, COLORREF col, bool bold) {
+                rightCursor -= tagW;
+                float py = ((float)bh - 18.0f) * 0.5f;
+                Gdiplus::GraphicsPath pPath;
+                addRoundedRect(pPath, rightCursor, py, tagW, 18.0f, 5.0f);
+                Gdiplus::SolidBrush pFill(Gdiplus::Color(44, GetRValue(col), GetGValue(col), GetBValue(col)));
+                Gdiplus::Pen pPen(Gdiplus::Color(135, GetRValue(col), GetGValue(col), GetBValue(col)), 1.0f);
+                g.FillPath(&pFill, &pPath);
+                g.DrawPath(&pPen, &pPath);
+                Gdiplus::Font bFont(&uiFam, 10.0f, bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush bBr(Gdiplus::Color(245, GetRValue(col), GetGValue(col), GetBValue(col)));
+                g.DrawString(txt, -1, &bFont, Gdiplus::RectF(rightCursor, py, tagW, 18.0f), &csf, &bBr);
+                rightCursor -= 6.0f;
+            };
+
+            if (isPrimary) drawTag(L"PRIMARY", 60.0f, acc, true);
+            if (isVis)     drawTag(L"VISION", 52.0f, RGB(52, 211, 153), true);
+            int tokLim = draft_.getGroqModelMaxTokens(modelId);
+            if (tokLim > 0) {
+                std::wstring tokLbl = std::to_wstring(tokLim) + L" tok";
+                drawTag(tokLbl.c_str(), 72.0f, mut, false);
+            }
+
+            Gdiplus::FontFamily monoFam(L"Consolas");
+            Gdiplus::Font mFont(&monoFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush txtBr(enabled
+                ? Gdiplus::Color(255, GetRValue(fg), GetGValue(fg), GetBValue(fg))
+                : Gdiplus::Color(150, GetRValue(mut), GetGValue(mut), GetBValue(mut)));
+            Gdiplus::StringFormat sf;
+            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            g.DrawString(modelId.c_str(), -1, &mFont,
+                Gdiplus::RectF(38.0f, 0.0f, std::max(80.0f, rightCursor - 42.0f), (float)bh), &sf, &txtBr);
+        }
+
+        BitBlt(dis->hDC, r.left, r.top, bw, bh, memDC, 0, 0, SRCCOPY);
+        SelectObject(memDC, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDC);
     }
 
     void drawOwnerButton(LPDRAWITEMSTRUCT dis) {
@@ -1215,6 +1829,10 @@ private:
             self->populateControls(h);
             return 0;
 
+        case WM_MODELS_LOADED:
+            self->applyLoadedModelsToCombo(h);
+            return 0;
+
         case WM_ERASEBKGND:
             return 1;
 
@@ -1272,9 +1890,19 @@ private:
             return (LRESULT)self->br_input_;
         }
 
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lp);
+            if (mis && mis->CtlID == IDC_MGR_LIST) {
+                mis->itemHeight = 30;
+                return TRUE;
+            }
+            break;
+        }
+
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lp);
-            if (dis) self->drawOwnerButton(dis);
+            if (dis && dis->CtlID == IDC_MGR_LIST) self->drawManageModelItem(dis);
+            else if (dis) self->drawOwnerButton(dis);
             return TRUE;
         }
 
@@ -1345,8 +1973,146 @@ private:
                 ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
 
+            // Tab 2: Groq AI
+            case IDC_AI_MODEL: {
+                if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
+                    if (!self->ui_shown_model_.empty()) {
+                        self->draft_.setGroqModelMaxTokens(self->ui_shown_model_, parseMaxTokensField(h));
+                    }
+                    HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
+                    int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
+                    std::wstring newModel;
+                    if (sel >= 0) {
+                        wchar_t buf[256]{};
+                        if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
+                            std::wstring cand = AppConfig::trim(buf);
+                            if (!cand.empty() && cand.front() != L'(') {
+                                newModel = cand;
+                                self->draft_.groq_model = cand;
+                            }
+                        }
+                    }
+                    self->syncing_ai_ui_ = true;
+                    self->syncMaxTokensControl(h, newModel);
+                    self->syncing_ai_ui_ = false;
+                }
+                break;
+            }
+
+            case IDC_CLEAR_KEY: {
+                self->draft_.groq_api_key.clear();
+                self->draft_.groq_fetched_models.clear();
+                SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+                GroqModels::Registry::instance().clear();
+                self->ctx_->config->groq_api_key.clear();
+                self->ctx_->config->groq_fetched_models.clear();
+                self->ctx_->config->save();
+                self->models_loaded_once_ = false;
+                self->syncGroqControls(h);
+                self->setStatus(h, L"Cleared saved Groq API key.");
+                break;
+            }
+
+            case IDC_REFRESH_MODELS:
+                self->refreshGroqModels(h);
+                break;
+
+            case IDC_MANAGE_MODELS:
+                if (!self->ui_shown_model_.empty()) {
+                    self->draft_.setGroqModelMaxTokens(self->ui_shown_model_, parseMaxTokensField(h));
+                }
+                self->manage_models_view_ = true;
+                self->syncGroqControls(h);
+                break;
+
+            case IDC_MGR_BACK:
+                self->manage_models_view_ = false;
+                self->syncGroqControls(h);
+                break;
+
+            case IDC_MGR_CUSTOM_ADD: {
+                std::wstring customId = AppConfig::trim(getEditText(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT)));
+                if (customId.empty()) {
+                    self->setStatus(h, L"Enter a Groq model ID first.");
+                } else if (self->draft_.addCustomGroqModel(customId)) {
+                    SetWindowTextW(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT), L"");
+                    self->refreshManageModelsList(h, true);
+                    self->setStatus(h, L"Added " + customId + L". Click Save & Apply to persist.");
+                }
+                break;
+            }
+
+            case IDC_MGR_ENABLE_ALL: {
+                int enabledCnt = 0;
+                for (const auto& item : self->manage_model_items_) {
+                    if (!self->draft_.isGroqModelDisabled(item)) enabledCnt++;
+                }
+                bool disableAll = (!self->manage_model_items_.empty() && enabledCnt == (int)self->manage_model_items_.size());
+                for (const auto& item : self->manage_model_items_) {
+                    self->draft_.setGroqModelDisabled(item, disableAll);
+                }
+                self->refreshManageModelsList(h, false);
+                self->setStatus(h, disableAll ? L"Disabled all Groq models. Click Save & Apply." : L"Enabled all Groq models. Click Save & Apply.");
+                break;
+            }
+
+            case IDC_MGR_ONLY_PRIMARY: {
+                if (!self->manage_model_items_.empty()) {
+                    GroqModels::ensureActiveModelValid(self->draft_);
+                    std::wstring prim = self->draft_.groq_model;
+                    for (const auto& item : self->manage_model_items_) {
+                        bool isP = (GroqModels::lowerCopy(item) == GroqModels::lowerCopy(prim));
+                        self->draft_.setGroqModelDisabled(item, !isP);
+                    }
+                }
+                self->refreshManageModelsList(h, false);
+                self->setStatus(h, L"Kept only active Groq model enabled. Click Save & Apply.");
+                break;
+            }
+
+            case IDC_MGR_LIST: {
+                if (code == LBN_SELCHANGE) {
+                    HWND lb = GetDlgItem(h, IDC_MGR_LIST);
+                    int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
+                    if (sel >= 0 && sel < (int)self->manage_model_items_.size()) {
+                        std::wstring m = self->manage_model_items_[sel];
+                        bool currentlyDisabled = self->draft_.isGroqModelDisabled(m);
+                        self->draft_.setGroqModelDisabled(m, !currentlyDisabled);
+                        GroqModels::ensureActiveModelValid(self->draft_);
+                        self->refreshManageModelsList(h, false);
+                        self->setStatus(h, (currentlyDisabled ? L"Enabled " : L"Disabled ") + m + L". Click Save & Apply.");
+                    }
+                }
+                break;
+            }
+
+            case IDC_OPEN_HISTORY: {
+                std::wstring histPath = getHistoryPath();
+                std::filesystem::path hp(histPath);
+                std::error_code ec;
+                if (!std::filesystem::exists(hp, ec)) {
+                    if (hp.has_parent_path()) std::filesystem::create_directories(hp.parent_path(), ec);
+                    std::ofstream createF(hp, std::ios::app);
+                }
+                ShellExecuteW(nullptr, L"open", L"notepad.exe", histPath.c_str(), nullptr, SW_SHOWNORMAL);
+                break;
+            }
+
+            case IDC_CLEAR_HISTORY: {
+                std::filesystem::path hp(getHistoryPath());
+                std::ofstream clearF(hp, std::ios::trunc);
+                std::error_code ec;
+                std::filesystem::remove(std::filesystem::path(getSessionsPath()), ec);
+                std::filesystem::remove_all(std::filesystem::path(getAiImagesDirPath()), ec);
+                if (self->ctx_->reload_config) self->ctx_->reload_config();
+                self->setStatus(h, L"Groq chat history & saved images cleared.");
+                break;
+            }
+
+            // Tab 3: Quick-Dock
             case IDC_DOCK_ADD_BTN: {
                 static const wchar_t* kPresetLines[] = {
+                    L"Ask Groq|internal:ask",
                     L"Files|internal:files",
                     L"Calculator|calc.exe",
                     L"Settings|internal:settings",
@@ -1403,6 +2169,7 @@ private:
         }
 
         case WM_DESTROY:
+            if (self->dlg_alive_) self->dlg_alive_->store(false);
             KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->destroyDlgBuffer();
