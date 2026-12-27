@@ -1052,10 +1052,12 @@ public:
         }
     }
 
+public:
     bool isAnswerOpen() const {
         std::lock_guard<std::mutex> lock(answer_mtx);
         return answer_open;
     }
+private:
 
     bool isHeaderHidden() const {
         return false;
