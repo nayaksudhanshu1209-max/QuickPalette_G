@@ -37,12 +37,8 @@ namespace QpMath {
         static HFONT createFont(int px, FontRole role) {
             int weight = (role == FontRole::Bold || role == FontRole::BoldItalic) ? FW_BOLD : FW_NORMAL;
             BOOL ital  = (role == FontRole::Italic || role == FontRole::BoldItalic) ? TRUE : FALSE;
-            const wchar_t* face = L"Cambria Math";
-            if (role == FontRole::Italic || role == FontRole::BoldItalic) {
-                face = L"Cambria";
-            } else if (role == FontRole::Upright || role == FontRole::Bold) {
-                face = L"Cambria Math";
-            }
+            // Use Cambria for text/numbers/variables/bold (clean tight metrics); Cambria Math ONLY for extended symbols!
+            const wchar_t* face = (role == FontRole::Symbol) ? L"Cambria Math" : L"Cambria";
             return CreateFontW(
                 -px, 0, 0, 0, weight, ital, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -1076,39 +1072,65 @@ namespace QpMath {
                 return px * 0.28f;
             }
 
+            static bool hasVisualDescender(const std::wstring& s) {
+                for (wchar_t c : s) {
+                    if (c == L'g' || c == L'j' || c == L'p' || c == L'q' || c == L'y' ||
+                        c == L',' || c == L';' || c == L'(' || c == L')' || c == L'[' || c == L']' ||
+                        c == L'{' || c == L'}' || c == L'|' ||
+                        c == 0x03B2 || c == 0x03B3 || c == 0x03B6 || c == 0x03B7 || c == 0x03BC ||
+                        c == 0x03BE || c == 0x03C1 || c == 0x03C6 || c == 0x03C7 || c == 0x03C8) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
             MathBox layoutAtom(const Node& n, float px, bool displayStyle) {
                 MathBox box;
+                const bool isIntegral = (n.text == L"\u222B" || n.text == L"\u222C" || n.text == L"\u222D" || n.text == L"\u222E");
                 float usePx = (n.is_big_op && displayStyle)
-                    ? ((n.text == L"\u222B" || n.text == L"\u222C" || n.text == L"\u222D" || n.text == L"\u222E")
-                        ? px * 1.48f
-                        : (n.text.size() == 1 ? px * 1.38f : px))
+                    ? (isIntegral ? px * 1.48f : (n.text.size() == 1 ? px * 1.35f : px))
                     : ((n.is_big_op && n.text.size() == 1) ? px * 1.15f : px);
 
                 if (n.text.empty()) {
                     box.ascent = px * 0.72f;
-                    box.descent = px * 0.22f;
+                    box.descent = px * 0.20f;
                     return box;
                 }
 
                 TEXTMETRICW tm = fonts_.getMetrics(hdc_, usePx, n.role);
                 float w = fonts_.measureW(hdc_, usePx, n.role, n.text);
-                // Add subtle italic overhang correction for Cambria italic variables
+                // Subtle italic overhang correction for Cambria italic variables
                 float overhang = (n.role == FontRole::Italic || n.role == FontRole::BoldItalic) ? (usePx * 0.07f) : 0.0f;
 
-                float asc = (tm.tmAscent > 0) ? static_cast<float>(tm.tmAscent) : (usePx * 0.78f);
-                float desc = (tm.tmDescent > 0) ? static_cast<float>(tm.tmDescent) : (usePx * 0.24f);
+                // IMPORTANT: Cambria Math's OS/2 tmAscent/tmDescent covers 3-story display operators (~3.5x em)!
+                // Always clamp visual ascent/descent to true tight typographic bounds so boxes & fractions never bloat.
+                float asc = 0.0f;
+                float desc = 0.0f;
+                if (n.is_big_op && n.text.size() == 1) {
+                    asc  = isIntegral ? (usePx * 0.78f) : (usePx * 0.76f);
+                    desc = isIntegral ? (usePx * 0.30f) : (usePx * 0.24f);
+                } else {
+                    float rawAsc  = (tm.tmAscent  > 0) ? static_cast<float>(tm.tmAscent)  : (usePx * 0.76f);
+                    float rawDesc = (tm.tmDescent > 0) ? static_cast<float>(tm.tmDescent) : (usePx * 0.20f);
+                    asc  = std::clamp(rawAsc,  usePx * 0.66f, usePx * 0.80f);
+                    desc = std::clamp(rawDesc, usePx * 0.14f, usePx * 0.22f);
+                    if (!hasVisualDescender(n.text)) {
+                        desc = (std::min)(desc, usePx * 0.13f);
+                    }
+                }
 
-                // Vertically center tall single-glyph big operators (\int, \sum, \prod) on the math axis
+                // Gently center tall single-glyph big operators (\int, \sum, \prod) on the math axis
                 float baselineShift = 0.0f;
                 if (n.is_big_op && n.text.size() == 1 && usePx > px * 1.05f) {
                     float curCenter = (asc - desc) * 0.5f;
                     float targetCenter = mathAxis(px);
-                    baselineShift = curCenter - targetCenter;
+                    baselineShift = std::clamp(curCenter - targetCenter, -px * 0.22f, px * 0.22f);
                 }
 
                 box.width = w + overhang;
-                box.ascent = (std::max)(px * 0.65f, asc - baselineShift);
-                box.descent = (std::max)(px * 0.20f, desc + baselineShift);
+                box.ascent = (std::max)(px * 0.60f, asc - baselineShift);
+                box.descent = (std::max)(px * 0.12f, desc + baselineShift);
                 box.texts.push_back({ 0.0f, box.ascent + baselineShift, w, usePx, n.role, n.text });
                 return box;
             }
@@ -1158,7 +1180,14 @@ namespace QpMath {
                             } else if (c.text == L":" && i + 1 < n.children.size()) {
                                 postSp[i] = px * 0.20f;
                             } else if (c.role == FontRole::Upright && c.text.size() >= 2 && iswalpha(c.text[0])) {
-                                // Function names like sin, cos, ln get a thin space after them
+                                // Function names like sin, cos, ln get thin spacing before (after operands) and after
+                                if (i > 0) {
+                                    const Node& prev = *n.children[i - 1];
+                                    if (prev.kind != Node::Kind::Space &&
+                                        !(prev.kind == Node::Kind::Atom && (prev.is_bin_op || prev.is_rel_op || prev.text == L"(" || prev.text == L"["))) {
+                                        preSp[i] = px * 0.14f;
+                                    }
+                                }
                                 postSp[i] = px * 0.14f;
                             }
                         } else if (c.kind == Node::Kind::ExtArrow) {
@@ -1194,8 +1223,8 @@ namespace QpMath {
                     float axis = mathAxis(px);
                     float padX = (std::max)(2.5f, px * 0.16f);
                     float barThick = (std::max)(1.0f, px * 0.065f);
-                    float gapNum = (std::max)(2.2f, px * 0.16f);
-                    float gapDen = (std::max)(2.2f, px * 0.16f);
+                    float gapNum = (std::max)(1.5f, px * 0.10f);
+                    float gapDen = (std::max)(1.8f, px * 0.12f);
 
                     float innerW = (std::max)(numB.width, denB.width);
                     float totalW = innerW + padX * 2.0f;
@@ -1284,8 +1313,9 @@ namespace QpMath {
                     }
 
                     // Side-attached superscript & subscript (TV^{\gamma-1}, C_P, \int_{T_1}^{T_2}, \left(\frac{P_1}{P_2}\right)^{\frac{1}{\gamma}})
-                    float supShiftUp = (std::max)(px * 0.42f, baseB.ascent - px * 0.34f);
-                    float subShiftDn = (std::max)(px * 0.24f, baseB.descent + px * 0.14f);
+                    bool tallBase = (baseB.ascent > px * 0.92f || baseB.descent > px * 0.36f);
+                    float supShiftUp = tallBase ? (std::max)(px * 0.44f, baseB.ascent - px * 0.22f) : (px * 0.42f);
+                    float subShiftDn = tallBase ? (std::max)(px * 0.24f, baseB.descent + px * 0.04f) : (px * 0.22f);
 
                     // Prevent vertical overlap if both sup and sub exist (e.g. \int_{300}^{400} or X_a^b)
                     float supBottomAboveBase = supShiftUp - (hasSup ? supB.descent : 0.0f);
@@ -1520,7 +1550,7 @@ namespace QpMath {
                     bool isAlignEnv = (n.text == L"aligned" || n.text == L"align" || n.text == L"align*" || n.text == L"eqnarray");
                     bool isCasesEnv = (n.text == L"cases" || n.text == L"dcases");
                     float colGap = isAlignEnv ? 2.0f : (isCasesEnv ? 16.0f : 12.0f);
-                    float rowGap = (std::max)(4.0f, px * 0.30f);
+                    float rowGap = (std::max)(6.0f, px * 0.38f);
 
                     float totalW = 0.0f;
                     for (size_t c = 0; c < numCols; ++c) totalW += colW[c] + (c + 1 < numCols ? colGap : 0.0f);
