@@ -1,36 +1,3 @@
-        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
-        int curP = AppConfig::clampProvider(ui_prov_tab_);
-        bool keyUpdated = false;
-        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-        if (!typedKey.empty()) {
-            draft_.setProviderApiKey(curP, typedKey);
-            draft_.ai_provider = curP;
-            SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
-            keyUpdated = true;
-        }
-        HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
-        if (mCombo) {
-            int sel = (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0);
-            if (sel >= 0) {
-                wchar_t buf[256]{};
-                if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
-                    std::wstring m = AppConfig::trim(buf);
-                    if (!m.empty() && m.front() != L'(') {
-                        draft_.setProviderModel(curP, m);
-                        if (draft_.hasProviderKey(curP)) draft_.ai_provider = curP;
-                    }
-                }
-            }
-        }
-        int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
-        if (thinkSel >= 0) draft_.ai_thinking_level = thinkingLevelFromIndex(thinkSel);
-
-        draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        AiModels::Registry::instance().syncToConfig(draft_);
-        AiModels::ensureActiveSelectionValid(draft_);
-
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
@@ -1409,11 +1376,13 @@ private:
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-        // Tab 2: Groq AI
+        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
+        int curP = AppConfig::clampProvider(ui_prov_tab_);
         bool keyUpdated = false;
         std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         if (!typedKey.empty()) {
-            draft_.groq_api_key = typedKey;
+            draft_.setProviderApiKey(curP, typedKey);
+            draft_.ai_provider = curP;
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
             keyUpdated = true;
         }
@@ -1424,18 +1393,21 @@ private:
                 wchar_t buf[256]{};
                 if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
                     std::wstring m = AppConfig::trim(buf);
-                    if (!m.empty() && m.front() != L'(') draft_.groq_model = m;
+                    if (!m.empty() && m.front() != L'(') {
+                        draft_.setProviderModel(curP, m);
+                        if (draft_.hasProviderKey(curP)) draft_.ai_provider = curP;
+                    }
                 }
             }
         }
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
-        if (thinkSel >= 0) draft_.groq_thinking_level = thinkingLevelFromIndex(thinkSel);
+        if (thinkSel >= 0) draft_.ai_thinking_level = thinkingLevelFromIndex(thinkSel);
 
-        draft_.groq_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.groq_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        GroqModels::Registry::instance().syncToConfig(draft_);
-        GroqModels::ensureActiveModelValid(draft_);
+        AiModels::Registry::instance().syncToConfig(draft_);
+        AiModels::ensureActiveSelectionValid(draft_);
 
         // Tab 3: Quick-Dock
         draft_.dock_items.clear();
