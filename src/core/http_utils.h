@@ -295,7 +295,7 @@ namespace HttpUtils {
                 break;
             }
             if (avail == 0) break;
-            DWORD toRead = (std::min)<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
             DWORD read = 0;
             if (!WinHttpReadData(hReq, buf, toRead, &read)) {
                 DWORD e = GetLastError();
@@ -411,7 +411,7 @@ namespace HttpUtils {
             }
             if (avail == 0) break;
 
-            DWORD toRead = (std::min)<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
             DWORD read = 0;
             if (!WinHttpReadData(hReq, buf, toRead, &read)) {
                 DWORD e = GetLastError();
