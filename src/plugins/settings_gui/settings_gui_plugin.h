@@ -56,7 +56,6 @@ class SettingsGuiPlugin : public IPlugin {
     int active_tab_ = 0;
     bool syncing_ai_ui_ = false;
     bool manage_models_view_ = false;
-    std::wstring ui_shown_model_;
     std::vector<std::wstring> manage_model_items_;
     std::wstring status_msg_;
     AppConfig draft_;
@@ -141,8 +140,6 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_MANAGE_MODELS,
         IDC_AI_MODEL_LABEL,
         IDC_AI_MODEL,
-        IDC_AI_MAXTOK_LABEL,
-        IDC_AI_MAXTOK,
         IDC_AI_THINK_LABEL,
         IDC_AI_THINKING,
         IDC_AI_FAILOVER,
@@ -415,27 +412,6 @@ private:
         return 1;
     }
 
-    static int parseMaxTokensField(HWND h) {
-        std::wstring raw = AppConfig::trim(getEditText(GetDlgItem(h, IDC_AI_MAXTOK)));
-        if (raw.empty()) return 0;
-        int v = _wtoi(raw.c_str());
-        return (v > 0) ? std::clamp(v, 16, 131072) : 0;
-    }
-
-    void syncMaxTokensControl(HWND h, const std::wstring& modelId) {
-        ui_shown_model_ = modelId;
-        HWND ed = GetDlgItem(h, IDC_AI_MAXTOK);
-        if (!ed) return;
-        if (modelId.empty()) {
-            SetWindowTextW(ed, L"");
-            EnableWindow(ed, FALSE);
-            return;
-        }
-        int lim = draft_.getGroqModelMaxTokens(modelId);
-        SetWindowTextW(ed, (lim > 0) ? std::to_wstring(lim).c_str() : L"");
-        EnableWindow(ed, TRUE);
-    }
-
     void refreshManageModelsList(HWND h, bool rebuildItems = true) {
         if (!h) return;
         GroqModels::ensureActiveModelValid(draft_);
@@ -525,7 +501,6 @@ private:
                 selectedModel = list[static_cast<size_t>(matchIdx)];
             }
         }
-        syncMaxTokensControl(h, selectedModel);
         refreshManageModelsList(h, true);
         if (active_tab_ == 2) updateGroqSubViewVisibility(h);
         syncing_ai_ui_ = false;
@@ -947,7 +922,7 @@ private:
 
     // ==================== MAIN SETTINGS WINDOW ====================
     void openWindow() {
-        if (dlg_ && IsWindow(dlg_)) { SetForegroundWindow(dlg_); return; }
+        if (dlg_ && IsWindow(dlg_)) { ShowWindow(dlg_, SW_RESTORE); SetWindowPos(dlg_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); BringWindowToTop(dlg_); SetForegroundWindow(dlg_); return; }
         INITCOMMONCONTROLSEX icex{ sizeof(icex), ICC_BAR_CLASSES | ICC_WIN95_CLASSES };
         InitCommonControlsEx(&icex);
 
@@ -983,6 +958,9 @@ private:
 
         ShowWindow(dlg_, SW_SHOW);
         UpdateWindow(dlg_);
+        SetWindowPos(dlg_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        BringWindowToTop(dlg_);
+        SetForegroundWindow(dlg_);
     }
 
     void switchTab(int tab) {
@@ -1184,20 +1162,13 @@ private:
         addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  99, 94,  28, IDC_CLEAR_KEY,
             L"Removes the saved Groq API key and clears cached models.");
 
-        int tokW = 98;
-        int thinkW = 166;
-        int modelW = iw - tokW - thinkW - 20;
+        int thinkW = 176;
+        int modelW = iw - thinkW - 10;
         addCtrl(2, L"STATIC", L"Active Groq Model:", 0, ix, 138, modelW, 16, IDC_AI_MODEL_LABEL);
         addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 156, modelW, 220, IDC_AI_MODEL,
             L"Primary Groq model (images auto-route to Qwen 3.8 Vision when attached).", true);
 
-        int tokX = ix + modelW + 10;
-        addCtrl(2, L"STATIC", L"Max Tokens:", 0, tokX, 138, tokW, 16, IDC_AI_MAXTOK_LABEL);
-        HWND tokEd = addCtrl(2, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, tokX, 156, tokW, 24, IDC_AI_MAXTOK,
-            L"Optional max_completion_tokens for this model. Leave blank (or 0) for model default.", true);
-        SendMessageW(tokEd, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Default"));
-
-        int thinkX = tokX + tokW + 10;
+        int thinkX = ix + modelW + 10;
         addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 138, thinkW, 16, IDC_AI_THINK_LABEL);
         addDrop(2, thinkX, 156, thinkW,
             { L"Off / Instant", L"Low (Fast)", L"Medium", L"High (Deep)", L"XHigh (Muse)" },
@@ -1383,9 +1354,6 @@ private:
             draft_.groq_api_key = typedKey;
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
             keyUpdated = true;
-        }
-        if (!ui_shown_model_.empty()) {
-            draft_.setGroqModelMaxTokens(ui_shown_model_, parseMaxTokensField(h));
         }
         HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
         if (mCombo) {
@@ -1695,11 +1663,6 @@ private:
 
             if (isPrimary) drawTag(L"PRIMARY", 60.0f, acc, true);
             if (isVis)     drawTag(L"VISION", 52.0f, RGB(52, 211, 153), true);
-            int tokLim = draft_.getGroqModelMaxTokens(modelId);
-            if (tokLim > 0) {
-                std::wstring tokLbl = std::to_wstring(tokLim) + L" tok";
-                drawTag(tokLbl.c_str(), 72.0f, mut, false);
-            }
 
             Gdiplus::FontFamily monoFam(L"Consolas");
             Gdiplus::Font mFont(&monoFam, 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
@@ -1976,25 +1939,17 @@ private:
             // Tab 2: Groq AI
             case IDC_AI_MODEL: {
                 if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
-                    if (!self->ui_shown_model_.empty()) {
-                        self->draft_.setGroqModelMaxTokens(self->ui_shown_model_, parseMaxTokensField(h));
-                    }
                     HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
                     int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
-                    std::wstring newModel;
                     if (sel >= 0) {
                         wchar_t buf[256]{};
                         if (SendMessageW(mCombo, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)buf) != CB_ERR) {
                             std::wstring cand = AppConfig::trim(buf);
                             if (!cand.empty() && cand.front() != L'(') {
-                                newModel = cand;
                                 self->draft_.groq_model = cand;
                             }
                         }
                     }
-                    self->syncing_ai_ui_ = true;
-                    self->syncMaxTokensControl(h, newModel);
-                    self->syncing_ai_ui_ = false;
                 }
                 break;
             }
@@ -2018,9 +1973,6 @@ private:
                 break;
 
             case IDC_MANAGE_MODELS:
-                if (!self->ui_shown_model_.empty()) {
-                    self->draft_.setGroqModelMaxTokens(self->ui_shown_model_, parseMaxTokensField(h));
-                }
                 self->manage_models_view_ = true;
                 self->syncGroqControls(h);
                 break;

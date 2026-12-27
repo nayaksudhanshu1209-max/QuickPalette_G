@@ -72,7 +72,6 @@ struct AppConfig {
     std::vector<std::wstring> groq_fetched_models;
     std::vector<std::wstring> groq_custom_models;
     std::set<std::wstring> groq_disabled_models;      // Lowercase model IDs
-    std::map<std::wstring, int> groq_model_max_tokens;// Lowercase model ID -> max_completion_tokens (0/absent = default)
 
     // [Groq] — Chat Display & Markdown Preview
     int ai_input_pos = 1;           // 1 = Bottom, 0 = Top
@@ -174,20 +173,6 @@ struct AppConfig {
         if (k.empty()) return;
         if (disabled) groq_disabled_models.insert(std::move(k));
         else groq_disabled_models.erase(k);
-    }
-
-    int getGroqModelMaxTokens(const std::wstring& model) const {
-        std::wstring k = lowerCopyW(trim(model));
-        if (k.empty()) return 0;
-        auto it = groq_model_max_tokens.find(k);
-        return (it != groq_model_max_tokens.end() && it->second > 0) ? it->second : 0;
-    }
-
-    void setGroqModelMaxTokens(const std::wstring& model, int maxTokens) {
-        std::wstring k = lowerCopyW(trim(model));
-        if (k.empty()) return;
-        if (maxTokens <= 0) groq_model_max_tokens.erase(k);
-        else groq_model_max_tokens[std::move(k)] = std::clamp(maxTokens, 16, 131072);
     }
 
     bool addCustomGroqModel(const std::wstring& rawModel) {
@@ -522,7 +507,6 @@ struct AppConfig {
         groq_fetched_models.clear();
         groq_custom_models.clear();
         groq_disabled_models.clear();
-        groq_model_max_tokens.clear();
 
         ai_input_pos = 1;
         chat_style = 0;
@@ -692,17 +676,7 @@ struct AppConfig {
                 if (lowV.rfind(L"groq|", 0) == 0 && lowV.size() > 5) {
                     groq_disabled_models.insert(lowV.substr(5));
                 }
-            } else if (section == L"GroqModelMaxTokens") {
-                int tokVal = _wtoi(val.c_str());
-                if (!key.empty() && tokVal > 0) {
-                    groq_model_max_tokens[lowerCopyW(key)] = std::clamp(tokVal, 16, 131072);
-                }
-            } else if (section == L"ModelMaxTokens") {
-                int tokVal = _wtoi(val.c_str());
-                std::wstring lowK = lowerCopyW(key);
-                if (lowK.rfind(L"groq|", 0) == 0 && lowK.size() > 5 && tokVal > 0) {
-                    groq_model_max_tokens[lowK.substr(5)] = std::clamp(tokVal, 16, 131072);
-                }
+
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
                 else if (key == L"header_height") header_height = std::clamp(_wtoi(val.c_str()), 42, 80);
@@ -840,14 +814,6 @@ struct AppConfig {
             int dIdx = 1;
             for (const auto& dm : groq_disabled_models)
                 f << "item" << dIdx++ << "=" << toUtf8(dm) << "\n";
-            f << "\n";
-        }
-
-        if (!groq_model_max_tokens.empty()) {
-            f << "[GroqModelMaxTokens]\n";
-            for (const auto& [k, v] : groq_model_max_tokens) {
-                if (v > 0) f << toUtf8(k) << "=" << v << "\n";
-            }
             f << "\n";
         }
 
@@ -1005,18 +971,6 @@ namespace GroqModels {
         std::wstring low = lowerCopy(model);
         if (low.find(L"muse-spark") != std::wstring::npos) return 5;
         return 3;
-    }
-
-    // Official Groq max_completion_tokens ceiling per model (prevents HTTP 400 on oversized caps)
-    inline int maxCompletionTokensCeiling(const std::wstring& model) {
-        std::wstring low = lowerCopy(model);
-        if (low.find(L"qwen3.8") != std::wstring::npos) return 16384;
-        if (low.find(L"gpt-oss") != std::wstring::npos) return 65536;
-        if (low.find(L"llama-3.3-70b") != std::wstring::npos) return 32768;
-        if (low.find(L"muse-spark") != std::wstring::npos ||
-            low.find(L"minimax-m2.7") != std::wstring::npos ||
-            low.find(L"llama-3.1-8b") != std::wstring::npos) return 131072;
-        return 16384;
     }
 
     inline bool isReasoningModel(const std::wstring& model) {

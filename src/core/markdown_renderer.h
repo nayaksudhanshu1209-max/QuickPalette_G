@@ -164,8 +164,39 @@ namespace QpMarkdown {
             }
         };
 
+        // ==================== UNICODE SANITIZER (PREVENTS GDI TOFU BOXES) ====================
+        inline std::wstring normalizeUnicodeForGdi(const std::wstring& s) {
+            std::wstring out;
+            out.reserve(s.size());
+            for (wchar_t c : s) {
+                switch (c) {
+                case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2212:
+                    out.push_back(L'-'); break;
+                case 0x2014: case 0x2015:
+                    out += L" - "; break;
+                case 0x00A0: case 0x2000: case 0x2001: case 0x2002: case 0x2003:
+                case 0x2004: case 0x2005: case 0x2006: case 0x2007: case 0x2008:
+                case 0x2009: case 0x200A: case 0x202F: case 0x205F: case 0x3000:
+                    out.push_back(L' '); break;
+                case 0x200B: case 0x200C: case 0x200D: case 0x2060: case 0xFEFF:
+                    break; // Zero-width invisible chars
+                case 0x2018: case 0x2019: case 0x201A: case 0x2032:
+                    out.push_back(L'\''); break;
+                case 0x201C: case 0x201D: case 0x201E: case 0x2033:
+                    out.push_back(L'"'); break;
+                case 0x2026:
+                    out += L"..."; break;
+                default:
+                    out.push_back(c); break;
+                }
+            }
+            return out;
+        }
+
         // ==================== LATEX MATH & CHEMISTRY UNICODE PRETTY-PRINTER ====================
+        // Only uses codepoints guaranteed in Cambria Math / Segoe UI (zero missing-glyph tofu boxes!)
         inline std::wstring toSuperscript(const std::wstring& s) {
+            if (s.empty()) return L"";
             std::wstring out;
             for (wchar_t c : s) {
                 switch (c) {
@@ -185,14 +216,15 @@ namespace QpMarkdown {
                 case L'(': out += L"\u207D"; break;
                 case L')': out += L"\u207E"; break;
                 case L'n': out += L"\u207F"; break;
-                case L'i': out += L"\u2071"; break;
-                default: out.push_back(c); break;
+                default:
+                    return (s.size() > 1) ? (L"^(" + s + L")") : (L"^" + s);
                 }
             }
             return out;
         }
 
         inline std::wstring toSubscript(const std::wstring& s) {
+            if (s.empty()) return L"";
             std::wstring out;
             for (wchar_t c : s) {
                 switch (c) {
@@ -211,15 +243,9 @@ namespace QpMarkdown {
                 case L'=': out += L"\u208C"; break;
                 case L'(': out += L"\u208D"; break;
                 case L')': out += L"\u208E"; break;
-                case L'a': out += L"\u2090"; break;
-                case L'e': out += L"\u2091"; break;
-                case L'o': out += L"\u2092"; break;
-                case L'x': out += L"\u2093"; break;
-                case L'i': out += L"\u1D62"; break;
-                case L'r': out += L"\u1D63"; break;
-                case L'u': out += L"\u1D64"; break;
-                case L'v': out += L"\u1D65"; break;
-                default: out.push_back(c); break;
+                default:
+                    // Keep letter subscripts (e.g. C_p, C_v, P_ext) cleanly readable without tofu boxes
+                    return (s.size() > 1) ? (L"_(" + s + L")") : (L"_" + s);
                 }
             }
             return out;
@@ -229,6 +255,12 @@ namespace QpMarkdown {
             while (pos < s.size() && s[pos] == L' ') pos++;
             if (pos >= s.size()) return L"";
             if (s[pos] != L'{') {
+                // Handle single command token like \gamma in \frac{R}{\gamma} or single char like 1 in \frac13
+                if (s[pos] == L'\\' && pos + 1 < s.size() && iswalpha(s[pos + 1])) {
+                    size_t st = pos++;
+                    while (pos < s.size() && iswalpha(s[pos])) pos++;
+                    return s.substr(st, pos - st);
+                }
                 std::wstring single(1, s[pos++]);
                 return single;
             }
@@ -245,7 +277,7 @@ namespace QpMarkdown {
             return inner;
         }
 
-        inline std::wstring formatLatexExpr(const std::wstring& raw) {
+        inline std::wstring formatLatexExpr(const std::wstring& rawIn) {
             static const std::unordered_map<std::wstring, std::wstring> kSyms = {
                 {L"alpha", L"\u03B1"}, {L"beta", L"\u03B2"}, {L"gamma", L"\u03B3"}, {L"delta", L"\u03B4"},
                 {L"epsilon", L"\u03B5"}, {L"varepsilon", L"\u03B5"}, {L"zeta", L"\u03B6"}, {L"eta", L"\u03B7"},
@@ -268,13 +300,15 @@ namespace QpMarkdown {
                 {L"leftrightarrow", L"\u2194"}, {L"rightleftharpoons", L"\u21CC"},
                 {L"Rightarrow", L"\u21D2"}, {L"Leftarrow", L"\u21D0"}, {L"Leftrightarrow", L"\u21D4"},
                 {L"therefore", L"\u2234"}, {L"because", L"\u2235"}, {L"angle", L"\u2220"},
-                {L"perp", L"\u22A5"}, {L"parallel", L"\u2225"}, {L"dots", L"\u2026"}, {L"ldots", L"\u2026"},
-                {L"cdots", L"\u22EF"}, {L"quad", L"  "}, {L"qquad", L"   "},
+                {L"perp", L"\u22A5"}, {L"parallel", L"\u2225"}, {L"dots", L"..."}, {L"ldots", L"..."},
+                {L"cdots", L"\u00B7\u00B7\u00B7"}, {L"quad", L"  "}, {L"qquad", L"   "},
                 {L"sin", L"sin"}, {L"cos", L"cos"}, {L"tan", L"tan"}, {L"cot", L"cot"},
                 {L"sec", L"sec"}, {L"csc", L"csc"}, {L"log", L"log"}, {L"ln", L"ln"},
-                {L"lim", L"lim"}, {L"exp", L"exp"}, {L"max", L"max"}, {L"min", L"min"}
+                {L"lim", L"lim"}, {L"exp", L"exp"}, {L"max", L"max"}, {L"min", L"min"},
+                {L"sim", L"~"}, {L"simeq", L"\u2248"}, {L"cong", L"\u2245"}
             };
 
+            std::wstring raw = normalizeUnicodeForGdi(rawIn);
             std::wstring out;
             out.reserve(raw.size());
             size_t i = 0;
@@ -286,8 +320,15 @@ namespace QpMarkdown {
                     if (!iswalpha(raw[i])) {
                         wchar_t esc = raw[i++];
                         if (esc == L',' || esc == L';' || esc == L':' || esc == L' ') out.push_back(L' ');
-                        else if (esc == L'\\') out.push_back(L'\n');
-                        else if (esc == L'!' ) {}
+                        else if (esc == L'\\') {
+                            // Optional spacing bracket e.g. \\[6pt]
+                            if (i < raw.size() && raw[i] == L'[') {
+                                size_t rb = raw.find(L']', i + 1);
+                                if (rb != std::wstring::npos && rb - i <= 12) i = rb + 1;
+                            }
+                            out.push_back(L'\n');
+                        }
+                        else if (esc == L'!' || esc == L'[' || esc == L']' || esc == L'(' || esc == L')') {}
                         else out.push_back(esc);
                         continue;
                     }
@@ -297,8 +338,8 @@ namespace QpMarkdown {
                     if (cmd == L"frac" || cmd == L"dfrac" || cmd == L"tfrac") {
                         std::wstring num = formatLatexExpr(readBracedGroup(raw, i));
                         std::wstring den = formatLatexExpr(readBracedGroup(raw, i));
-                        bool needNumP = num.find_first_of(L"+- ") != std::wstring::npos;
-                        bool needDenP = den.find_first_of(L"+- ") != std::wstring::npos;
+                        bool needNumP = num.find_first_of(L"+-/ ") != std::wstring::npos;
+                        bool needDenP = den.find_first_of(L"+-/ ") != std::wstring::npos;
                         out += (needNumP ? (L"(" + num + L")") : num) + L"/" + (needDenP ? (L"(" + den + L")") : den);
                     } else if (cmd == L"sqrt") {
                         if (i < raw.size() && raw[i] == L'[') {
@@ -311,17 +352,29 @@ namespace QpMarkdown {
                         std::wstring arg = formatLatexExpr(readBracedGroup(raw, i));
                         out += L"\u221A(" + arg + L")";
                     } else if (cmd == L"text" || cmd == L"mathrm" || cmd == L"mathbf" || cmd == L"mathit" ||
-                               cmd == L"textbf" || cmd == L"ce" || cmd == L"operatorname") {
+                               cmd == L"textbf" || cmd == L"textit" || cmd == L"ce" || cmd == L"operatorname" ||
+                               cmd == L"rm" || cmd == L"bf" || cmd == L"sf" || cmd == L"tt" || cmd == L"mathbb") {
                         out += formatLatexExpr(readBracedGroup(raw, i));
-                    } else if (cmd == L"vec" || cmd == L"hat" || cmd == L"bar" || cmd == L"overline") {
+                    } else if (cmd == L"boxed") {
+                        out += L"[ " + formatLatexExpr(readBracedGroup(raw, i)) + L" ]";
+                    } else if (cmd == L"vec" || cmd == L"hat" || cmd == L"bar" || cmd == L"overline" || cmd == L"underline" || cmd == L"tilde") {
                         out += formatLatexExpr(readBracedGroup(raw, i));
-                    } else if (cmd == L"left" || cmd == L"right" || cmd == L"big" || cmd == L"Big" || cmd == L"displaystyle") {
-                        // Skip sizing directives
+                    } else if (cmd == L"begin" || cmd == L"end") {
+                        // Consume environment name like {aligned}, {align*}, {equation}, {cases}
+                        readBracedGroup(raw, i);
+                    } else if (cmd == L"left" || cmd == L"right" || cmd == L"big" || cmd == L"Big" ||
+                               cmd == L"bigg" || cmd == L"Bigg" || cmd == L"displaystyle" || cmd == L"textstyle" ||
+                               cmd == L"limits" || cmd == L"nolimits" || cmd == L"nonumber" || cmd == L"tag") {
+                        if (cmd == L"tag") readBracedGroup(raw, i);
                     } else {
                         auto it = kSyms.find(cmd);
                         if (it != kSyms.end()) out += it->second;
                         else out += cmd;
                     }
+                } else if (c == L'&') {
+                    // LaTeX align marker
+                    if (!out.empty() && out.back() != L' ') out.push_back(L' ');
+                    i++;
                 } else if (c == L'^') {
                     i++;
                     std::wstring grp = formatLatexExpr(readBracedGroup(raw, i));
@@ -450,7 +503,8 @@ namespace QpMarkdown {
             TableHeaderBg,
             TableGridLine,
             InfoBanner,
-            InlineImage
+            InlineImage,
+            MathBlock
         };
         Kind kind = Kind::UserPill;
         float x = 0.0f;
@@ -474,6 +528,7 @@ namespace QpMarkdown {
         HFONT h1 = nullptr;
         HFONT h2 = nullptr;
         HFONT h3 = nullptr;
+        HFONT math = nullptr;
         HFONT small_ui = nullptr;
 
         static HFONT make(float px, int weight, BOOL ital, BOOL strike, BOOL under, const wchar_t* face) {
@@ -488,7 +543,7 @@ namespace QpMarkdown {
         void destroy() {
             auto del = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
             del(normal); del(bold); del(italic); del(bold_italic);
-            del(mono); del(mono_sm); del(h1); del(h2); del(h3); del(small_ui);
+            del(mono); del(mono_sm); del(h1); del(h2); del(h3); del(math); del(small_ui);
             family.clear();
             base_px = 0;
         }
@@ -513,6 +568,7 @@ namespace QpMarkdown {
             h1          = make(bp * 1.32f,  FW_BOLD,     FALSE, FALSE, FALSE, f.c_str());
             h2          = make(bp * 1.18f,  FW_BOLD,     FALSE, FALSE, FALSE, f.c_str());
             h3          = make(bp * 1.07f,  FW_SEMIBOLD, FALSE, FALSE, FALSE, f.c_str());
+            math        = make(bp * 1.04f,  FW_NORMAL,   FALSE, FALSE, FALSE, L"Cambria Math");
             small_ui    = make(11.0f,       FW_SEMIBOLD, FALSE, FALSE, FALSE, f.c_str());
         }
 
@@ -528,7 +584,7 @@ namespace QpMarkdown {
             case SpanStyle::H1:          return h1;
             case SpanStyle::H2:          return h2;
             case SpanStyle::H3:          return h3;
-            case SpanStyle::Math:        return bold_italic;
+            case SpanStyle::Math:        return math ? math : bold_italic;
             default:                     return normal;
             }
         }
@@ -578,7 +634,8 @@ namespace QpMarkdown {
             return out;
         }
 
-        static std::vector<StyledSpan> parseInlineMarkdown(const std::wstring& line, SpanStyle baseStyle = SpanStyle::Normal) {
+        static std::vector<StyledSpan> parseInlineMarkdown(const std::wstring& rawLine, SpanStyle baseStyle = SpanStyle::Normal) {
+            std::wstring line = Detail::normalizeUnicodeForGdi(rawLine);
             std::vector<StyledSpan> spans;
             auto pushSpan = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url = L"") {
                 if (txt.empty()) return;
@@ -598,7 +655,22 @@ namespace QpMarkdown {
             };
 
             while (i < n) {
-                // 1. Display/Inline LaTeX math: $$...$$ or $...$
+                // 1a. Inline LaTeX math: \( ... \) or \[ ... \] on a single line
+                if (line[i] == L'\\' && i + 1 < n && (line[i + 1] == L'(' || line[i + 1] == L'[')) {
+                    const wchar_t* closeTok = (line[i + 1] == L'(') ? L"\\)" : L"\\]";
+                    size_t close = line.find(closeTok, i + 2);
+                    if (close != std::wstring::npos && close > i + 2) {
+                        std::wstring expr = line.substr(i + 2, close - (i + 2));
+                        flushAcc();
+                        std::wstring pretty = Detail::formatLatexExpr(expr);
+                        for (auto& ch : pretty) if (ch == L'\n') ch = L' ';
+                        pushSpan(pretty, SpanStyle::Math);
+                        i = close + 2;
+                        continue;
+                    }
+                }
+
+                // 1b. Display/Inline LaTeX math: $$...$$ or $...$
                 if (line[i] == L'$') {
                     bool dbl = (i + 1 < n && line[i + 1] == L'$');
                     size_t delimLen = dbl ? 2 : 1;
@@ -913,8 +985,9 @@ namespace QpMarkdown {
 
             if (rawPlainMode) {
                 for (const auto& ln : lines) {
-                    if (ln.empty()) { yCur += lineH * 0.55f; continue; }
-                    std::vector<StyledSpan> sps = { { ln, SpanStyle::Normal, L"" } };
+                    std::wstring clean = Detail::normalizeUnicodeForGdi(ln);
+                    if (clean.empty()) { yCur += lineH * 0.55f; continue; }
+                    std::vector<StyledSpan> sps = { { clean, SpanStyle::Normal, L"" } };
                     yCur = layoutStyledSpans(hdc, sps, xLeft, width, yCur, lineH);
                 }
                 return yCur;
@@ -984,26 +1057,58 @@ namespace QpMarkdown {
                     continue;
                 }
 
-                // 2. Display LaTeX math block $$ ... $$
-                if (trimmed == L"$$" || (trimmed.size() > 4 && trimmed.rfind(L"$$", 0) == 0 && trimmed.substr(trimmed.size() - 2) == L"$$")) {
+                // 2. Display LaTeX math block: $$ ... $$ OR \[ ... \] (single-line or multi-line)
+                const bool isDollarBlock = (trimmed.rfind(L"$$", 0) == 0);
+                const bool isBracketBlock = (trimmed.rfind(L"\\[", 0) == 0);
+                if (isDollarBlock || isBracketBlock) {
+                    const std::wstring closeDelim = isDollarBlock ? L"$$" : L"\\]";
                     std::wstring expr;
-                    if (trimmed == L"$$") {
+                    std::wstring firstRest = trimW(trimmed.substr(2));
+                    size_t closeOnSame = firstRest.find(closeDelim);
+                    if (closeOnSame != std::wstring::npos) {
+                        expr = trimW(firstRest.substr(0, closeOnSame));
+                        i++;
+                    } else {
+                        if (!firstRest.empty()) expr = firstRest;
                         i++;
                         while (i < lines.size()) {
                             std::wstring t2 = trimW(lines[i]);
-                            if (t2 == L"$$") { i++; break; }
-                            if (!expr.empty()) expr += L" ";
-                            expr += t2;
+                            size_t cPos = t2.find(closeDelim);
+                            if (cPos != std::wstring::npos) {
+                                std::wstring before = trimW(t2.substr(0, cPos));
+                                if (!before.empty()) {
+                                    if (!expr.empty()) expr += L"\n";
+                                    expr += before;
+                                }
+                                i++;
+                                break;
+                            }
+                            if (!t2.empty()) {
+                                if (!expr.empty()) expr += L"\n";
+                                expr += t2;
+                            }
                             i++;
                         }
-                    } else {
-                        expr = trimW(trimmed.substr(2, trimmed.size() - 4));
-                        i++;
                     }
+
                     std::wstring pretty = Detail::formatLatexExpr(expr);
-                    std::vector<StyledSpan> ms = { { pretty, SpanStyle::Math, L"" } };
-                    yCur = layoutStyledSpans(hdc, ms, xLeft + 12.0f, (std::max)(60.0f, width - 24.0f), yCur + 2.0f, lineH * 1.08f);
-                    yCur += 4.0f;
+                    auto mathLines = splitLines(pretty);
+                    float cardTop = yCur + 3.0f;
+                    float innerY = cardTop + 6.0f;
+                    size_t mBoxIdx = boxes.size();
+                    boxes.push_back({ LayoutBox::Kind::MathBlock, xLeft, cardTop, width, 0.0f, 7.0f, L"", L"" });
+
+                    bool wroteAny = false;
+                    for (const auto& ml : mathLines) {
+                        std::wstring mt = trimW(ml);
+                        if (mt.empty()) continue;
+                        std::vector<StyledSpan> ms = { { mt, SpanStyle::Math, L"" } };
+                        innerY = layoutStyledSpans(hdc, ms, xLeft + 12.0f, (std::max)(60.0f, width - 24.0f), innerY, lineH * 1.06f);
+                        wroteAny = true;
+                    }
+                    if (!wroteAny) innerY += lineH;
+                    boxes[mBoxIdx].h = (innerY + 5.0f) - cardTop;
+                    yCur = cardTop + boxes[mBoxIdx].h + 6.0f;
                     continue;
                 }
 
@@ -1604,6 +1709,18 @@ namespace QpMarkdown {
                         Gdiplus::Pen pen(Gdiplus::Color(isLight ? 36 : 32, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
                         g.FillPath(&br, &p);
                         g.DrawPath(&pen, &p);
+                        break;
+                    }
+                    case LayoutBox::Kind::MathBlock: {
+                        Gdiplus::GraphicsPath p;
+                        addRoundedPath(p, bx.x, by, bx.w, bx.h, bx.r);
+                        COLORREF mBg = isLight ? blendColor(bgCol, accCol, 14) : blendColor(bgCol, RGB(255, 255, 255), 10);
+                        Gdiplus::SolidBrush br(toGdipColor(mBg, 255));
+                        Gdiplus::Pen pen(Gdiplus::Color(isLight ? 32 : 28, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&br, &p);
+                        g.DrawPath(&pen, &p);
+                        Gdiplus::SolidBrush bar(toGdipColor(accCol, 170));
+                        g.FillRectangle(&bar, bx.x + 1.0f, by + 4.0f, 2.5f, (std::max)(8.0f, bx.h - 8.0f));
                         break;
                     }
                     case LayoutBox::Kind::CodeCard: {

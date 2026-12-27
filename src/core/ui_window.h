@@ -265,6 +265,8 @@ public:
     bool has_custom_pos_ = false;
     int custom_pos_x_ = 0;
     int custom_pos_y_ = 0;
+    int custom_bottom_y_ = 0; // Locks bottom composer position after dragging/resizing
+    bool ai_history_open_ = false; // History only appears when pressing Up Arrow in empty AI chat
     POINT drag_win_start_cursor_{};
     RECT drag_win_start_rect_{};
 
@@ -527,6 +529,8 @@ public:
         resize_corner_ = ResizeCorner::None;
         user_dragged_ = false;
         has_custom_pos_ = false;
+        custom_bottom_y_ = 0;
+        ai_history_open_ = false;
         list_scroll_top_ = 0;
         dock_hover_idx = -1;
         preserved_chat_ = false;
@@ -631,12 +635,14 @@ public:
         resize_corner_ = ResizeCorner::None;
         user_dragged_ = false;
         has_custom_pos_ = false;
+        custom_bottom_y_ = 0;
+        ai_history_open_ = false;
         list_scroll_top_ = 0;
         dock_hover_idx = -1;
         direct_chip_mode_ = false;
 
         if (role_ == WindowRole::Ai) {
-            // Standalone Groq AI window: locked to '?' chip
+            // Standalone Groq AI window: starts as a clean compact text box (history opens on Up Arrow)
             active_chip = ChipInfo{ L"?", L"Groq", RGB(245, 80, 54) };
             bool resumeChat = preserved_chat_ && isAnswerOpen();
             preserved_chat_ = false;
@@ -770,6 +776,8 @@ public:
         hover_corner_ = ResizeCorner::None;
         user_dragged_ = false;
         has_custom_pos_ = false;
+        custom_bottom_y_ = 0;
+        ai_history_open_ = false;
         list_scroll_top_ = 0;
         selecting_chat_ = false;
         sel_pill_init = false;
@@ -962,6 +970,7 @@ public:
             if (auto ch = p->matchChip(trig)) {
                 active_chip = ch;
                 direct_chip_mode_ = false;
+                ai_history_open_ = false;
                 input_text.clear();
                 caret_pos = sel_anchor = 0;
                 clearChatSelection();
@@ -1110,7 +1119,10 @@ public:
 
     void onInputEdited() {
         if (!current_ghost.empty()) current_ghost.clear();
-        // Composer height is strictly fixed per mode — typing never resizes or shifts the palette
+        if (ai_history_open_ && !input_text.empty()) {
+            ai_history_open_ = false;
+            recalcTargetHeight();
+        }
         presentLayered();
 
         if (rename_mode) return;
@@ -1238,10 +1250,16 @@ public:
             answer_max_scroll = 0.0f;
             user_scrolled_chat_ = false;
         }
+        ai_history_open_ = true;
         if (plugins && role_ == WindowRole::Ai) {
             for (auto& p : *plugins) p->onPaletteHide();
         }
         updateQuery();
+        if (!isRecentChatsMode()) {
+            ai_history_open_ = false;
+            recalcTargetHeight();
+            presentLayered();
+        }
     }
 
     bool isQuickDockVisible() const {
@@ -1253,10 +1271,19 @@ public:
         return !results.empty() && results[0].category == L"Recent Chats";
     }
 
+    // In Groq AI mode: NEVER show the redundant "Ask Groq: ..." row while typing,
+    // and ONLY show Recent Chats history when explicitly revealed via Up Arrow / Back!
+    bool shouldShowResultList() const {
+        if (isAnswerOpen() || results.empty()) return false;
+        if (isChatMode()) {
+            return ai_history_open_ && isRecentChatsMode();
+        }
+        return true;
+    }
+
     int computeCollapsedHeight() const {
         int h = topBarH() + effectiveHeaderH();
         if (isQuickDockVisible()) h += DOCK_H + 8;
-        if (role_ == WindowRole::Ai && ai_custom_h_ > 0) return std::max(AI_MIN_H, ai_custom_h_);
         return std::max(40, h);
     }
 
@@ -1268,10 +1295,31 @@ public:
         return { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     }
 
+    int maxAnchoredHeight(const RECT& wa) const {
+        int sh = wa.bottom - wa.top;
+        if (has_custom_pos_) {
+            if (isInputAtBottom() && custom_bottom_y_ > 0) {
+                return std::max(240, custom_bottom_y_ - static_cast<int>(wa.top) - 8);
+            }
+            return std::max(240, static_cast<int>(wa.bottom) - custom_pos_y_ - 8);
+        }
+        int pct = std::clamp(config->y_offset_percent, 0, 45);
+        int offsetPx = (sh * pct) / 100;
+        if (isInputAtBottom()) {
+            int bottomEdge = wa.bottom - offsetPx;
+            return std::max(240, bottomEdge - static_cast<int>(wa.top) - 8);
+        }
+        return std::max(240, sh - offsetPx - 16);
+    }
+
     void computeAnchoredTopLeft(int winH, int& outX, int& outY) const {
         if (has_custom_pos_) {
             outX = custom_pos_x_;
-            outY = custom_pos_y_;
+            if (isInputAtBottom() && custom_bottom_y_ > 0 && resize_corner_ == ResizeCorner::None) {
+                outY = custom_bottom_y_ - winH;
+            } else {
+                outY = custom_pos_y_;
+            }
             clampRectInsideMonitor(outX, outY, activeWinW(), winH, false);
             return;
         }
@@ -1664,7 +1712,7 @@ private:
     }
 
     bool isListScrollable() const {
-        return !isAnswerOpen() && (int)results.size() > maxVisibleListRows();
+        return shouldShowResultList() && (int)results.size() > maxVisibleListRows();
     }
 
     void clampListScroll() {
@@ -2261,11 +2309,12 @@ private:
             RECT wa = getActiveWorkArea();
             int workH = wa.bottom - wa.top;
             int clipBarH = 0;
+            int anchorCapH = maxAnchoredHeight(wa);
             bool useCustomAiH = (role_ == WindowRole::Ai && ai_custom_h_ > 0);
             int maxWindowH = useCustomAiH
                 ? std::clamp(ai_custom_h_, std::max(AI_MIN_H, tBarH + hdrH + auxH + 72), std::max(280, workH - 16))
                 : std::clamp((workH * std::clamp(config->chat_max_height_pct, 35, 80)) / 100 + tBarH + hdrH + 22,
-                             260, std::max(280, workH - 24));
+                             240, std::min(std::max(280, workH - 24), anchorCapH));
             int maxBodyH = std::max(64, maxWindowH - tBarH - hdrH - auxH - clipBarH - 22);
 
             float contentW = std::max(160.0f, (float)activeWinW() - (float)(padOuter() * 2 + 24));
@@ -2304,6 +2353,7 @@ private:
                 int menuH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * curMenuItemH() + 10;
                 desiredH = std::max(desiredH, tBarH + hdrH + menuH + 14);
             }
+            if (!useCustomAiH) desiredH = std::min(desiredH, anchorCapH);
             desiredH = std::min(desiredH, std::max(280, workH - 16));
             target_height = (float)desiredH;
             if (!config->animations || !config->anim_height || resize_corner_ != ResizeCorner::None) {
@@ -2318,7 +2368,7 @@ private:
         bool dockVis = isQuickDockVisible();
         if (dockVis) h += DOCK_H + 8;
 
-        if (!results.empty()) {
+        if (shouldShowResultList()) {
             clampListScroll();
             int vis = visibleListCount();
             int endIdx = std::min<int>((int)results.size(), list_scroll_top_ + vis);
@@ -2342,10 +2392,16 @@ private:
             if (h < minH) h = minH;
         }
 
-        if (role_ == WindowRole::Ai && ai_custom_h_ > 0) {
+        // Only apply custom resized height in AI mode when history is open (never on empty prompt box!)
+        if (role_ == WindowRole::Ai && ai_custom_h_ > 0 && shouldShowResultList()) {
             RECT wa = getActiveWorkArea();
             int workH = wa.bottom - wa.top;
             h = std::clamp(ai_custom_h_, std::max(AI_MIN_H, tBarH + hdrH + auxH + 40), std::max(280, workH - 16));
+        }
+
+        if (isInputAtBottom() && !has_custom_pos_) {
+            RECT wa = getActiveWorkArea();
+            h = std::min(h, maxAnchoredHeight(wa));
         }
 
         target_height = (float)std::max(48, h);
@@ -2412,15 +2468,15 @@ private:
     }
 
     int computeAiTextAreaHeight() const {
-        float lineH = (float)config->font_size * 1.38f;
-        return static_cast<int>(std::ceil(lineH * AI_INPUT_VISIBLE_LINES)) + 12;
+        float lineH = (float)config->font_size * 1.32f;
+        return static_cast<int>(std::ceil(lineH * AI_INPUT_VISIBLE_LINES)) + 6;
     }
 
     int computeHeaderHeight() {
         if (isHeaderHidden()) return 0;
         if (isChatMode()) {
-            // Fixed two-row composer: full-width 2-line scrollable input + 30px bottom toolbar (NEVER resizes while typing!)
-            return std::max(config->header_height + 28, computeAiTextAreaHeight() + AI_TOOLBAR_H + 8);
+            // Compact fixed two-row composer: 2-line scrollable input + 30px bottom toolbar (zero jump while typing or on Enter!)
+            return std::max(config->header_height + 20, computeAiTextAreaHeight() + AI_TOOLBAR_H + 4);
         }
         // Normal search mode: strictly fixed single-line height with smooth horizontal scroll (NEVER resizes!)
         return config->header_height;
@@ -2452,19 +2508,22 @@ private:
             if (!trimmed.empty() || !attached_ai_images_.empty()) {
                 if (!results.empty() && results[0].on_execute) {
                     auto fn = results[0].on_execute;
+                    ai_history_open_ = false;
                     input_text.clear();
                     caret_pos = 0;
                     sel_anchor = 0;
+                    input_scroll_line_ = 0;
                     quoted_ref_text_.clear();
                     attached_ai_images_.clear();
                     clearChatSelection();
+                    results.clear();
                     fn();
-                    updateQuery();
                 }
                 return;
             }
-            if (!isAnswerOpen() && selected_idx >= 0 && selected_idx < (int)results.size() && results[selected_idx].on_execute) {
+            if (!isAnswerOpen() && ai_history_open_ && selected_idx >= 0 && selected_idx < (int)results.size() && results[selected_idx].on_execute) {
                 auto fn = results[selected_idx].on_execute;
+                ai_history_open_ = false;
                 fn();
             }
             return;
@@ -2485,6 +2544,7 @@ private:
 public:
     void openSettingsDirectly() {
         if (role_ != WindowRole::Palette && on_open_settings) {
+            hide(role_ == WindowRole::Ai && isAnswerOpen());
             on_open_settings();
             return;
         }
@@ -2745,10 +2805,10 @@ private:
         float inputClipBot = (float)(hdrTopY + hdrH) - 4.0f;
 
         if (chatComposer) {
-            // Two-row fixed composer:
+            // Compact two-row fixed composer:
             //   Top row (100% full width): 2-line scrollable typing box
-            //   Bottom row (30px toolbar): [Ask] chip on left, [model + quota pill ▾] [🖼] [⚙] on right
-            textY = (float)hdrTopY + 9.0f;
+            //   Bottom row (30px toolbar): [Groq] chip on left, [model pill] [retry] [img] [send] on right
+            textY = (float)hdrTopY + 6.0f;
             cursorX = (float)(pad + 10);
             availW = std::max(140.0f, (float)w - (float)(pad * 2 + 24));
             inputClipTop = (float)hdrTopY + 5.0f;
@@ -2949,11 +3009,12 @@ private:
         bool recentMode = isRecentChatsMode();
         float iconSz = (float)std::clamp(config->icon_size, 12, 22);
         bool showIcons = (config->icon_mode != 3);
-        bool listScrollable = (!isAns && (int)results.size() > maxVisibleListRows());
+        bool showList = shouldShowResultList();
+        bool listScrollable = (showList && (int)results.size() > maxVisibleListRows());
         int visListStart = listScrollable ? std::clamp(list_scroll_top_, 0, std::max(0, (int)results.size() - maxVisibleListRows())) : 0;
         int visListEnd = std::min<int>((int)results.size(), visListStart + visibleListCount());
 
-        if (!isAns && !results.empty() && !rowYs.empty()) {
+        if (showList && !rowYs.empty()) {
             int rowH = config->row_height;
             float rowLeft = (float)pad;
             float scrollReserve = listScrollable ? 10.0f : 0.0f;
@@ -3314,7 +3375,7 @@ private:
             }
 
             // Divider between search box and body
-            bool hasBody = isAns || dockVis || !results.empty();
+            bool hasBody = isAns || dockVis || showList;
             if (!hideHdr && hasBody && config->header_divider > 0) {
                 float divY = isInputAtBottom() ? (float)(hdrTopY - auxH) : (float)(tBarH + hdrH + auxH);
                 float inset = (config->header_divider == 2) ? 0.0f : (float)(pad + 4);
@@ -3571,7 +3632,7 @@ private:
                                 : (!attached_ai_images_.empty()
                                     ? L"Ask about image(s) or press Enter..."
                                     : (isAns ? L"Ask a follow-up..."
-                                             : (activeModelSupportsVision() ? L"Ask anything, or Ctrl+V image..." : L"Ask anything...")));
+                                             : (activeModelSupportsVision() ? L"Ask Groq anything... (Up for history, Ctrl+V image)" : L"Ask Groq anything... (Up for history)")));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -4226,6 +4287,10 @@ private:
                     self->attached_ai_images_.clear();
                     self->recalcTargetHeight();
                     self->updateQuery();
+                } else if (self->isChatMode() && !ansOpen && self->ai_history_open_) {
+                    self->ai_history_open_ = false;
+                    self->recalcTargetHeight();
+                    self->presentLayered();
                 } else if (self->rename_mode) {
                     self->rename_mode = false;
                     self->active_chip.reset();
@@ -4347,7 +4412,7 @@ private:
                 if (!ctrl && !shift && !self->hasSelection() && self->caret_pos == self->input_text.size()
                     && !self->rename_mode && !ansOpen) {
                     self->flushPendingQuery();
-                    if (!self->results.empty()) {
+                    if (self->shouldShowResultList()) {
                         self->openThemedContextMenu(self->selected_idx);
                         return 0;
                     }
@@ -4382,7 +4447,7 @@ private:
                 } else if (self->caret_pos < self->input_text.size()) {
                     self->input_text.erase(self->caret_pos, 1);
                     self->onInputEdited();
-                } else if (self->input_text.empty() && !ansOpen &&
+                } else if (self->input_text.empty() && self->shouldShowResultList() &&
                            self->selected_idx >= 0 && self->selected_idx < (int)self->results.size() &&
                            self->results[self->selected_idx].on_delete) {
                     auto delFn = self->results[self->selected_idx].on_delete;
@@ -4409,8 +4474,30 @@ private:
                         self->ensureAnimTimer();
                     }
                 } else {
+                    // In empty Groq AI chat: history ONLY appears when pressing Up Arrow!
+                    if (self->isChatMode() && !self->ai_history_open_) {
+                        if (wp == VK_UP && self->input_text.empty()) {
+                            self->ai_history_open_ = true;
+                            self->updateQuery();
+                            if (!self->isRecentChatsMode()) {
+                                self->ai_history_open_ = false;
+                                self->recalcTargetHeight();
+                                self->presentLayered();
+                            }
+                        }
+                        return 0;
+                    }
+
                     self->flushPendingQuery();
-                    if (!self->results.empty()) {
+                    if (self->shouldShowResultList()) {
+                        // Pressing Down Arrow at bottom-most history item collapses history back to compact text box
+                        if (self->isChatMode() && self->ai_history_open_ && wp == VK_DOWN &&
+                            self->isListBottomUp() && self->selected_idx == 0) {
+                            self->ai_history_open_ = false;
+                            self->recalcTargetHeight();
+                            self->presentLayered();
+                            return 0;
+                        }
                         int stepAmt = (wp == VK_NEXT || wp == VK_PRIOR) ? std::max(1, self->maxVisibleListRows() - 1) : 1;
                         int dir = isDown ? stepAmt : -stepAmt;
                         if (self->isListBottomUp()) dir = -dir;
@@ -4755,6 +4842,7 @@ private:
                 clampRectInsideMonitor(nx, ny, ww, wh, false);
                 self->custom_pos_x_ = nx;
                 self->custom_pos_y_ = ny;
+                self->custom_bottom_y_ = ny + wh;
                 SetWindowPos(h, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 return 0;
             }
@@ -4791,6 +4879,7 @@ private:
                     self->has_custom_pos_ = true;
                     self->custom_pos_x_ = l;
                     self->custom_pos_y_ = t;
+                    self->custom_bottom_y_ = b;
                     self->ai_custom_w_ = newW;
                     self->ai_custom_h_ = newH;
                     self->current_height = self->target_height = static_cast<float>(newH);

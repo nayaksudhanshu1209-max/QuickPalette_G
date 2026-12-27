@@ -239,6 +239,9 @@ static void wireCrossWindowRouting() {
         syncHooks();
     };
     auto openSettings = []() {
+        // Always hide topmost AI & Palette windows first so Settings opens cleanly in front
+        if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen());
+        if (g_palette.is_visible) g_palette.hide(false);
         g_palette.openSettingsDirectly();
         syncHooks();
     };
@@ -327,7 +330,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (cmd == 1) { g_palette.show(); syncHooks(); }
             else if (cmd == 4) { g_aiWin.show(); syncHooks(); }
             else if (cmd == 5) { g_palette.showDirectChip(L"f"); syncHooks(); }
-            else if (cmd == 6) { g_palette.openSettingsDirectly(); syncHooks(); }
+            else if (cmd == 6) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); if (g_palette.is_visible) g_palette.hide(false); g_palette.openSettingsDirectly(); syncHooks(); }
             else if (cmd == 2) ShellExecuteW(nullptr, L"open", L"notepad.exe", g_config.ini_path.c_str(), nullptr, SW_SHOWNORMAL);
             else if (cmd == 7) ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             else if (cmd == 3) PostQuitMessage(0);

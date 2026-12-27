@@ -954,7 +954,6 @@ class QuickAnswerPlugin : public IPlugin {
                                             const std::wstring& model,
                                             const std::wstring& requestedThinkingLevel,
                                             bool showReasoning,
-                                            int maxTokens = 0,
                                             bool minimalPayload = false,
                                             bool compactHistory = false,
                                             bool useStream = true,
@@ -985,15 +984,9 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        // Official Groq output token cap key: max_completion_tokens (clamped to model ceiling)
-        if (!minimalPayload && maxTokens > 0) {
-            int capped = std::clamp(maxTokens, 16, GroqModels::maxCompletionTokensCeiling(model));
-            body += ",\"max_completion_tokens\":" + std::to_string(capped);
-        }
-
         body += ",\"messages\":[";
         const std::string sysPrompt =
-            "Direct, accurate, well-structured answers. Use clean Markdown (headings, bold, lists, tables, fenced code blocks) and $...$/$$...$$ for math or chemistry. No filler.";
+            "Direct, accurate, well-structured answers. Use clean Markdown (headings, bold, lists, tables, fenced code blocks). For math/chemistry always use $...$ for inline and $$...$$ for display blocks (never \\(...\\) or \\[...\\]). Use standard ASCII hyphens and punctuation only; no filler.";
         body += "{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
         // Trim trailing assistant turns (prevents HTTP 400 assistant-prefill issues)
@@ -1322,10 +1315,9 @@ class QuickAnswerPlugin : public IPlugin {
                     }
 
                     const bool nonStream = useNonStreamFallback;
-                    const int targetMaxTokens = cfgSnapshot.getGroqModelMaxTokens(targetModel);
                     const std::string body = buildGroqRequestJson(
                         snapshot, targetModel, thinkingLevel, showReasoning,
-                        targetMaxTokens, useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
+                        useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
                     );
 
                     std::string repContent;
@@ -1739,16 +1731,6 @@ public:
         }
 
         if (snap.empty()) {
-            SearchResult r;
-            r.id = L"qa:ask";
-            r.title = L"Ask Groq anything, or Ctrl+V / Ctrl+O to attach up to 3 images";
-            r.subtitle = L"Ctrl+M switch model | Ctrl+T thinking | Ctrl+R retry with another Groq model";
-            r.category = L"Quick Answer";
-            r.badge = L"?";
-            r.score = 2000;
-            r.keep_open = true;
-            r.accent = RGB(245, 80, 54);
-            out.push_back(std::move(r));
             return;
         }
 
