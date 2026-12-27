@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <utility>
 #include "config.h"
+#include "math_typesetter.h"
 
 namespace QpMarkdown {
 
@@ -756,7 +757,8 @@ namespace QpMarkdown {
         std::wstring text;
         SpanStyle style = SpanStyle::Normal;
         std::wstring url;
-        uint8_t size_tier = 0; // Emoji scaling: 0=body, 1=H1, 2=H2, 3=H3, 4=code
+        uint8_t size_tier = 0; // Emoji & inline math scaling: 0=body, 1=H1, 2=H2, 3=H3, 4=code
+        std::wstring raw_latex; // Non-empty for true 2D typeset math/physics/chemistry spans
     };
 
     struct LayoutSegment {
@@ -768,6 +770,7 @@ namespace QpMarkdown {
         SpanStyle style = SpanStyle::Normal;
         std::wstring url;
         uint8_t size_tier = 0;
+        int math_box_idx = -1; // Index into DocumentLayout::math_boxes when >= 0
         size_t sel_start = 0;
         size_t sel_end = 0;
         std::vector<float> char_xs; // size = text.size() + 1 (relative to x)
@@ -885,6 +888,7 @@ namespace QpMarkdown {
 
         std::vector<LayoutBox> boxes;
         std::vector<LayoutSegment> segments;
+        std::vector<QpMath::MathBox> math_boxes;
         std::wstring selectable_text;
         uint64_t version = 0;
 
@@ -897,6 +901,7 @@ namespace QpMarkdown {
         int key_chat_style_ = -1;
         int key_spacing_ = -1;
         FontBucket meas_fonts_;
+        QpMath::MathFontPool meas_math_fonts_;
         std::unordered_map<int, IDWriteTextFormat*> dw_meas_fmts_;
         std::unordered_map<std::wstring, float> emoji_w_cache_;
 
@@ -991,6 +996,7 @@ namespace QpMarkdown {
 
     public:
         ~DocumentLayout() {
+            meas_math_fonts_.destroy();
             for (auto& kv : dw_meas_fmts_) {
                 if (kv.second) kv.second->Release();
             }
@@ -1066,10 +1072,16 @@ namespace QpMarkdown {
                                                              int depth = 0) {
             std::wstring line = Detail::normalizeUnicodeForGdi(rawLine);
             std::vector<StyledSpan> spans;
-            auto pushSpan = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url = L"") {
-                if (txt.empty()) return;
+            auto pushSpan = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url = L"",
+                                const std::wstring& rawLatex = L"", uint8_t forceTier = 255) {
+                if (txt.empty() && rawLatex.empty()) return;
+                uint8_t tier = (forceTier == 255) ? tierForStyle(st) : forceTier;
+                if (!rawLatex.empty()) {
+                    spans.push_back({ txt.empty() ? rawLatex : txt, st, L"", tier, rawLatex });
+                    return;
+                }
                 if (st == SpanStyle::Code) {
-                    spans.push_back({ txt, st, url, tierForStyle(st) });
+                    spans.push_back({ txt, st, url, tier, L"" });
                     return;
                 }
                 splitAndPushEmoji(spans, txt, st, url);
@@ -1077,7 +1089,7 @@ namespace QpMarkdown {
             auto appendChildren = [&](const std::wstring& inner, SpanStyle childBase) {
                 if (depth >= 4) { pushSpan(inner, childBase); return; }
                 auto kids = parseInlineMarkdown(inner, childBase, depth + 1);
-                for (auto& k : kids) pushSpan(k.text, k.style, k.url);
+                for (auto& k : kids) pushSpan(k.text, k.style, k.url, k.raw_latex, k.size_tier);
             };
 
             const SpanStyle mathSt = isBoldBaseStyle(baseStyle) ? SpanStyle::MathBold : SpanStyle::Math;
@@ -1098,7 +1110,7 @@ namespace QpMarkdown {
                         flushAcc();
                         std::wstring pretty = Detail::formatLatexExpr(expr);
                         for (auto& ch : pretty) if (ch == L'\n') ch = L' ';
-                        pushSpan(pretty, mathSt);
+                        pushSpan(pretty, mathSt, L"", expr, tierForStyle(baseStyle));
                         i = close + 2;
                         continue;
                     }
@@ -1118,7 +1130,7 @@ namespace QpMarkdown {
                             flushAcc();
                             std::wstring pretty = Detail::formatLatexExpr(expr);
                             for (auto& ch : pretty) if (ch == L'\n') ch = L' ';
-                            pushSpan(pretty, mathSt);
+                            pushSpan(pretty, mathSt, L"", expr, tierForStyle(baseStyle));
                             i = close + delimLen;
                             continue;
                         }
@@ -1285,7 +1297,7 @@ namespace QpMarkdown {
             }
         }
 
-        // Wraps and emits a sequence of styled spans starting at (xStart, yCur), returning new yCur
+        // Wraps and emits styled spans (including true 2D inline MathBoxes & full-color Emojis)
         float layoutStyledSpans(HDC hdc, const std::vector<StyledSpan>& spans,
                                 float xStart, float maxW, float yStart, float lineH, bool addNewlineAtEnd = true) {
             if (spans.empty()) return yStart;
@@ -1295,24 +1307,53 @@ namespace QpMarkdown {
                 SpanStyle style;
                 std::wstring url;
                 uint8_t size_tier = 0;
+                int math_box_idx = -1;
                 float w = 0.0f;
+                float ascent = 0.0f;
+                float descent = 0.0f;
                 bool is_space = false;
             };
 
+            const float basePx = (key_font_px_ > 0.0f) ? key_font_px_ : 14.0f;
+            const float defaultAsc  = lineH * 0.72f;
+            const float defaultDesc = lineH * 0.28f;
+
             std::vector<WordToken> tokens;
             for (const auto& sp : spans) {
-                if (sp.style == SpanStyle::Emoji) {
-                    float tw = measureEmojiW(sp.text, key_font_px_ > 0.0f ? key_font_px_ : 14.0f, sp.size_tier);
-                    tokens.push_back({ sp.text, SpanStyle::Emoji, L"", sp.size_tier, tw, false });
+                // 1. True 2D inline Math / Physics / Chemistry box
+                if (!sp.raw_latex.empty() && (sp.style == SpanStyle::Math || sp.style == SpanStyle::MathBold)) {
+                    float mPx = basePx * 1.04f;
+                    if (sp.size_tier == 1) mPx = basePx * 1.30f;
+                    else if (sp.size_tier == 2) mPx = basePx * 1.16f;
+                    else if (sp.size_tier == 3) mPx = basePx * 1.06f;
+                    bool boldM = (sp.style == SpanStyle::MathBold);
+                    QpMath::MathBox mb = QpMath::buildMathBox(hdc, meas_math_fonts_, sp.raw_latex, mPx, false, boldM, maxW);
+                    int mIdx = static_cast<int>(math_boxes.size());
+                    float mw = mb.width + 2.0f;
+                    float masc = mb.ascent;
+                    float mdesc = mb.descent;
+                    math_boxes.push_back(std::move(mb));
+                    tokens.push_back({ sp.text, sp.style, L"", sp.size_tier, mIdx, mw, masc, mdesc, false });
                     continue;
                 }
+
+                // 2. Full-color Emoji cluster
+                if (sp.style == SpanStyle::Emoji) {
+                    float tw = measureEmojiW(sp.text, basePx, sp.size_tier);
+                    tokens.push_back({ sp.text, SpanStyle::Emoji, L"", sp.size_tier, -1, tw, defaultAsc, defaultDesc, false });
+                    continue;
+                }
+
+                // 3. Inline code pill
                 HFONT f = meas_fonts_.fontFor(sp.style);
                 float extraPad = (sp.style == SpanStyle::Code) ? 8.0f : 0.0f;
                 if (sp.style == SpanStyle::Code) {
                     float tw = measureTextW(hdc, f, sp.text) + extraPad;
-                    tokens.push_back({ sp.text, sp.style, sp.url, sp.size_tier, tw, false });
+                    tokens.push_back({ sp.text, sp.style, sp.url, sp.size_tier, -1, tw, defaultAsc, defaultDesc, false });
                     continue;
                 }
+
+                // 4. Standard styled text split into word + whitespace tokens
                 size_t p = 0;
                 while (p < sp.text.size()) {
                     bool ws = (sp.text[p] == L' ' || sp.text[p] == L'\t');
@@ -1320,16 +1361,53 @@ namespace QpMarkdown {
                     while (p < sp.text.size() && ((sp.text[p] == L' ' || sp.text[p] == L'\t') == ws)) p++;
                     std::wstring piece = sp.text.substr(st, p - st);
                     float tw = measureTextW(hdc, f, piece);
-                    tokens.push_back({ std::move(piece), sp.style, sp.url, sp.size_tier, tw, ws });
+                    tokens.push_back({ std::move(piece), sp.style, sp.url, sp.size_tier, -1, tw, defaultAsc, defaultDesc, ws });
                 }
             }
 
             float curX = xStart;
             float curY = yStart;
             bool lineHasContent = false;
+            size_t lineSegStart = segments.size();
+            float lineAsc = defaultAsc;
+            float lineDesc = defaultDesc;
 
-            auto emitSeg = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url, uint8_t tier, float x, float y, float w) {
-                if (txt.empty()) return;
+            // Aligns every segment on the completed visual line to a single shared baseline & returns line advance height
+            auto finalizeCurrentLine = [&]() -> float {
+                float totalLineH = (std::max)(lineH, lineAsc + lineDesc + 2.0f);
+                if (totalLineH > lineH + 0.5f && segments.size() > lineSegStart) {
+                    float baselineY = curY + lineAsc + 1.0f;
+                    for (size_t si = lineSegStart; si < segments.size(); ++si) {
+                        auto& seg = segments[si];
+                        if (seg.math_box_idx >= 0 && seg.math_box_idx < static_cast<int>(math_boxes.size())) {
+                            const auto& mb = math_boxes[seg.math_box_idx];
+                            seg.y = baselineY - mb.ascent;
+                            seg.h = mb.height();
+                        } else {
+                            seg.y = baselineY - defaultAsc;
+                            seg.h = lineH;
+                        }
+                    }
+                } else if (segments.size() > lineSegStart) {
+                    float baselineY = curY + defaultAsc;
+                    for (size_t si = lineSegStart; si < segments.size(); ++si) {
+                        auto& seg = segments[si];
+                        if (seg.math_box_idx >= 0 && seg.math_box_idx < static_cast<int>(math_boxes.size())) {
+                            const auto& mb = math_boxes[seg.math_box_idx];
+                            seg.y = baselineY - mb.ascent;
+                            seg.h = mb.height();
+                        }
+                    }
+                }
+                lineSegStart = segments.size();
+                lineAsc = defaultAsc;
+                lineDesc = defaultDesc;
+                return totalLineH;
+            };
+
+            auto emitSeg = [&](const std::wstring& txt, SpanStyle st, const std::wstring& url, uint8_t tier,
+                               int mathIdx, float x, float y, float w) {
+                if (txt.empty() && mathIdx < 0) return;
                 LayoutSegment seg;
                 seg.x = x;
                 seg.y = y;
@@ -1339,13 +1417,20 @@ namespace QpMarkdown {
                 seg.style = st;
                 seg.url = url;
                 seg.size_tier = tier;
+                seg.math_box_idx = mathIdx;
                 seg.sel_start = selectable_text.size();
                 selectable_text += txt;
                 seg.sel_end = selectable_text.size();
-                if (st == SpanStyle::Emoji) {
+                if (mathIdx >= 0 || st == SpanStyle::Emoji) {
                     seg.char_xs.assign(txt.size() + 1, 0.0f);
-                    size_t half = txt.size() / 2;
-                    for (size_t k = half + 1; k <= txt.size(); ++k) seg.char_xs[k] = w;
+                    if (mathIdx >= 0 && txt.size() > 1) {
+                        for (size_t k = 1; k <= txt.size(); ++k) {
+                            seg.char_xs[k] = w * (static_cast<float>(k) / static_cast<float>(txt.size()));
+                        }
+                    } else {
+                        size_t half = txt.size() / 2;
+                        for (size_t k = half + 1; k <= txt.size(); ++k) seg.char_xs[k] = w;
+                    }
                 } else {
                     computeCharXs(hdc, meas_fonts_.fontFor(st), txt, seg.char_xs);
                     if (st == SpanStyle::Code) {
@@ -1358,7 +1443,7 @@ namespace QpMarkdown {
             for (const auto& tok : tokens) {
                 if (tok.is_space && !lineHasContent) continue;
                 if (lineHasContent && (curX - xStart) + tok.w > maxW) {
-                    curY += lineH;
+                    curY += finalizeCurrentLine();
                     curX = xStart;
                     lineHasContent = false;
                     if (!selectable_text.empty() && selectable_text.back() != L' ' && selectable_text.back() != L'\n') {
@@ -1367,8 +1452,8 @@ namespace QpMarkdown {
                     if (tok.is_space) continue;
                 }
 
-                // Break overlong single tokens (URLs / long identifiers) across lines
-                if (tok.w > maxW && tok.text.size() > 1 && tok.style != SpanStyle::Emoji) {
+                // Break overlong single text tokens (URLs / long identifiers) across lines
+                if (tok.w > maxW && tok.text.size() > 1 && tok.style != SpanStyle::Emoji && tok.math_box_idx < 0) {
                     HFONT f = meas_fonts_.fontFor(tok.style);
                     size_t off = 0;
                     while (off < tok.text.size()) {
@@ -1382,12 +1467,12 @@ namespace QpMarkdown {
                         if (fit <= 0) fit = 1;
                         std::wstring part = tok.text.substr(off, static_cast<size_t>(fit));
                         float pw = measureTextW(hdc, f, part) + (tok.style == SpanStyle::Code ? 8.0f : 0.0f);
-                        emitSeg(part, tok.style, tok.url, tok.size_tier, curX, curY, pw);
+                        emitSeg(part, tok.style, tok.url, tok.size_tier, -1, curX, curY, pw);
                         curX += pw;
                         lineHasContent = true;
                         off += static_cast<size_t>(fit);
                         if (off < tok.text.size()) {
-                            curY += lineH;
+                            curY += finalizeCurrentLine();
                             curX = xStart;
                             lineHasContent = false;
                         }
@@ -1395,13 +1480,16 @@ namespace QpMarkdown {
                     continue;
                 }
 
-                emitSeg(tok.text, tok.style, tok.url, tok.size_tier, curX, curY, tok.w);
+                lineAsc  = (std::max)(lineAsc,  tok.ascent);
+                lineDesc = (std::max)(lineDesc, tok.descent);
+                emitSeg(tok.text, tok.style, tok.url, tok.size_tier, tok.math_box_idx, curX, curY, tok.w);
                 curX += tok.w;
                 lineHasContent = true;
             }
 
+            float finalAdv = finalizeCurrentLine();
             if (addNewlineAtEnd) appendSelectableNewline();
-            return curY + lineH;
+            return curY + finalAdv;
         }
 
         static bool isTableSeparatorLine(const std::wstring& line) {
@@ -1573,26 +1661,64 @@ namespace QpMarkdown {
                         }
                     }
 
-                    std::wstring pretty = Detail::formatLatexExpr(expr);
-                    auto mathLines = splitLines(pretty);
-                    bool hasNonEmpty = false;
-                    for (const auto& ml : mathLines) {
-                        if (!trimW(ml).empty()) { hasNonEmpty = true; break; }
-                    }
-                    if (hasNonEmpty) {
-                        float cardTop = yCur + 3.0f;
-                        float innerY = cardTop + 6.0f;
+                    std::wstring trimmedExpr = trimW(expr);
+                    if (!trimmedExpr.empty()) {
+                        float cardTop = yCur + 4.0f;
+                        float innerY = cardTop + 8.0f;
+                        float maxMathW = (std::max)(80.0f, width - 28.0f);
+                        float dispPx = baseFontPx * 1.08f;
                         size_t mBoxIdx = boxes.size();
-                        boxes.push_back({ LayoutBox::Kind::MathBlock, xLeft, cardTop, width, 0.0f, 7.0f, L"", L"" });
-                        for (const auto& ml : mathLines) {
-                            std::wstring mt = trimW(ml);
-                            if (mt.empty()) continue;
-                            std::vector<StyledSpan> ms;
-                            splitAndPushEmoji(ms, mt, SpanStyle::Math);
-                            innerY = layoutStyledSpans(hdc, ms, xLeft + 12.0f, (std::max)(60.0f, width - 24.0f), innerY, lineH * 1.06f);
+                        boxes.push_back({ LayoutBox::Kind::MathBlock, xLeft, cardTop, width, 0.0f, 8.0f, L"", L"" });
+
+                        auto emitDisplayMathBox = [&](const std::wstring& subExpr) {
+                            std::wstring tSub = trimW(subExpr);
+                            if (tSub.empty()) return;
+                            QpMath::MathBox mb = QpMath::buildMathBox(hdc, meas_math_fonts_, tSub, dispPx, true, false, maxMathW);
+                            if (mb.width <= 0.5f && mb.height() <= 0.5f) return;
+
+                            std::wstring plainCopy = Detail::formatLatexExpr(tSub);
+                            if (plainCopy.empty()) plainCopy = tSub;
+
+                            int mbIdx = static_cast<int>(math_boxes.size());
+                            float mw = mb.width;
+                            float mh = (std::max)(lineH, mb.height());
+                            math_boxes.push_back(std::move(mb));
+
+                            LayoutSegment seg;
+                            seg.x = xLeft + 14.0f;
+                            seg.y = innerY;
+                            seg.w = mw;
+                            seg.h = mh;
+                            seg.text = plainCopy;
+                            seg.style = SpanStyle::Math;
+                            seg.math_box_idx = mbIdx;
+                            seg.sel_start = selectable_text.size();
+                            selectable_text += plainCopy;
+                            seg.sel_end = selectable_text.size();
+                            seg.char_xs.assign(plainCopy.size() + 1, 0.0f);
+                            for (size_t k = 1; k <= plainCopy.size(); ++k) {
+                                seg.char_xs[k] = mw * (static_cast<float>(k) / static_cast<float>(plainCopy.size()));
+                            }
+                            segments.push_back(std::move(seg));
+                            appendSelectableNewline();
+                            innerY += mh + 6.0f;
+                        };
+
+                        bool hasEnvOrLineBreak = (trimmedExpr.find(L"\\begin{") != std::wstring::npos ||
+                                                  trimmedExpr.find(L"\\\\") != std::wstring::npos);
+                        if (hasEnvOrLineBreak) {
+                            emitDisplayMathBox(trimmedExpr);
+                        } else {
+                            auto rawLines = splitLines(trimmedExpr);
+                            for (const auto& rl : rawLines) emitDisplayMathBox(rl);
                         }
-                        boxes[mBoxIdx].h = (innerY + 5.0f) - cardTop;
-                        yCur = cardTop + boxes[mBoxIdx].h + 6.0f;
+
+                        if (innerY <= cardTop + 8.5f) {
+                            boxes.pop_back();
+                        } else {
+                            boxes[mBoxIdx].h = (innerY + 2.0f) - cardTop;
+                            yCur = cardTop + boxes[mBoxIdx].h + 7.0f;
+                        }
                     }
                     if (!trailingText.empty()) {
                         auto ts = parseInlineMarkdown(trailingText, SpanStyle::Normal);
@@ -1625,8 +1751,15 @@ namespace QpMarkdown {
                         auto approxSpanW = [&](const std::vector<StyledSpan>& sps) {
                             float tw = 0.0f;
                             for (const auto& sp : sps) {
-                                if (sp.style == SpanStyle::Emoji) tw += measureEmojiW(sp.text, key_font_px_ > 0.0f ? key_font_px_ : 14.0f, sp.size_tier);
-                                else tw += measureTextW(hdc, meas_fonts_.fontFor(sp.style), sp.text) + (sp.style == SpanStyle::Code ? 8.0f : 0.0f);
+                                if (!sp.raw_latex.empty()) {
+                                    QpMath::MathBox mb = QpMath::buildMathBox(hdc, meas_math_fonts_, sp.raw_latex,
+                                        (key_font_px_ > 0.0f ? key_font_px_ : 14.0f) * 1.02f, false, sp.style == SpanStyle::MathBold, 0.0f);
+                                    tw += mb.width + 2.0f;
+                                } else if (sp.style == SpanStyle::Emoji) {
+                                    tw += measureEmojiW(sp.text, key_font_px_ > 0.0f ? key_font_px_ : 14.0f, sp.size_tier);
+                                } else {
+                                    tw += measureTextW(hdc, meas_fonts_.fontFor(sp.style), sp.text) + (sp.style == SpanStyle::Code ? 8.0f : 0.0f);
+                                }
                             }
                             return tw;
                         };
@@ -1893,6 +2026,7 @@ namespace QpMarkdown {
 
             boxes.clear();
             segments.clear();
+            math_boxes.clear();
             selectable_text.clear();
             latest_code_block.clear();
             code_copy_hits.clear();
@@ -2104,6 +2238,7 @@ namespace QpMarkdown {
         ID2D1SolidColorBrush* d2d_brush_ = nullptr;
         std::unordered_map<int, IDWriteTextFormat*> dw_draw_fmts_;
         FontBucket fonts_;
+        QpMath::MathFontPool math_fonts_;
 
         void destroyD2DTarget() {
             if (d2d_brush_) { d2d_brush_->Release(); d2d_brush_ = nullptr; }
@@ -2221,6 +2356,7 @@ namespace QpMarkdown {
             h = 0;
             valid_ = false;
             fonts_.destroy();
+            math_fonts_.destroy();
         }
 
         void ensureRendered(HDC refDC, DocumentLayout& layout, int viewW, int viewH,
@@ -2267,7 +2403,7 @@ namespace QpMarkdown {
             COLORREF tableHdrBg = isLight ? blendColor(bgCol, accCol, 32) : blendColor(bgCol, accCol, 36);
             COLORREF infoBg = isLight ? blendColor(bgCol, accCol, 20) : blendColor(bgCol, RGB(255, 255, 255), 14);
             COLORREF linkCol = isLight ? blendColor(accCol, RGB(0, 0, 0), 35) : blendColor(accCol, RGB(255, 255, 255), 55);
-            COLORREF mathCol = isLight ? blendColor(accCol, RGB(0, 0, 0), 50) : blendColor(accCol, RGB(255, 255, 255), 95);
+            COLORREF mathCol = isLight ? blendColor(fgCol, accCol, 42) : blendColor(fgCol, accCol, 34);
             COLORREF selBg = isLight ? blendColor(bgCol, accCol, 85) : blendColor(bgCol, accCol, 95);
 
             // Store deferred labels to draw cleanly in the GDI ClearType text pass
@@ -2447,6 +2583,10 @@ namespace QpMarkdown {
                         g.FillPath(&cBr, &cp);
                     }
 
+                    if (seg.math_box_idx >= 0 && seg.math_box_idx < static_cast<int>(layout.math_boxes.size())) {
+                        QpMath::drawMathVectors(g, layout.math_boxes[seg.math_box_idx], seg.x, sy, mathCol);
+                    }
+
                     if (hasSel && seg.sel_end > selS && seg.sel_start < selE) {
                         size_t lo = (std::max)(selS, seg.sel_start) - seg.sel_start;
                         size_t hi = (std::min)(selE, seg.sel_end) - seg.sel_start;
@@ -2470,6 +2610,12 @@ namespace QpMarkdown {
                     if (seg.style == SpanStyle::Emoji) continue;
                     float sy = seg.y - scrollY;
                     if (sy + seg.h < -4.0f || sy > static_cast<float>(viewH) + 4.0f) continue;
+
+                    if (seg.math_box_idx >= 0 && seg.math_box_idx < static_cast<int>(layout.math_boxes.size())) {
+                        QpMath::drawMathTexts(dc_, math_fonts_, layout.math_boxes[seg.math_box_idx],
+                            seg.x, sy, mathCol, fullClip);
+                        continue;
+                    }
 
                     HFONT font = fonts_.fontFor(seg.style);
                     COLORREF col = fgCol;
