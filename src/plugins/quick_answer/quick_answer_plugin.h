@@ -1302,6 +1302,8 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
+            std::vector<std::wstring> savedImages;
+
             auto tryOpenFallbackBang = [&]() -> bool {
                 std::wstring trig = AppConfig::trim(cfgSnapshot.ai_fallback_bang);
                 if (trig.empty()) return false;
@@ -1374,7 +1376,6 @@ class QuickAnswerPlugin : public IPlugin {
             };
 
             // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px to stay well under Groq/Gemini/NIM limits)
-            std::vector<std::wstring> savedImages;
             if (retryExistingLastTurn) {
                 savedImages = rawImages;
             } else if (!rawImages.empty()) {
