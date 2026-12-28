@@ -17,6 +17,7 @@
 #include "../../core/config.h"
 #include "../../core/http_utils.h"
 #include "../../core/shell_utils.h"
+#include "../../core/texify_ocr.h"
 
 class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kImgMark   = 0x1C;
@@ -1139,24 +1140,36 @@ class QuickAnswerPlugin : public IPlugin {
                     std::vector<std::wstring> imgs;
                     std::wstring qQuote, qText;
                     parseIncomingPayload(rawPayload, imgs, qQuote, qText);
-                    for (const auto& ip : imgs) {
-                        if (ShellUtils::isRealFilePath(ip)) {
-                            ShellUtils::copyImageFileToClipboard(ctx_->main_hwnd, ip);
-                            break;
-                        }
-                    }
-                    std::wstring prompt = qQuote.empty() ? qText : (qQuote + (qText.empty() ? L"" : (L" — " + qText)));
-                    prompt = AppConfig::trim(prompt);
-                    if (prompt.empty()) prompt = L"Analyze this image";
-                    if (prompt.size() > 1800) prompt.resize(1800);
-                    std::wstring url = urlTmpl;
-                    std::wstring encoded = ShellUtils::urlEncode(prompt);
-                    size_t pos = url.find(L"{q}");
-                    if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
-                    else url += encoded;
-                    if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
-                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    const bool runOcr = !imgs.empty() && ctx_->config->ai_use_texify_ocr && TexifyOcr::isReady();
+                    HWND mainHwnd = ctx_->main_hwnd;
                     if (ctx_->hide_palette) ctx_->hide_palette();
+
+                    std::thread([imgs, qQuote, qText, urlTmpl, runOcr, mainHwnd]() {
+                        std::wstring ocrText, ocrErr;
+                        if (runOcr) {
+                            TexifyOcr::runOcrBatchSync(imgs, ocrText, ocrErr, nullptr);
+                        }
+                        for (const auto& ip : imgs) {
+                            if (ShellUtils::isRealFilePath(ip)) {
+                                ShellUtils::copyImageFileToClipboard(mainHwnd, ip);
+                                break;
+                            }
+                        }
+                        std::wstring prompt = qQuote.empty() ? qText : (qQuote + (qText.empty() ? L"" : (L" — " + qText)));
+                        prompt = AppConfig::trim(prompt);
+                        if (!ocrText.empty()) {
+                            prompt = prompt.empty() ? ocrText : (prompt + L" " + ocrText);
+                        }
+                        if (prompt.empty()) prompt = L"Analyze this image";
+                        if (prompt.size() > 1800) prompt.resize(1800);
+                        std::wstring url = urlTmpl;
+                        std::wstring encoded = ShellUtils::urlEncode(prompt);
+                        size_t pos = url.find(L"{q}");
+                        if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                        else url += encoded;
+                        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+                        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }).detach();
                     return;
                 }
             }
@@ -1211,8 +1224,9 @@ class QuickAnswerPlugin : public IPlugin {
             snapshot = turns_;
         }
 
-        bool hasImages = !rawImages.empty();
-        if (!hasImages) {
+        const bool willRunTexifyOcr = (!rawImages.empty() && cfgSnapshot.ai_use_texify_ocr && TexifyOcr::isReady());
+        bool hasImages = !rawImages.empty() && !willRunTexifyOcr;
+        if (!hasImages && !willRunTexifyOcr) {
             size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;
             for (size_t i = lookStart; i < snapshot.size(); ++i) {
                 if (snapshot[i].is_user && !snapshot[i].images.empty()) { hasImages = true; break; }
@@ -1223,7 +1237,9 @@ class QuickAnswerPlugin : public IPlugin {
         int initialProv = initialTargets.empty() ? cfgSnapshot.ai_provider : initialTargets.front().provider;
         std::wstring initialModel = initialTargets.empty() ? cfgSnapshot.providerModel(initialProv) : initialTargets.front().model;
         std::wstring initialLabel = AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel);
-        std::wstring startStatus = (!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...";
+        std::wstring startStatus = willRunTexifyOcr
+            ? L"Extracting text (Texify)..."
+            : ((!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...");
 
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
@@ -1245,7 +1261,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::thread([this, storedText, rawImages, retryExistingLastTurn, initialModel, initialLabel,
                      cfgSnapshot, autoFailover, thinkingLevel, showReasoning,
-                     hasImages, chatId, myReqId, snapshot, cancelFlag]() mutable {
+                     willRunTexifyOcr, hasImages, chatId, myReqId, snapshot, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
                 return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
@@ -1303,6 +1319,7 @@ class QuickAnswerPlugin : public IPlugin {
             };
 
             std::vector<std::wstring> savedImages;
+            std::wstring extractedOcrText;
 
             auto tryOpenFallbackBang = [&]() -> bool {
                 std::wstring trig = AppConfig::trim(cfgSnapshot.ai_fallback_bang);
@@ -1324,6 +1341,13 @@ class QuickAnswerPlugin : public IPlugin {
                     searchPrompt = qQuote + (searchPrompt.empty() ? L"" : (L" — " + searchPrompt));
                 }
                 searchPrompt = AppConfig::trim(searchPrompt);
+                if (!extractedOcrText.empty()) {
+                    if (searchPrompt.empty() || searchPrompt == L"Describe this image.") {
+                        searchPrompt = extractedOcrText;
+                    } else if (searchPrompt.find(extractedOcrText) == std::wstring::npos) {
+                        searchPrompt += L" " + extractedOcrText;
+                    }
+                }
                 if (searchPrompt.empty()) searchPrompt = L"Analyze this image";
                 if (searchPrompt.size() > 1800) searchPrompt.resize(1800);
 
@@ -1415,6 +1439,45 @@ class QuickAnswerPlugin : public IPlugin {
                 publishJobUpdate(initialLabel, L"Thinking...", L"Thinking...");
             }
 
+            // 1b. On-demand Texify OCR (one-shot qp_texify_ocr.exe -> exits immediately, 0 MB idle RAM!)
+            std::vector<ChatTurn> apiSnapshot = snapshot;
+            if (willRunTexifyOcr) {
+                const std::vector<std::wstring>& ocrImgs = !savedImages.empty() ? savedImages : rawImages;
+                std::wstring ocrErr;
+                publishJobUpdate(initialLabel, L"OCR (Texify)...", L"Extracting text & equations with Texify...");
+                if (TexifyOcr::runOcrBatchSync(ocrImgs, extractedOcrText, ocrErr, cancelFlag.get()) &&
+                    !extractedOcrText.empty()) {
+                    hasImages = false;
+                    // Push extracted text with the user's query instead of raw image bytes (works on ALL fast text models!)
+                    if (!apiSnapshot.empty() && apiSnapshot.back().is_user) {
+                        std::vector<std::wstring> dummyI;
+                        std::wstring uQuote, uQuest;
+                        parseIncomingPayload(apiSnapshot.back().text, dummyI, uQuote, uQuest);
+                        std::wstring merged;
+                        if (!uQuote.empty()) {
+                            merged.push_back(kQuoteMark);
+                            merged += uQuote;
+                            merged.push_back(kQuoteMark);
+                        }
+                        if (uQuest.empty() || uQuest == L"Describe this image.") {
+                            merged += extractedOcrText;
+                        } else {
+                            merged += uQuest + L"\n\n" + extractedOcrText;
+                        }
+                        apiSnapshot.back().text = merged;
+                        apiSnapshot.back().images.clear();
+                    }
+                    // Strip older turn images too so text-only models are never blocked
+                    for (auto& trn : apiSnapshot) trn.images.clear();
+                    publishJobUpdate(initialLabel, L"Thinking...", L"Thinking...");
+                } else {
+                    if (isCancelled()) return;
+                    // Texify returned empty or failed -> seamlessly fall back to Vision model with the image
+                    hasImages = !savedImages.empty() || !rawImages.empty();
+                    publishJobUpdate(initialLabel, L"Thinking...", L"Thinking (Vision)...");
+                }
+            }
+
             upsertSavedSession(chatId, initialModel, snapshot);
 
             std::unordered_map<std::wstring, std::string> imgB64Cache;
@@ -1492,7 +1555,7 @@ class QuickAnswerPlugin : public IPlugin {
 
                     const bool nonStream = useNonStreamFallback;
                     const std::string body = buildProviderRequestJson(
-                        snapshot, target.provider, target.model, thinkingLevel, showReasoning,
+                        apiSnapshot, target.provider, target.model, thinkingLevel, showReasoning,
                         useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
                     );
 
@@ -1908,10 +1971,12 @@ public:
                 r.title = (imgs.size() == 1)
                     ? L"Ask AI about attached image"
                     : (L"Ask AI about " + std::to_wstring(imgs.size()) + L" attached images");
-                r.subtitle = L"Press Enter to analyze with Vision";
+                bool useOcr = (ctx_ && ctx_->config && ctx_->config->ai_use_texify_ocr && TexifyOcr::isReady());
+                r.subtitle = useOcr ? L"Press Enter to extract text (Texify OCR) & ask AI" : L"Press Enter to analyze with Vision";
             } else {
+                bool useOcr = (ctx_ && ctx_->config && ctx_->config->ai_use_texify_ocr && TexifyOcr::isReady());
                 r.title = quote.empty() ? (L"Ask " + std::wstring(pi.display_name) + L": \"" + question + L"\"") : (L"Reply: \"" + question + L"\"");
-                r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + L" image(s) attached (auto-routes to Vision)");
+                r.subtitle = imgs.empty() ? L"" : (std::to_wstring(imgs.size()) + (useOcr ? L" image(s) attached (Texify OCR -> text)" : L" image(s) attached (auto-routes to Vision)"));
             }
             r.category = L"Quick Answer";
             r.badge = L"?";

@@ -25,6 +25,7 @@
 #include "../../core/shell_utils.h"
 #include "../../core/http_utils.h"
 #include "../../core/line_icons.h"
+#include "../../core/texify_ocr.h"
 
 class SettingsGuiPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
@@ -69,6 +70,12 @@ class SettingsGuiPlugin : public IPlugin {
     bool models_loaded_once_ = false;
     bool models_loading_ = false;
 
+    // On-demand Texify OCR model download state
+    std::mutex texify_mtx_;
+    std::wstring texify_status_msg_;
+    std::atomic<bool> texify_downloading_{ false };
+    std::shared_ptr<std::atomic<bool>> texify_cancel_;
+
     static constexpr int WIN_W = 920;
     static constexpr int WIN_H = 680;
     static constexpr int SIDEBAR_W = 186;
@@ -76,6 +83,7 @@ class SettingsGuiPlugin : public IPlugin {
     static constexpr int NUM_TABS = 5;
     static constexpr UINT_PTR TIMER_PREVIEW_HIDE = 10;
     static constexpr UINT WM_MODELS_LOADED = WM_APP + 20;
+    static constexpr UINT WM_TEXIFY_STATUS = WM_APP + 21;
     bool is_dragging_slider_ = false;
 
     enum {
@@ -156,6 +164,9 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_AI_IMG_TO,
         IDC_AI_FALLBACK_BANG,
         IDC_AI_MAX_FAILOVER,
+        IDC_AI_TEXIFY_OCR,
+        IDC_AI_TEXIFY_BTN,
+        IDC_TEXIFY_STATUS,
         IDC_MGR_SUBTITLE,
         IDC_MGR_CUSTOM_EDIT,
         IDC_MGR_CUSTOM_ADD,
@@ -541,6 +552,90 @@ private:
         SendMessageW(cb, CB_SETCURSEL, (WPARAM)selIdx, 0);
     }
 
+    void updateTexifyControls(HWND h) {
+        if (!h) return;
+        HWND btn = GetDlgItem(h, IDC_AI_TEXIFY_BTN);
+        HWND st  = GetDlgItem(h, IDC_TEXIFY_STATUS);
+        bool downloading = texify_downloading_.load(std::memory_order_relaxed);
+        bool installed   = TexifyOcr::isModelInstalled();
+        bool helperOk    = TexifyOcr::isHelperAvailable();
+
+        std::wstring statusTxt;
+        if (downloading) {
+            std::lock_guard<std::mutex> lock(texify_mtx_);
+            statusTxt = texify_status_msg_.empty() ? L"Downloading Texify..." : texify_status_msg_;
+            if (btn) SetWindowTextW(btn, L"Cancel Download");
+        } else if (installed) {
+            uint64_t mb = TexifyOcr::getInstalledModelBytes() / (1024u * 1024u);
+            if (btn) SetWindowTextW(btn, L"Delete Texify");
+            statusTxt = helperOk
+                ? (L"Ready (" + std::to_wstring(mb) + L" MB, 0 MB idle)")
+                : (L"Model ready (" + std::to_wstring(mb) + L" MB) - qp_texify_ocr.exe missing");
+        } else {
+            if (btn) SetWindowTextW(btn, L"Download Texify");
+            std::lock_guard<std::mutex> lock(texify_mtx_);
+            statusTxt = !texify_status_msg_.empty()
+                ? texify_status_msg_
+                : (helperOk ? L"Not downloaded (~316 MB, 0 MB idle)" : L"Not downloaded (requires qp_texify_ocr.exe)");
+        }
+        if (st) SetWindowTextW(st, statusTxt.c_str());
+        repaintButtons(h, { IDC_AI_TEXIFY_BTN });
+    }
+
+    void handleTexifyButton(HWND h) {
+        if (!h) return;
+        if (texify_downloading_.load(std::memory_order_relaxed)) {
+            if (texify_cancel_) texify_cancel_->store(true, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(texify_mtx_);
+                texify_status_msg_ = L"Cancelling...";
+            }
+            updateTexifyControls(h);
+            return;
+        }
+        if (TexifyOcr::isModelInstalled()) {
+            TexifyOcr::deleteModelFiles();
+            {
+                std::lock_guard<std::mutex> lock(texify_mtx_);
+                texify_status_msg_ = L"Texify model deleted (0 MB on disk)";
+            }
+            updateTexifyControls(h);
+            setStatus(h, L"Deleted local Texify OCR model files.");
+            return;
+        }
+
+        texify_downloading_.store(true, std::memory_order_relaxed);
+        texify_cancel_ = std::make_shared<std::atomic<bool>>(false);
+        {
+            std::lock_guard<std::mutex> lock(texify_mtx_);
+            texify_status_msg_ = L"Starting Texify download...";
+        }
+        updateTexifyControls(h);
+
+        auto alive  = dlg_alive_;
+        auto cancel = texify_cancel_;
+        std::thread([this, h, alive, cancel]() {
+            std::wstring err;
+            bool ok = TexifyOcr::downloadModelFiles(
+                [this, h, alive](const std::wstring& msg) {
+                    {
+                        std::lock_guard<std::mutex> lock(texify_mtx_);
+                        texify_status_msg_ = msg;
+                    }
+                    if (alive && alive->load()) PostMessageW(h, WM_TEXIFY_STATUS, 0, 0);
+                },
+                cancel.get(),
+                err
+            );
+            {
+                std::lock_guard<std::mutex> lock(texify_mtx_);
+                texify_status_msg_ = ok ? L"" : (err.empty() ? L"Download failed" : err);
+            }
+            texify_downloading_.store(false, std::memory_order_relaxed);
+            if (alive && alive->load()) PostMessageW(h, WM_TEXIFY_STATUS, ok ? 1 : 2, 0);
+        }).detach();
+    }
+
     void syncAiControls(HWND h) {
         if (!h) return;
         syncing_ai_ui_ = true;
@@ -581,6 +676,7 @@ private:
         }
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
         populateFallbackBangCombo(h);
+        updateTexifyControls(h);
         refreshManageModelsList(h, true);
         if (active_tab_ == 2) updateAiSubViewVisibility(h);
         syncing_ai_ui_ = false;
@@ -1300,6 +1396,12 @@ private:
             std::clamp(draft_.ai_max_failover_models - 2, 0, 4), IDC_AI_MAX_FAILOVER,
             L"Cap how many models Auto Failover tries before switching to your Fallback Bang.");
 
+        setChk(addCtrl(2, L"BUTTON", L"OCR Images (Texify)", BS_AUTOCHECKBOX, ix, 326, 152, 22, IDC_AI_TEXIFY_OCR,
+            L"When ON, extracts text/LaTeX from attached images via one-shot qp_texify_ocr.exe (0 MB idle) for AI chat, Google AI & Google bangs. Turn OFF to send raw images to Vision models."), draft_.ai_use_texify_ocr);
+        addCtrl(2, L"BUTTON", L"Download Texify", BS_OWNERDRAW, ix + 158, 324, 134, 26, IDC_AI_TEXIFY_BTN,
+            L"Downloads quantized Xenova/texify ONNX weights (~316 MB) into DataDir\\models\\texify.");
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 300, 329, iw - 300, 18, IDC_TEXIFY_STATUS);
+
         // Manage Models sub-view (covers Tab 2 cleanly when open)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
             L"Toggles all models for this provider off or on.");
@@ -1315,27 +1417,27 @@ private:
         addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
             ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
 
-        // Card 2 (y=338, h=222): Markdown Preview, Chat Display & History
+        // Card 2 (y=368, h=202): Markdown Preview, Chat Display & History
         int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 366, cW, 18, 0);
-        addDrop(2, ix, 386, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 394, cW, 18, 0);
+        addDrop(2, ix, 412, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
 
-        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 366, cW, 18, 0);
-        addDrop(2, ix + (cW + 10), 386, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 394, cW, 18, 0);
+        addDrop(2, ix + (cW + 10), 412, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
 
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 366, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 2, 386, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 394, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 2, 412, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
 
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 366, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 3, 386, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 394, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 3, 412, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
 
-        addCompactSlider(2, ix, 424, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 424, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
+        addCompactSlider(2, ix, 448, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 448, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
 
-        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       466, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
-        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 466, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 472, iw - 244, 18, 0);
-        addCtrl(2, L"STATIC", L"Failover switches after Text/Image Wait, then copies any image & opens your Fallback Bang.", 0, ix, 514, iw, 18, 0);
+        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       486, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
+        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 486, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 492, iw - 244, 18, 0);
+        addCtrl(2, L"STATIC", L"Paste screenshots (Ctrl+V) in Win+C or web bangs (ai / g) to auto-extract LaTeX & text with Texify.", 0, ix, 530, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
         setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
@@ -1491,6 +1593,7 @@ private:
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_use_texify_ocr = (SendMessageW(GetDlgItem(h, IDC_AI_TEXIFY_OCR), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         AiModels::Registry::instance().syncToConfig(draft_);
         AiModels::ensureActiveSelectionValid(draft_);
@@ -1680,8 +1783,8 @@ private:
                 if (manage_models_view_) {
                     drawCard(52, 504, L"MANAGE ENABLED MODELS");
                 } else {
-                    drawCard(52, 276, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
-                    drawCard(338, 222, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
+                    drawCard(52, 308, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
+                    drawCard(368, 202, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
                 }
             } else if (active_tab_ == 3) {
                 drawCard(52, 504, L"QUICK-DOCK BAR");
@@ -1920,6 +2023,11 @@ private:
             self->applyLoadedModelsToCombo(h);
             return 0;
 
+        case WM_TEXIFY_STATUS:
+            self->updateTexifyControls(h);
+            if (wp == 1) self->setStatus(h, L"Texify OCR model ready (0 MB idle RAM)!");
+            return 0;
+
         case WM_ERASEBKGND:
             return 1;
 
@@ -2125,6 +2233,10 @@ private:
                 self->refreshProviderModels(h, self->ui_prov_tab_);
                 break;
 
+            case IDC_AI_TEXIFY_BTN:
+                self->handleTexifyButton(h);
+                break;
+
             case IDC_MANAGE_MODELS:
                 self->manage_models_view_ = true;
                 self->syncAiControls(h);
@@ -2279,6 +2391,7 @@ private:
 
         case WM_DESTROY:
             if (self->dlg_alive_) self->dlg_alive_->store(false);
+            if (self->texify_cancel_) self->texify_cancel_->store(true, std::memory_order_relaxed);
             KillTimer(h, TIMER_PREVIEW_HIDE);
             self->destroyPreviewWindow();
             self->destroyDlgBuffer();

@@ -67,47 +67,55 @@ target_link_libraries(QuickPalette PRIVATE
 # Built automatically whenever -DONNXRUNTIME_ROOT=<path-to-onnxruntime-win-x64> is passed to CMake!
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Path to unpacked onnxruntime-win-x64 SDK (contains include/ and lib/)")
 
-if(ONNXRUNTIME_ROOT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/texify_ocr_main.cpp")
+if(ONNXRUNTIME_ROOT)
+    set(TEXIFY_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/texify_ocr_main.cpp")
     set(ORT_INC "${ONNXRUNTIME_ROOT}/include")
     set(ORT_LIB "${ONNXRUNTIME_ROOT}/lib/onnxruntime.lib")
     set(ORT_DLL "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll")
 
-    if(EXISTS "${ORT_INC}/onnxruntime_cxx_api.h" AND EXISTS "${ORT_LIB}")
-        message(STATUS "Building on-demand Texify OCR helper (qp_texify_ocr.exe) with ONNX Runtime: ${ONNXRUNTIME_ROOT}")
-        add_executable(qp_texify_ocr src/tools/texify_ocr_main.cpp)
-
-        target_include_directories(qp_texify_ocr PRIVATE "${ORT_INC}")
-        target_compile_definitions(qp_texify_ocr PRIVATE UNICODE _UNICODE NOMINMAX)
-
-        if(MSVC)
-            target_compile_options(qp_texify_ocr PRIVATE
-                /utf-8
-                /EHsc
-                /MP
-                /W3
-                $<$<CONFIG:Release>:/O2;/GL>
-            )
-            target_link_options(qp_texify_ocr PRIVATE
-                /SUBSYSTEM:CONSOLE
-                $<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>
-            )
-        endif()
-
-        target_link_libraries(qp_texify_ocr PRIVATE
-            "${ORT_LIB}"
-            gdiplus
-            user32
-        )
-
-        if(EXISTS "${ORT_DLL}")
-            add_custom_command(TARGET qp_texify_ocr POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${ORT_DLL}"
-                    "$<TARGET_FILE_DIR:qp_texify_ocr>/onnxruntime.dll"
-                COMMENT "Copying onnxruntime.dll next to qp_texify_ocr.exe"
-            )
-        endif()
-    else()
-        message(WARNING "ONNXRUNTIME_ROOT set to '${ONNXRUNTIME_ROOT}', but headers/lib not found; skipping qp_texify_ocr.")
+    if(NOT EXISTS "${TEXIFY_SRC}")
+        message(FATAL_ERROR "ONNXRUNTIME_ROOT is set, but missing ${TEXIFY_SRC}! Upload texify_ocr_main.cpp to src/tools/texify_ocr_main.cpp.")
     endif()
+    if(NOT EXISTS "${ORT_INC}/onnxruntime_cxx_api.h")
+        message(FATAL_ERROR "Missing ${ORT_INC}/onnxruntime_cxx_api.h in ONNXRUNTIME_ROOT.")
+    endif()
+    if(NOT EXISTS "${ORT_LIB}")
+        message(FATAL_ERROR "Missing ${ORT_LIB} in ONNXRUNTIME_ROOT.")
+    endif()
+    if(NOT EXISTS "${ORT_DLL}")
+        message(FATAL_ERROR "Missing ${ORT_DLL} in ONNXRUNTIME_ROOT.")
+    endif()
+
+    message(STATUS "Building on-demand Texify OCR helper (qp_texify_ocr.exe) with ONNX Runtime: ${ONNXRUNTIME_ROOT}")
+    add_executable(qp_texify_ocr "${TEXIFY_SRC}")
+
+    target_include_directories(qp_texify_ocr PRIVATE "${ORT_INC}")
+    target_compile_definitions(qp_texify_ocr PRIVATE UNICODE _UNICODE NOMINMAX)
+
+    if(MSVC)
+        target_compile_options(qp_texify_ocr PRIVATE
+            /utf-8
+            /EHsc
+            /MP
+            /W3
+            $<$<CONFIG:Release>:/O2;/GL>
+        )
+        target_link_options(qp_texify_ocr PRIVATE
+            /SUBSYSTEM:CONSOLE
+            $<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>
+        )
+    endif()
+
+    target_link_libraries(qp_texify_ocr PRIVATE
+        "${ORT_LIB}"
+        gdiplus
+        user32
+    )
+
+    add_custom_command(TARGET qp_texify_ocr POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ORT_DLL}"
+            "$<TARGET_FILE_DIR:qp_texify_ocr>/onnxruntime.dll"
+        COMMENT "Copying onnxruntime.dll next to qp_texify_ocr.exe"
+    )
 endif()

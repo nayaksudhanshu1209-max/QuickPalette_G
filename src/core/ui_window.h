@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <thread>
 #include <atomic>
 #include <functional>
 #include <unordered_map>
@@ -20,6 +21,7 @@
 #include "shell_utils.h"
 #include "line_icons.h"
 #include "markdown_renderer.h"
+#include "texify_ocr.h"
 
 class PaletteWindow {
 public:
@@ -828,11 +830,12 @@ public:
         cancelPendingQuery();
         if (role_ == WindowRole::Ai && !active_chip.has_value()) active_chip = activeAiChip();
         bool keepChatActive = (role_ == WindowRole::Ai) || (active_chip.has_value() && active_chip->trigger == L"?");
+        bool keepBangImages = isWebBangChip();
         if (!keepChatActive) {
             preserved_chat_ = false;
             clearChatSelection();
             quoted_ref_text_.clear();
-            attached_ai_images_.clear();
+            if (!keepBangImages) attached_ai_images_.clear();
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
             answer_scroll = 0.0f;
@@ -882,6 +885,27 @@ public:
 
             for (auto& p : *plugins) {
                 p->query(queryPayload, active_chip, results);
+            }
+
+            if (keepBangImages && !attached_ai_images_.empty()) {
+                if (const BangDef* b = config->findBangByTrigger(active_chip->trigger)) {
+                    bool ocrReady = config->ai_use_texify_ocr && TexifyOcr::isReady();
+                    std::wstring trimmedQ = AppConfig::trim(input_text);
+                    results.clear();
+                    SearchResult r;
+                    r.id = L"bang:img_ocr";
+                    r.title = trimmedQ.empty()
+                        ? (L"Search " + b->label + L" with image" + (ocrReady ? L" (Texify OCR)" : L""))
+                        : (L"Search " + b->label + L": \"" + trimmedQ + L"\" + image");
+                    r.subtitle = ocrReady
+                        ? (std::to_wstring(attached_ai_images_.size()) + L" image(s) -> Texify extracts text/LaTeX into ?q=")
+                        : L"Texify model not downloaded (copies image to clipboard & opens bang)";
+                    r.category = L"Web";
+                    r.badge = L"WEB";
+                    r.score = 4000;
+                    r.accent = b->color;
+                    results.push_back(std::move(r));
+                }
             }
 
             results.erase(std::remove_if(results.begin(), results.end(), [&](const SearchResult& r) {
@@ -1018,8 +1042,21 @@ public:
     }
     private:
 
+    bool isWebBangChip() const {
+        return active_chip.has_value() && config && config->findBangByTrigger(active_chip->trigger) != nullptr;
+    }
+
+    bool canAttachImages() const {
+        if (!config) return false;
+        if (isWebBangChip()) return true;
+        if (isChatMode()) {
+            return (config->ai_use_texify_ocr && TexifyOcr::isReady()) || activeModelSupportsVision();
+        }
+        return false;
+    }
+
     void attachClipboardImageToAi() {
-        if (!activeModelSupportsVision() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
+        if (!canAttachImages() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
         auto dir = std::filesystem::path(AppConfig::getDataDir()) / L"ai_images";
         std::error_code dirEc;
         std::filesystem::create_directories(dir, dirEc);
@@ -1034,7 +1071,7 @@ public:
     }
 
     void pickImagesForAi() {
-        if (!isChatMode() || !activeModelSupportsVision() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
+        if (!canAttachImages() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
         size_t remain = static_cast<size_t>(MAX_AI_IMAGES - (int)attached_ai_images_.size());
         // Preserve chat while file dialog takes focus
         bool prevPreserved = preserved_chat_;
@@ -1077,7 +1114,7 @@ private:
     }
 
     int attachBarHeight() const {
-        return (isChatMode() && !attached_ai_images_.empty()) ? ATTACH_BAR_H : 0;
+        return ((isChatMode() || isWebBangChip()) && !attached_ai_images_.empty()) ? ATTACH_BAR_H : 0;
     }
 
     int quoteBarHeight() const {
@@ -2577,6 +2614,47 @@ private:
             return;
         }
 
+        if (isWebBangChip() && !attached_ai_images_.empty()) {
+            if (const BangDef* b = config->findBangByTrigger(active_chip->trigger)) {
+                std::wstring urlTmpl = b->url_template;
+                std::wstring typedQ  = AppConfig::trim(input_text);
+                std::vector<std::wstring> imgs = attached_ai_images_;
+                bool runOcr = config->ai_use_texify_ocr && TexifyOcr::isReady();
+                HWND mainHwnd = hwnd;
+
+                attached_ai_images_.clear();
+                hide(false);
+
+                std::thread([urlTmpl, typedQ, imgs, runOcr, mainHwnd]() {
+                    std::wstring ocrText, ocrErr;
+                    if (runOcr) {
+                        TexifyOcr::runOcrBatchSync(imgs, ocrText, ocrErr, nullptr);
+                    }
+                    for (const auto& ip : imgs) {
+                        if (ShellUtils::isRealFilePath(ip)) {
+                            ShellUtils::copyImageFileToClipboard(mainHwnd, ip);
+                            break;
+                        }
+                    }
+                    std::wstring finalQ = typedQ;
+                    if (!ocrText.empty()) {
+                        finalQ = finalQ.empty() ? ocrText : (finalQ + L" " + ocrText);
+                    }
+                    if (finalQ.empty()) finalQ = L"Analyze this image";
+                    if (finalQ.size() > 1800) finalQ.resize(1800);
+
+                    std::wstring url = urlTmpl;
+                    std::wstring encoded = ShellUtils::urlEncode(finalQ);
+                    size_t pos = url.find(L"{q}");
+                    if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                    else url += encoded;
+                    if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }).detach();
+                return;
+            }
+        }
+
         if (selected_idx >= 0 && selected_idx < (int)results.size()) {
             auto fn = results[selected_idx].on_execute;
             bool keepOpen = results[selected_idx].keep_open;
@@ -2891,7 +2969,7 @@ private:
                                (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
             rightAnchor = (float)action_btn_rc_.left - 5.0f;
 
-            if (activeModelSupportsVision()) {
+            if (canAttachImages()) {
                 attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
                                    (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
                 rightAnchor = (float)attach_btn_rc_.left - 4.0f;
@@ -4293,7 +4371,7 @@ private:
                 return 0;
             }
 
-            if (ctrl && wp == 'O' && self->isChatMode()) {
+            if (ctrl && wp == 'O' && self->canAttachImages()) {
                 self->pickImagesForAi();
                 return 0;
             }
@@ -4413,7 +4491,7 @@ private:
                 return 0;
             }
             if (ctrl && wp == 'V') {
-                if (self->isChatMode() && !IsClipboardFormatAvailable(CF_UNICODETEXT) && ShellUtils::hasClipboardImage()) {
+                if (self->canAttachImages() && !IsClipboardFormatAvailable(CF_UNICODETEXT) && ShellUtils::hasClipboardImage()) {
                     self->attachClipboardImageToAi();
                     return 0;
                 }
