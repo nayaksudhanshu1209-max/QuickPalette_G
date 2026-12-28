@@ -46,6 +46,7 @@ public:
     static constexpr int DOCK_H = 44;
     static constexpr int QUOTE_BAR_H = 34;
     static constexpr int ATTACH_BAR_H = 54;
+    static constexpr int PREVIEW_HDR_H = 30;
     static constexpr int MAX_AI_IMAGES = 3; // Safe shared vision cap across Groq, NVIDIA NIM & Gemini
     static constexpr int AI_INPUT_VISIBLE_LINES = 2;
     static constexpr int AI_TOOLBAR_H = 30;
@@ -61,6 +62,7 @@ public:
     static constexpr UINT WM_SYNC_HOOKS         = WM_APP + 6;
     static constexpr UINT WM_ANSWER_READY       = WM_APP + 10;
     static constexpr UINT WM_ICON_READY         = WM_APP + 11;
+    static constexpr UINT WM_TEXIFY_OCR_DONE    = WM_APP + 22;
 
     HWND hwnd = nullptr;
     WindowRole role_ = WindowRole::Palette;
@@ -134,10 +136,48 @@ public:
     RECT list_scroll_track_{};
     bool dragging_list_scrollbar_ = false;
 
-    // Multi-image AI attachment strip (up to 5 images per prompt)
-    std::vector<std::wstring> attached_ai_images_;
+    // Multi-attachment strip: images start Texify OCR immediately on upload, then replace with clickable extracted-text chips!
+    struct AttachedItem {
+        uint64_t id = 0;
+        enum class State : uint8_t {
+            RawImage = 0,
+            Processing,
+            ExtractedText,
+            Failed
+        };
+        State state = State::RawImage;
+        std::wstring image_path;       // Cleared once replaced by extracted text
+        bool is_temp_file = false;     // True for clipboard paste_*.png
+        std::wstring extracted_text;   // Full Markdown + LaTeX from Texify
+        std::wstring error_msg;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+    };
+    struct OcrResultEvent {
+        uint64_t item_id = 0;
+        bool ok = false;
+        std::wstring text;
+        std::wstring err;
+    };
+    std::vector<AttachedItem> attachments_;
+    uint64_t attach_seq_ = 0;
+    std::shared_ptr<std::atomic<bool>> win_alive_;
+    std::mutex ocr_done_mtx_;
+    std::vector<OcrResultEvent> ocr_done_queue_;
+    std::vector<RECT> attach_item_rcs_;
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
+    float ocr_spinner_angle_ = 0.0f;
+
+    // Full Markdown + LaTeX preview overlay (clicking an extracted-text chip OR Ctrl+P / eye icon for live Query Preview)
+    bool ocr_preview_open_ = false;
+    uint64_t ocr_preview_item_id_ = 0;
+    bool query_preview_mode_ = false;
+    bool ocr_preview_copied_ = false;
+    float ocr_preview_scroll_ = 0.0f;
+    float ocr_preview_target_scroll_ = 0.0f;
+    RECT ocr_preview_copy_rc_{};
+    RECT ocr_preview_close_rc_{};
+    RECT query_preview_btn_rc_{};
     RECT ai_back_btn_rc_{};
     RECT attach_btn_rc_{};
     RECT retry_btn_rc_{};
@@ -395,6 +435,7 @@ public:
         owns_plugins_ = initPlugins;
         config = cfg;
         plugins = plugList;
+        win_alive_ = std::make_shared<std::atomic<bool>>(true);
         current_header_h = config->header_height;
         rebuildDockActions();
 
@@ -554,7 +595,7 @@ public:
         copied_code_snippet.clear();
         clearChatSelection();
         quoted_ref_text_.clear();
-        attached_ai_images_.clear();
+        clearAttachments();
         md_layout.invalidate();
         chat_cache.invalidate();
         {
@@ -656,7 +697,7 @@ public:
                 chat_cache.invalidate();
                 recalcTargetHeight();
                 current_height = target_height;
-                if (!input_text.empty() || !attached_ai_images_.empty()) query_pending_ = true;
+                if (!input_text.empty() || !attachments_.empty()) query_pending_ = true;
             } else {
                 input_text.clear();
                 caret_pos = sel_anchor = 0;
@@ -669,7 +710,7 @@ public:
                 copied_code_snippet.clear();
                 clearChatSelection();
                 quoted_ref_text_.clear();
-                attached_ai_images_.clear();
+                clearAttachments();
                 md_layout.invalidate();
                 chat_cache.invalidate();
                 {
@@ -717,7 +758,7 @@ public:
         copied_code_snippet.clear();
         clearChatSelection();
         quoted_ref_text_.clear();
-        attached_ai_images_.clear();
+        clearAttachments();
         md_layout.invalidate();
         chat_cache.invalidate();
         {
@@ -795,12 +836,14 @@ public:
 
         if (keepChat) {
             preserved_chat_ = true;
+            closeOcrPreview();
         } else {
             preserved_chat_ = false;
+            closeOcrPreview();
             copied_code_snippet.clear();
             clearChatSelection();
             quoted_ref_text_.clear();
-            attached_ai_images_.clear();
+            clearAttachments();
             md_layout.invalidate();
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
@@ -835,7 +878,7 @@ public:
             preserved_chat_ = false;
             clearChatSelection();
             quoted_ref_text_.clear();
-            if (!keepBangImages) attached_ai_images_.clear();
+            if (!keepBangImages) clearAttachments();
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
             answer_scroll = 0.0f;
@@ -865,13 +908,15 @@ public:
 
         if (!input_text.empty() || active_chip.has_value()) {
             std::wstring queryPayload = input_text;
-            if (keepChatActive && (!attached_ai_images_.empty() || !quoted_ref_text_.empty())) {
+            if (keepChatActive && (!attachments_.empty() || !quoted_ref_text_.empty())) {
+                auto pendingImgs = nonExtractedImagePaths();
+                std::wstring mergedText = buildMergedQueryText(input_text);
                 queryPayload.clear();
-                if (!attached_ai_images_.empty()) {
+                if (!pendingImgs.empty()) {
                     queryPayload.push_back(QpMarkdown::kImgMark);
-                    for (size_t i = 0; i < attached_ai_images_.size(); ++i) {
+                    for (size_t i = 0; i < pendingImgs.size(); ++i) {
                         if (i > 0) queryPayload.push_back(QpMarkdown::kFieldMark);
-                        queryPayload += attached_ai_images_[i];
+                        queryPayload += pendingImgs[i];
                     }
                     queryPayload.push_back(QpMarkdown::kImgMark);
                 }
@@ -880,26 +925,39 @@ public:
                     queryPayload += quoted_ref_text_;
                     queryPayload.push_back(QpMarkdown::kQuoteMark);
                 }
-                queryPayload += input_text;
+                queryPayload += mergedText;
             }
 
             for (auto& p : *plugins) {
                 p->query(queryPayload, active_chip, results);
             }
 
-            if (keepBangImages && !attached_ai_images_.empty()) {
+            if (keepBangImages && !attachments_.empty()) {
                 if (const BangDef* b = config->findBangByTrigger(active_chip->trigger)) {
-                    bool ocrReady = config->ai_use_texify_ocr && TexifyOcr::isReady();
-                    std::wstring trimmedQ = AppConfig::trim(input_text);
+                    std::wstring mergedQ = AppConfig::trim(buildMergedQueryText(input_text));
+                    bool anyProc = hasProcessingAttachment();
+                    auto pendingImgs = nonExtractedImagePaths();
+                    std::wstring snippet = makeChipSnippet(mergedQ, 72);
+
                     results.clear();
                     SearchResult r;
                     r.id = L"bang:img_ocr";
-                    r.title = trimmedQ.empty()
-                        ? (L"Search " + b->label + L" with image" + (ocrReady ? L" (Texify OCR)" : L""))
-                        : (L"Search " + b->label + L": \"" + trimmedQ + L"\" + image");
-                    r.subtitle = ocrReady
-                        ? (std::to_wstring(attached_ai_images_.size()) + L" image(s) -> Texify extracts text/LaTeX into ?q=")
-                        : L"Texify model not downloaded (copies image to clipboard & opens bang)";
+                    if (anyProc) {
+                        r.title = L"Search " + b->label + L" (extracting text with Texify...)";
+                        r.subtitle = L"Wait a moment to preview extracted text, or press Enter to search when ready";
+                    } else if (pendingImgs.empty() && !mergedQ.empty()) {
+                        // Image(s) completely replaced with extracted text: show ONLY that text!
+                        r.title = L"Search " + b->label + L": \"" + snippet + L"\"";
+                        r.subtitle = L"Click chip above or press Ctrl+P for full Markdown & math preview";
+                    } else {
+                        std::wstring typedQ = AppConfig::trim(input_text);
+                        r.title = typedQ.empty()
+                            ? (L"Search " + b->label + L" with image")
+                            : (L"Search " + b->label + L": \"" + typedQ + L"\" + image");
+                        r.subtitle = (config->ai_use_texify_ocr && TexifyOcr::isReady())
+                            ? L"OCR fallback active (image copied to clipboard on Enter)"
+                            : L"Texify model not downloaded (copies image to clipboard & opens bang)";
+                    }
                     r.category = L"Web";
                     r.badge = L"WEB";
                     r.score = 4000;
@@ -1008,7 +1066,7 @@ public:
                 caret_pos = sel_anchor = 0;
                 clearChatSelection();
                 quoted_ref_text_.clear();
-                if (trig != L"?") attached_ai_images_.clear();
+                if (trig != L"?") clearAttachments();
                 cancelPendingQuery();
                 updateQuery();
                 return;
@@ -1032,15 +1090,269 @@ public:
             clearChatSelection();
             quoted_ref_text_.clear();
         }
-        if ((int)attached_ai_images_.size() < MAX_AI_IMAGES) {
-            attached_ai_images_.push_back(imgPath);
-        }
-        updateQuery();
+        enqueueImageAttachment(imgPath, false);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
         ensureTopmost();
     }
     private:
+
+    static std::wstring makeChipSnippet(const std::wstring& raw, size_t maxChars = 46) {
+        std::wstring clean;
+        clean.reserve((std::min)(raw.size(), maxChars + 8));
+        bool lastSp = false;
+        for (wchar_t c : raw) {
+            if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            if (c == L' ') {
+                if (!clean.empty() && !lastSp) clean.push_back(L' ');
+                lastSp = true;
+            } else {
+                clean.push_back(c);
+                lastSp = false;
+            }
+            if (clean.size() >= maxChars) {
+                clean += L"...";
+                break;
+            }
+        }
+        return AppConfig::trim(clean);
+    }
+
+    bool hasProcessingAttachment() const {
+        for (const auto& it : attachments_) {
+            if (it.state == AttachedItem::State::Processing) return true;
+        }
+        return false;
+    }
+
+    bool hasExtractedAttachment() const {
+        for (const auto& it : attachments_) {
+            if (it.state == AttachedItem::State::ExtractedText) return true;
+        }
+        return false;
+    }
+
+    std::vector<std::wstring> nonExtractedImagePaths() const {
+        std::vector<std::wstring> out;
+        for (const auto& it : attachments_) {
+            if (it.state != AttachedItem::State::ExtractedText && !it.image_path.empty()) {
+                out.push_back(it.image_path);
+            }
+        }
+        return out;
+    }
+
+    std::wstring combinedExtractedText() const {
+        std::wstring out;
+        for (const auto& it : attachments_) {
+            if (it.state == AttachedItem::State::ExtractedText && !it.extracted_text.empty()) {
+                if (!out.empty()) out += L"\n\n";
+                out += it.extracted_text;
+            }
+        }
+        return out;
+    }
+
+    std::wstring buildMergedQueryText(const std::wstring& typedText) const {
+        std::wstring ext = combinedExtractedText();
+        std::wstring typed = AppConfig::trim(typedText);
+        if (ext.empty()) return typedText;
+        if (typed.empty()) return ext;
+        return typed + L"\n\n" + ext;
+    }
+
+    bool hasPreviewableQuery() const {
+        if (!AppConfig::trim(input_text).empty()) return true;
+        return hasExtractedAttachment();
+    }
+
+    std::wstring activePreviewMarkdown() const {
+        if (query_preview_mode_) {
+            return buildMergedQueryText(input_text);
+        }
+        for (const auto& it : attachments_) {
+            if (it.id == ocr_preview_item_id_ && it.state == AttachedItem::State::ExtractedText) {
+                return it.extracted_text;
+            }
+        }
+        return L"";
+    }
+
+    void closeOcrPreview() {
+        if (!ocr_preview_open_) return;
+        ocr_preview_open_ = false;
+        ocr_preview_item_id_ = 0;
+        query_preview_mode_ = false;
+        ocr_preview_copied_ = false;
+        clearChatSelection();
+        md_layout.invalidate();
+        chat_cache.invalidate();
+    }
+
+    void openExtractedPreview(uint64_t itemId) {
+        if (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == itemId) {
+            closeOcrPreview();
+            recalcTargetHeight();
+            presentLayered();
+            return;
+        }
+        bool found = false;
+        for (const auto& it : attachments_) {
+            if (it.id == itemId && it.state == AttachedItem::State::ExtractedText && !it.extracted_text.empty()) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+        clearChatSelection();
+        ocr_preview_open_ = true;
+        ocr_preview_item_id_ = itemId;
+        query_preview_mode_ = false;
+        ocr_preview_copied_ = false;
+        ocr_preview_scroll_ = 0.0f;
+        ocr_preview_target_scroll_ = 0.0f;
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void toggleQueryPreview() {
+        if (ocr_preview_open_ && query_preview_mode_) {
+            closeOcrPreview();
+            recalcTargetHeight();
+            presentLayered();
+            return;
+        }
+        if (!hasPreviewableQuery()) return;
+        clearChatSelection();
+        ocr_preview_open_ = true;
+        ocr_preview_item_id_ = 0;
+        query_preview_mode_ = true;
+        ocr_preview_copied_ = false;
+        ocr_preview_scroll_ = 0.0f;
+        ocr_preview_target_scroll_ = 0.0f;
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        recalcTargetHeight();
+        presentLayered();
+    }
+
+    void deleteTempIfNeeded(const AttachedItem& it) {
+        if (it.is_temp_file && !it.image_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(it.image_path), ec);
+        }
+    }
+
+    void clearAttachments(bool cancelInFlight = true) {
+        for (auto& it : attachments_) {
+            if (cancelInFlight && it.cancel_flag) {
+                it.cancel_flag->store(true, std::memory_order_relaxed);
+            }
+            deleteTempIfNeeded(it);
+        }
+        attachments_.clear();
+        if (ocr_preview_open_ && (!query_preview_mode_ || AppConfig::trim(input_text).empty())) {
+            closeOcrPreview();
+        }
+    }
+
+    void removeAttachmentAt(size_t idx) {
+        if (idx >= attachments_.size()) return;
+        uint64_t remId = attachments_[idx].id;
+        if (attachments_[idx].cancel_flag) {
+            attachments_[idx].cancel_flag->store(true, std::memory_order_relaxed);
+        }
+        deleteTempIfNeeded(attachments_[idx]);
+        attachments_.erase(attachments_.begin() + static_cast<ptrdiff_t>(idx));
+        if (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == remId) {
+            closeOcrPreview();
+        }
+    }
+
+    void enqueueImageAttachment(const std::wstring& path, bool isTempFile) {
+        if (path.empty() || !ShellUtils::isRealFilePath(path)) return;
+        if ((int)attachments_.size() >= MAX_AI_IMAGES) return;
+
+        bool shouldOcr = (config && config->ai_use_texify_ocr && TexifyOcr::isReady());
+        AttachedItem item;
+        item.id = ++attach_seq_;
+        item.image_path = path;
+        item.is_temp_file = isTempFile;
+
+        if (shouldOcr) {
+            item.state = AttachedItem::State::Processing;
+            item.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            uint64_t itemId = item.id;
+            auto cancel = item.cancel_flag;
+            auto alive = win_alive_;
+            HWND targetHwnd = hwnd;
+
+            attachments_.push_back(std::move(item));
+            ensureAnimTimer();
+            recalcTargetHeight();
+            updateQuery();
+
+            // Start Texify OCR immediately on upload -> one-shot helper exits right after -> 0 MB idle RAM!
+            std::thread([this, itemId, path, cancel, alive, targetHwnd]() {
+                std::wstring ocrText, ocrErr;
+                bool ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
+                if (cancel && cancel->load(std::memory_order_relaxed)) return;
+                if (!alive || !alive->load(std::memory_order_relaxed)) return;
+                {
+                    std::lock_guard<std::mutex> lock(ocr_done_mtx_);
+                    ocr_done_queue_.push_back({ itemId, ok && !ocrText.empty(), std::move(ocrText), std::move(ocrErr) });
+                }
+                if (targetHwnd && IsWindow(targetHwnd)) {
+                    PostMessageW(targetHwnd, WM_TEXIFY_OCR_DONE, 0, 0);
+                }
+            }).detach();
+        } else {
+            item.state = AttachedItem::State::RawImage;
+            attachments_.push_back(std::move(item));
+            recalcTargetHeight();
+            updateQuery();
+        }
+    }
+
+    void processOcrDoneQueue() {
+        std::vector<OcrResultEvent> batch;
+        {
+            std::lock_guard<std::mutex> lock(ocr_done_mtx_);
+            batch.swap(ocr_done_queue_);
+        }
+        if (batch.empty()) return;
+
+        bool changed = false;
+        for (auto& ev : batch) {
+            for (auto& it : attachments_) {
+                if (it.id != ev.item_id || it.state != AttachedItem::State::Processing) continue;
+                if (ev.ok && !ev.text.empty()) {
+                    it.state = AttachedItem::State::ExtractedText;
+                    it.extracted_text = std::move(ev.text);
+                    deleteTempIfNeeded(it);
+                    it.image_path.clear(); // Replace image completely with extracted text!
+                    it.is_temp_file = false;
+                    it.error_msg.clear();
+                } else {
+                    it.state = AttachedItem::State::Failed;
+                    it.error_msg = std::move(ev.err);
+                }
+                it.cancel_flag.reset();
+                changed = true;
+                break;
+            }
+        }
+        if (changed) {
+            if (ocr_preview_open_ && query_preview_mode_) {
+                md_layout.invalidate();
+                chat_cache.invalidate();
+            }
+            recalcTargetHeight();
+            if (is_visible) updateQuery();
+        }
+    }
 
     bool isWebBangChip() const {
         return active_chip.has_value() && config && config->findBangByTrigger(active_chip->trigger) != nullptr;
@@ -1056,24 +1368,21 @@ public:
     }
 
     void attachClipboardImageToAi() {
-        if (!canAttachImages() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
+        if (!canAttachImages() || (int)attachments_.size() >= MAX_AI_IMAGES) return;
         auto dir = std::filesystem::path(AppConfig::getDataDir()) / L"ai_images";
         std::error_code dirEc;
         std::filesystem::create_directories(dir, dirEc);
-        std::wstring outPng = (dir / (L"paste_" + std::to_wstring(GetTickCount64()) + L".png")).wstring();
+        std::wstring outPng = (dir / (L"paste_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(attach_seq_ + 1) + L".png")).wstring();
         int w = 0, h = 0;
         uint64_t hash = 0;
         if (ShellUtils::captureClipboardImageToPng(hwnd, outPng, w, h, hash)) {
-            attached_ai_images_.push_back(std::move(outPng));
-            recalcTargetHeight();
-            updateQuery();
+            enqueueImageAttachment(outPng, true);
         }
     }
 
     void pickImagesForAi() {
-        if (!canAttachImages() || (int)attached_ai_images_.size() >= MAX_AI_IMAGES) return;
-        size_t remain = static_cast<size_t>(MAX_AI_IMAGES - (int)attached_ai_images_.size());
-        // Preserve chat while file dialog takes focus
+        if (!canAttachImages() || (int)attachments_.size() >= MAX_AI_IMAGES) return;
+        size_t remain = static_cast<size_t>(MAX_AI_IMAGES - (int)attachments_.size());
         bool prevPreserved = preserved_chat_;
         preserved_chat_ = true;
         auto picked = ShellUtils::pickImageFilesDialog(hwnd, remain);
@@ -1088,11 +1397,9 @@ public:
 
         if (!picked.empty()) {
             for (const auto& p : picked) {
-                if ((int)attached_ai_images_.size() >= MAX_AI_IMAGES) break;
-                attached_ai_images_.push_back(p);
+                if ((int)attachments_.size() >= MAX_AI_IMAGES) break;
+                enqueueImageAttachment(p, false);
             }
-            recalcTargetHeight();
-            updateQuery();
         } else {
             presentLayered();
         }
@@ -1105,6 +1412,10 @@ public:
     }
 private:
 
+    bool isViewportOpen() const {
+        return ocr_preview_open_ || isAnswerOpen();
+    }
+
     bool isHeaderHidden() const {
         return false;
     }
@@ -1114,7 +1425,7 @@ private:
     }
 
     int attachBarHeight() const {
-        return ((isChatMode() || isWebBangChip()) && !attached_ai_images_.empty()) ? ATTACH_BAR_H : 0;
+        return ((isChatMode() || isWebBangChip()) && !attachments_.empty()) ? ATTACH_BAR_H : 0;
     }
 
     int quoteBarHeight() const {
@@ -1169,6 +1480,11 @@ private:
         if (!current_ghost.empty()) current_ghost.clear();
         if (ai_history_open_ && !input_text.empty()) {
             ai_history_open_ = false;
+            recalcTargetHeight();
+        }
+        if (ocr_preview_open_ && query_preview_mode_) {
+            md_layout.invalidate();
+            chat_cache.invalidate();
             recalcTargetHeight();
         }
         presentLayered();
@@ -1284,7 +1600,7 @@ private:
         copied_code_snippet.clear();
         clearChatSelection();
         quoted_ref_text_.clear();
-        attached_ai_images_.clear();
+        clearAttachments();
         input_text.clear();
         caret_pos = sel_anchor = 0;
         input_scroll_line_ = 0;
@@ -1322,7 +1638,7 @@ private:
     // In Groq AI mode: NEVER show the redundant "Ask Groq: ..." row while typing,
     // and ONLY show Recent Chats history when explicitly revealed via Up Arrow / Back!
     bool shouldShowResultList() const {
-        if (isAnswerOpen() || results.empty()) return false;
+        if (ocr_preview_open_ || isAnswerOpen() || results.empty()) return false;
         if (isChatMode()) {
             return ai_history_open_ && isRecentChatsMode();
         }
@@ -2379,10 +2695,15 @@ private:
         int hdrH = effectiveHeaderH();
         int auxH = attachBarHeight() + quoteBarHeight();
 
+        bool isPrev = ocr_preview_open_;
         bool isAns = false;
         std::wstring bodyCopy;
         bool autoScroll = false;
-        {
+        if (isPrev) {
+            isAns = true;
+            bodyCopy = activePreviewMarkdown();
+            if (bodyCopy.empty()) bodyCopy = L"*Nothing to preview yet.*";
+        } else {
             std::lock_guard<std::mutex> lock(answer_mtx);
             isAns = answer_open;
             if (isAns) {
@@ -2393,7 +2714,7 @@ private:
         if (isAns) {
             RECT wa = getActiveWorkArea();
             int workH = wa.bottom - wa.top;
-            int clipBarH = 0;
+            int clipBarH = isPrev ? PREVIEW_HDR_H : 0;
             int anchorCapH = maxAnchoredHeight(wa);
             bool useCustomAiH = (role_ == WindowRole::Ai && ai_custom_h_ > 0);
             int maxWindowH = useCustomAiH
@@ -2417,7 +2738,11 @@ private:
 
             answer_content_h = contentH;
             answer_max_scroll = std::max(0.0f, contentH - (float)viewH);
-            if (autoScroll) {
+            if (isPrev) {
+                ocr_preview_target_scroll_ = std::clamp(ocr_preview_target_scroll_, 0.0f, answer_max_scroll);
+                ocr_preview_scroll_ = std::clamp(ocr_preview_scroll_, 0.0f, answer_max_scroll);
+                if (!config->animations || !config->anim_scroll) ocr_preview_scroll_ = ocr_preview_target_scroll_;
+            } else if (autoScroll) {
                 float latestSpan = contentH - md_layout.last_turn_y;
                 if (latestSpan > (float)viewH && md_layout.last_turn_y > 0.0f) {
                     target_scroll = std::clamp(md_layout.last_turn_y, 0.0f, answer_max_scroll);
@@ -2590,16 +2915,23 @@ private:
         if (isChatMode()) {
             if (isAiGenerating()) return;
             std::wstring trimmed = AppConfig::trim(input_text);
-            if (!trimmed.empty() || !attached_ai_images_.empty()) {
+            if (!trimmed.empty() || !attachments_.empty()) {
                 if (!results.empty() && results[0].on_execute) {
                     auto fn = results[0].on_execute;
                     ai_history_open_ = false;
+                    closeOcrPreview();
                     input_text.clear();
                     caret_pos = 0;
                     sel_anchor = 0;
                     input_scroll_line_ = 0;
                     quoted_ref_text_.clear();
-                    attached_ai_images_.clear();
+                    // Cancel any in-flight OCR & delete temp files ONLY for already-extracted items
+                    // so raw/processing temp PNGs remain readable by fetchAnswer()!
+                    for (auto& it : attachments_) {
+                        if (it.cancel_flag) it.cancel_flag->store(true, std::memory_order_relaxed);
+                        if (it.state == AttachedItem::State::ExtractedText) deleteTempIfNeeded(it);
+                    }
+                    attachments_.clear();
                     clearChatSelection();
                     results.clear();
                     fn();
@@ -2614,31 +2946,45 @@ private:
             return;
         }
 
-        if (isWebBangChip() && !attached_ai_images_.empty()) {
+        if (isWebBangChip() && !attachments_.empty()) {
             if (const BangDef* b = config->findBangByTrigger(active_chip->trigger)) {
                 std::wstring urlTmpl = b->url_template;
-                std::wstring typedQ  = AppConfig::trim(input_text);
-                std::vector<std::wstring> imgs = attached_ai_images_;
-                bool runOcr = config->ai_use_texify_ocr && TexifyOcr::isReady();
+                std::wstring mergedQ = AppConfig::trim(buildMergedQueryText(input_text));
+                std::vector<std::wstring> pendingImgs = nonExtractedImagePaths();
+                std::vector<std::wstring> tempImgsToClean;
+                for (auto& it : attachments_) {
+                    if (it.cancel_flag) it.cancel_flag->store(true, std::memory_order_relaxed);
+                    if (it.state == AttachedItem::State::ExtractedText) {
+                        deleteTempIfNeeded(it);
+                    } else if (it.is_temp_file && !it.image_path.empty()) {
+                        tempImgsToClean.push_back(it.image_path);
+                    }
+                }
+                bool runOcr = !pendingImgs.empty() && config->ai_use_texify_ocr && TexifyOcr::isReady();
                 HWND mainHwnd = hwnd;
 
-                attached_ai_images_.clear();
+                attachments_.clear();
+                closeOcrPreview();
                 hide(false);
 
-                std::thread([urlTmpl, typedQ, imgs, runOcr, mainHwnd]() {
-                    std::wstring ocrText, ocrErr;
-                    if (runOcr) {
-                        TexifyOcr::runOcrBatchSync(imgs, ocrText, ocrErr, nullptr);
-                    }
-                    for (const auto& ip : imgs) {
-                        if (ShellUtils::isRealFilePath(ip)) {
-                            ShellUtils::copyImageFileToClipboard(mainHwnd, ip);
-                            break;
+                std::thread([urlTmpl, mergedQ, pendingImgs, tempImgsToClean, runOcr, mainHwnd]() {
+                    std::wstring finalQ = mergedQ;
+                    if (!pendingImgs.empty()) {
+                        std::wstring ocrText, ocrErr;
+                        if (runOcr && TexifyOcr::runOcrBatchSync(pendingImgs, ocrText, ocrErr, nullptr) && !ocrText.empty()) {
+                            finalQ = finalQ.empty() ? ocrText : (finalQ + L" " + ocrText);
+                        } else {
+                            for (const auto& ip : pendingImgs) {
+                                if (ShellUtils::isRealFilePath(ip)) {
+                                    ShellUtils::copyImageFileToClipboard(mainHwnd, ip);
+                                    break;
+                                }
+                            }
                         }
                     }
-                    std::wstring finalQ = typedQ;
-                    if (!ocrText.empty()) {
-                        finalQ = finalQ.empty() ? ocrText : (finalQ + L" " + ocrText);
+                    for (const auto& tp : tempImgsToClean) {
+                        std::error_code ec;
+                        std::filesystem::remove(std::filesystem::path(tp), ec);
                     }
                     if (finalQ.empty()) finalQ = L"Analyze this image";
                     if (finalQ.size() > 1800) finalQ.resize(1800);
@@ -2680,7 +3026,7 @@ public:
         menu_open = false;
         clearChatSelection();
         quoted_ref_text_.clear();
-        attached_ai_images_.clear();
+        clearAttachments();
         md_layout.invalidate();
         chat_cache.invalidate();
         {
@@ -2826,9 +3172,15 @@ private:
     }
 
     void renderToBackbuffer(int w, int h) {
+        bool isPrev = ocr_preview_open_;
         bool isAns = false;
         std::wstring tCopy, bCopy;
-        {
+        if (isPrev) {
+            isAns = true;
+            tCopy = query_preview_mode_ ? L"Query Preview" : L"Extracted Text Preview";
+            bCopy = activePreviewMarkdown();
+            if (bCopy.empty()) bCopy = L"*Nothing to preview yet.*";
+        } else {
             std::lock_guard<std::mutex> lock(answer_mtx);
             isAns = answer_open;
             if (isAns) {
@@ -2856,26 +3208,44 @@ private:
             drag_bar_rc_ = { dHitX, 0, dHitX + dHitW, DRAG_BAR_STRIP_H + 2 };
         }
 
-        int clipBarH = 0;
+        int clipBarH = isPrev ? PREVIEW_HDR_H : 0;
+        ocr_preview_copy_rc_ = { 0, 0, 0, 0 };
+        ocr_preview_close_rc_ = { 0, 0, 0, 0 };
+        float prevHdrTop = 0.0f;
         RECT chatClipRc{ 0, 0, 0, 0 };
         if (isAns) {
             int clipX = pad + 8;
+            prevHdrTop = (float)(isInputAtBottom() ? (tBarH + 6) : (tBarH + hdrH + auxH + 6));
             int clipY = (isInputAtBottom() ? (tBarH + 10) : (tBarH + hdrH + auxH + 10)) + clipBarH;
             int clipW = std::max(140, w - (pad * 2 + 24));
             int clipH = std::max(24, h - tBarH - hdrH - auxH - clipBarH - 22);
             chatClipRc = { clipX, clipY, clipX + clipW, clipY + clipH };
             last_chat_clip_rc = chatClipRc;
 
+            if (isPrev) {
+                float pRight = (float)(clipX + clipW);
+                ocr_preview_close_rc_ = { (LONG)(pRight - 54.0f), (LONG)(prevHdrTop + 2.0f), (LONG)pRight, (LONG)(prevHdrTop + 24.0f) };
+                ocr_preview_copy_rc_  = { (LONG)(pRight - 114.0f), (LONG)(prevHdrTop + 2.0f), (LONG)(pRight - 60.0f), (LONG)(prevHdrTop + 24.0f) };
+            }
+
             float baseMdFont = std::max(12.0f, (float)config->font_size - 2.0f);
             md_layout.ensureBuilt(win_buf_dc, bCopy, (float)clipW, baseMdFont,
                 config->font_family, config->chat_style, config->chat_line_spacing);
             answer_content_h = std::max(44.0f, md_layout.total_height);
             answer_max_scroll = std::max(0.0f, answer_content_h - (float)clipH);
-            target_scroll = std::clamp(target_scroll, 0.0f, answer_max_scroll);
-            answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
+            float activeSc = answer_scroll;
+            if (isPrev) {
+                ocr_preview_target_scroll_ = std::clamp(ocr_preview_target_scroll_, 0.0f, answer_max_scroll);
+                ocr_preview_scroll_ = std::clamp(ocr_preview_scroll_, 0.0f, answer_max_scroll);
+                activeSc = ocr_preview_scroll_;
+            } else {
+                target_scroll = std::clamp(target_scroll, 0.0f, answer_max_scroll);
+                answer_scroll = std::clamp(answer_scroll, 0.0f, answer_max_scroll);
+                activeSc = answer_scroll;
+            }
 
             chat_cache.ensureRendered(win_buf_dc, md_layout, clipW, clipH,
-                answer_scroll, *config, copied_code_snippet, chat_sel_anchor_, chat_sel_pos_);
+                activeSc, *config, copied_code_snippet, chat_sel_anchor_, chat_sel_pos_);
         } else {
             last_chat_clip_rc = { 0, 0, 0, 0 };
         }
@@ -2919,6 +3289,7 @@ private:
         retry_btn_rc_ = { 0, 0, 0, 0 };
         action_btn_rc_ = { 0, 0, 0, 0 };
         model_pill_rc_ = { 0, 0, 0, 0 };
+        query_preview_btn_rc_ = { 0, 0, 0, 0 };
         input_box_rc_ = { 0, 0, 0, 0 };
 
         float tagX = 0.0f, tagY = 0.0f, tagW = 0.0f, tagH = 22.0f;
@@ -2973,6 +3344,11 @@ private:
                 attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
                                    (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
                 rightAnchor = (float)attach_btn_rc_.left - 4.0f;
+            }
+            if (hasPreviewableQuery()) {
+                query_preview_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
+                                          (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
+                rightAnchor = (float)query_preview_btn_rc_.left - 4.0f;
             }
 
             if (canRetryAiChat()) {
@@ -3128,6 +3504,7 @@ private:
         row_rects.clear();
         answer_scroll_track = { 0, 0, 0, 0 };
         list_scroll_track_ = { 0, 0, 0, 0 };
+        attach_item_rcs_.clear();
         attach_close_rcs_.clear();
         attach_add_rc_ = { 0, 0, 0, 0 };
         quote_bar_close_rc_ = { 0, 0, 0, 0 };
@@ -3260,14 +3637,32 @@ private:
                         g.DrawLine(&bkPen, bCx - 0.5f, bCy + 3.5f, bCx - 4.0f, bCy);
                     }
                     if (attach_btn_rc_.right > attach_btn_rc_.left) {
-                        bool full = ((int)attached_ai_images_.size() >= MAX_AI_IMAGES);
-                        bool hasImgs = !attached_ai_images_.empty();
+                        bool full = ((int)attachments_.size() >= MAX_AI_IMAGES);
+                        bool hasAny = !attachments_.empty();
                         Gdiplus::Color icCol = full
                             ? QpMarkdown::toGdipColor(mutCol, 105)
-                            : (hasImgs ? Gdiplus::Color(245, acR, acG, acB) : QpMarkdown::toGdipColor(mutCol, 215));
+                            : (hasAny ? Gdiplus::Color(245, acR, acG, acB) : QpMarkdown::toGdipColor(mutCol, 215));
                         float ix = (float)attach_btn_rc_.left + ((float)(attach_btn_rc_.right - attach_btn_rc_.left) - 15.0f) * 0.5f;
                         LineIcons::draw(g, LineIcons::IconKind::Image,
                             ix, toolbarCenterY - 7.5f, 15.0f, icCol, 1.45f);
+                    }
+
+                    if (query_preview_btn_rc_.right > query_preview_btn_rc_.left) {
+                        bool activePrev = (ocr_preview_open_ && query_preview_mode_);
+                        float ex = (float)query_preview_btn_rc_.left + (float)(query_preview_btn_rc_.right - query_preview_btn_rc_.left) * 0.5f;
+                        float ey = toolbarCenterY;
+                        Gdiplus::Color eCol = activePrev ? Gdiplus::Color(255, acR, acG, acB) : QpMarkdown::toGdipColor(mutCol, 215);
+                        if (activePrev) {
+                            Gdiplus::GraphicsPath ap;
+                            addRoundedRect(ap, (float)query_preview_btn_rc_.left + 1.0f, ey - 11.0f, 24.0f, 22.0f, 6.0f);
+                            Gdiplus::SolidBrush ab(Gdiplus::Color(42, acR, acG, acB));
+                            g.FillPath(&ab, &ap);
+                        }
+                        Gdiplus::Pen ePen(eCol, 1.35f);
+                        g.DrawBezier(&ePen, ex - 6.5f, ey, ex - 2.5f, ey - 4.8f, ex + 2.5f, ey - 4.8f, ex + 6.5f, ey);
+                        g.DrawBezier(&ePen, ex - 6.5f, ey, ex - 2.5f, ey + 4.8f, ex + 2.5f, ey + 4.8f, ex + 6.5f, ey);
+                        Gdiplus::SolidBrush pupil(eCol);
+                        g.FillEllipse(&pupil, ex - 2.0f, ey - 2.0f, 4.0f, 4.0f);
                     }
 
                     if (retry_btn_rc_.right > retry_btn_rc_.left) {
@@ -3302,7 +3697,7 @@ private:
                         Gdiplus::SolidBrush sqBr(Gdiplus::Color(255, 252, 253, 255));
                         g.FillPath(&sqBr, &sqP);
                     } else {
-                        bool canSend = !AppConfig::trim(input_text).empty() || !attached_ai_images_.empty();
+                        bool canSend = !AppConfig::trim(input_text).empty() || !attachments_.empty();
                         if (canSend) {
                             Gdiplus::SolidBrush sendBg(Gdiplus::Color(235, acR, acG, acB));
                             g.FillPath(&sendBg, &abP);
@@ -3432,34 +3827,112 @@ private:
                 g.Restore(inpSt);
             }
 
-            // Attached Images Strip (up to 5 thumbnails in ? mode)
+            // Preview Header Bar (Copy | Close) when inspecting extracted text or live Query Preview
+            if (isPrev) {
+                float pBarX = (float)(pad + 8);
+                float pBarW = (float)std::max(140, w - (pad * 2 + 24));
+                Gdiplus::Pen pDiv(Gdiplus::Color(32, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                g.DrawLine(&pDiv, pBarX, prevHdrTop + (float)PREVIEW_HDR_H - 2.0f, pBarX + pBarW, prevHdrTop + (float)PREVIEW_HDR_H - 2.0f);
+
+                auto drawMiniBtn = [&](const RECT& rc, bool accent) {
+                    Gdiplus::GraphicsPath bp;
+                    addRoundedRect(bp, (float)rc.left, (float)rc.top, (float)(rc.right - rc.left), (float)(rc.bottom - rc.top), 5.0f);
+                    Gdiplus::SolidBrush bb(accent ? Gdiplus::Color(38, acR, acG, acB)
+                                                  : Gdiplus::Color(20, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                    Gdiplus::Pen pen(accent ? Gdiplus::Color(115, acR, acG, acB)
+                                            : Gdiplus::Color(40, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                    g.FillPath(&bb, &bp);
+                    g.DrawPath(&pen, &bp);
+                };
+                drawMiniBtn(ocr_preview_copy_rc_, ocr_preview_copied_);
+                drawMiniBtn(ocr_preview_close_rc_, false);
+            }
+
+            // Attachment Strip: Raw thumbnail -> Processing spinner card -> Clickable Extracted-Text chip (replaces image!)
             if (aBarH > 0) {
                 float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(tBarH + hdrH + 4);
                 float ax = (float)(pad + 8);
                 constexpr float kThumb = 42.0f;
                 constexpr float kGap = 8.0f;
+                const bool showAdd = ((int)attachments_.size() < MAX_AI_IMAGES);
+                const float badgeReserve = 78.0f;
+                const float addReserve = showAdd ? (kThumb + kGap) : 0.0f;
+                const float totalChipAvail = std::max(120.0f, (float)w - (float)(pad + 8) * 2.0f - badgeReserve - addReserve);
 
-                Gdiplus::Pen thumbBorder(Gdiplus::Color(80, acR, acG, acB), 1.0f);
+                int wideCount = 0;
+                int thumbCount = 0;
+                for (const auto& it : attachments_) {
+                    if (it.state == AttachedItem::State::Processing || it.state == AttachedItem::State::ExtractedText) wideCount++;
+                    else thumbCount++;
+                }
+                float wideW = 164.0f;
+                if (wideCount > 0) {
+                    float rem = totalChipAvail - static_cast<float>(thumbCount) * (kThumb + kGap) - static_cast<float>(wideCount - 1) * kGap;
+                    wideW = std::clamp(rem / static_cast<float>(wideCount), 120.0f, 232.0f);
+                }
+
                 Gdiplus::SolidBrush xBg(Gdiplus::Color(215, 22, 24, 30));
                 Gdiplus::Pen xPen(Gdiplus::Color(245, 248, 250, 255), 1.3f);
 
-                for (size_t i = 0; i < attached_ai_images_.size() && i < (size_t)MAX_AI_IMAGES; ++i) {
-                    QpMarkdown::drawRoundedImage(g, attached_ai_images_[i], ax, ay, kThumb, kThumb, 7.0f, true, 96, 96);
-                    Gdiplus::GraphicsPath tp;
-                    addRoundedRect(tp, ax, ay, kThumb, kThumb, 7.0f);
-                    g.DrawPath(&thumbBorder, &tp);
+                for (size_t i = 0; i < attachments_.size() && i < (size_t)MAX_AI_IMAGES; ++i) {
+                    const auto& it = attachments_[i];
+                    float itemW = (it.state == AttachedItem::State::Processing || it.state == AttachedItem::State::ExtractedText) ? wideW : kThumb;
+                    RECT itemRc{ (LONG)ax, (LONG)ay, (LONG)(ax + itemW), (LONG)(ay + kThumb) };
+                    attach_item_rcs_.push_back(itemRc);
 
-                    float bx = ax + kThumb - 13.0f;
+                    if (it.state == AttachedItem::State::ExtractedText) {
+                        bool isActivePrev = (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == it.id);
+                        Gdiplus::GraphicsPath cp;
+                        addRoundedRect(cp, ax, ay, itemW, kThumb, 8.0f);
+                        Gdiplus::SolidBrush cBg(isActivePrev
+                            ? Gdiplus::Color(48, acR, acG, acB)
+                            : Gdiplus::Color(isLight ? 24 : 32, acR, acG, acB));
+                        Gdiplus::Pen cPen(isActivePrev
+                            ? Gdiplus::Color(220, acR, acG, acB)
+                            : Gdiplus::Color(115, acR, acG, acB), isActivePrev ? 1.45f : 1.0f);
+                        g.FillPath(&cBg, &cp);
+                        g.DrawPath(&cPen, &cp);
+
+                        // Document icon representing extracted Markdown/LaTeX text (NO image!)
+                        LineIcons::draw(g, LineIcons::IconKind::FileText, ax + 10.0f, ay + 13.0f, 16.0f,
+                            Gdiplus::Color(245, acR, acG, acB), 1.45f);
+                    } else if (it.state == AttachedItem::State::Processing) {
+                        Gdiplus::GraphicsPath cp;
+                        addRoundedRect(cp, ax, ay, itemW, kThumb, 8.0f);
+                        Gdiplus::SolidBrush cBg(Gdiplus::Color(24, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen cPen(Gdiplus::Color(75, acR, acG, acB), 1.0f);
+                        g.FillPath(&cBg, &cp);
+                        g.DrawPath(&cPen, &cp);
+
+                        // Animated spinner arc
+                        Gdiplus::Pen trackP(Gdiplus::Color(42, acR, acG, acB), 2.1f);
+                        Gdiplus::Pen arcP(Gdiplus::Color(240, acR, acG, acB), 2.1f);
+                        arcP.SetStartCap(Gdiplus::LineCapRound);
+                        arcP.SetEndCap(Gdiplus::LineCapRound);
+                        g.DrawEllipse(&trackP, ax + 11.0f, ay + 12.0f, 18.0f, 18.0f);
+                        g.DrawArc(&arcP, ax + 11.0f, ay + 12.0f, 18.0f, 18.0f, ocr_spinner_angle_, 105.0f);
+                    } else {
+                        // RawImage or Failed OCR fallback thumbnail
+                        QpMarkdown::drawRoundedImage(g, it.image_path, ax, ay, kThumb, kThumb, 7.0f, true, 96, 96);
+                        Gdiplus::GraphicsPath tp;
+                        addRoundedRect(tp, ax, ay, kThumb, kThumb, 7.0f);
+                        Gdiplus::Pen brd = (it.state == AttachedItem::State::Failed)
+                            ? Gdiplus::Pen(Gdiplus::Color(210, 245, 158, 11), 1.35f)
+                            : Gdiplus::Pen(Gdiplus::Color(80, acR, acG, acB), 1.0f);
+                        g.DrawPath(&brd, &tp);
+                    }
+
+                    float bx = ax + itemW - 13.0f;
                     float by = ay - 2.0f;
                     g.FillEllipse(&xBg, bx, by, 15.0f, 15.0f);
                     g.DrawLine(&xPen, bx + 4.5f, by + 4.5f, bx + 10.5f, by + 10.5f);
                     g.DrawLine(&xPen, bx + 10.5f, by + 4.5f, bx + 4.5f, by + 10.5f);
                     attach_close_rcs_.push_back({ (LONG)(bx - 2), (LONG)(by - 2), (LONG)(bx + 17), (LONG)(by + 17) });
 
-                    ax += kThumb + kGap;
+                    ax += itemW + kGap;
                 }
 
-                if ((int)attached_ai_images_.size() < MAX_AI_IMAGES) {
+                if (showAdd) {
                     Gdiplus::GraphicsPath addP;
                     addRoundedRect(addP, ax, ay, kThumb, kThumb, 7.0f);
                     Gdiplus::SolidBrush addBg(Gdiplus::Color(16, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
@@ -3562,7 +4035,7 @@ private:
                     answer_scroll_track = { (LONG)(trackX - 8.0f), (LONG)trackY, (LONG)(trackX + 10.0f), (LONG)(trackY + trackH) };
 
                     float thumbH = std::max(28.0f, trackH * (trackH / answer_content_h));
-                    float ratio = std::clamp(answer_scroll / answer_max_scroll, 0.0f, 1.0f);
+                    float ratio = std::clamp((isPrev ? ocr_preview_scroll_ : answer_scroll) / answer_max_scroll, 0.0f, 1.0f);
                     float thumbY = trackY + ratio * (trackH - thumbH);
 
                     int thumbAlpha = (config->chat_scrollbar_style == 1 && !dragging_scrollbar) ? 55 : (dragging_scrollbar ? 220 : 120);
@@ -3755,10 +4228,12 @@ private:
                         if (config->show_placeholder) {
                             const wchar_t* ph = !quoted_ref_text_.empty()
                                 ? L"Reply to quoted excerpt..."
-                                : (!attached_ai_images_.empty()
-                                    ? L"Ask about image(s) or press Enter..."
+                                : (!attachments_.empty()
+                                    ? (hasProcessingAttachment() ? L"Extracting text with Texify..."
+                                        : (nonExtractedImagePaths().empty() ? L"Add instructions for extracted text or press Enter..."
+                                                                           : L"Ask about image(s) or press Enter..."))
                                     : (isAns ? L"Ask a follow-up..."
-                                             : (activeModelSupportsVision() ? L"Ask AI anything... (Up for history, Ctrl+V image)" : L"Ask AI anything... (Up for history)")));
+                                             : (canAttachImages() ? L"Ask AI anything... (Up history, Ctrl+V image, Ctrl+P preview)" : L"Ask AI anything... (Up for history)")));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -3773,12 +4248,57 @@ private:
                 }
             }
 
-            // Attachment count badge on the right of the attachment strip
+            // Preview Header Bar ClearType labels
+            if (isPrev) {
+                float pBarX = (float)(pad + 10);
+                float pTitleW = std::max(80.0f, (float)ocr_preview_copy_rc_.left - pBarX - 10.0f);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, fgCol,
+                    query_preview_mode_ ? L"Query Preview (Markdown & Math)" : L"Extracted Text Preview",
+                    pBarX, prevHdrTop + 2.0f, pTitleW, 22.0f, 0, true, true);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, ocr_preview_copied_ ? config->accent_color : fgCol,
+                    ocr_preview_copied_ ? L"Copied" : L"Copy",
+                    (float)ocr_preview_copy_rc_.left, (float)ocr_preview_copy_rc_.top,
+                    (float)(ocr_preview_copy_rc_.right - ocr_preview_copy_rc_.left), 22.0f, 1, true, false);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, L"Close",
+                    (float)ocr_preview_close_rc_.left, (float)ocr_preview_close_rc_.top,
+                    (float)(ocr_preview_close_rc_.right - ocr_preview_close_rc_.left), 22.0f, 1, true, false);
+            }
+
+            // Attachment chips ClearType text (Processing / Extracted-Text snippet) + right badge
             if (aBarH > 0) {
                 float ay = isInputAtBottom() ? (float)(hdrTopY - aBarH + 4) : (float)(tBarH + hdrH + 4);
-                std::wstring badgeTxt = std::to_wstring(attached_ai_images_.size()) + L"/" + std::to_wstring(MAX_AI_IMAGES) + L" images";
+                int extCnt = 0, rawCnt = 0, procCnt = 0;
+                for (size_t i = 0; i < attachments_.size() && i < attach_item_rcs_.size(); ++i) {
+                    const auto& it = attachments_[i];
+                    const RECT& rc = attach_item_rcs_[i];
+                    if (it.state == AttachedItem::State::ExtractedText) {
+                        extCnt++;
+                        float tx = (float)rc.left + 32.0f;
+                        float tw = std::max(40.0f, (float)(rc.right - rc.left) - 48.0f);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol, makeChipSnippet(it.extracted_text, 48),
+                            tx, (float)rc.top + 5.0f, tw, 17.0f, 0, false, true);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, config->accent_color,
+                            (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == it.id)
+                                ? L"PREVIEWING" : L"CLICK TO PREVIEW",
+                            tx, (float)rc.top + 23.0f, tw, 14.0f, 0, false, true);
+                    } else if (it.state == AttachedItem::State::Processing) {
+                        procCnt++;
+                        float tx = (float)rc.left + 36.0f;
+                        float tw = std::max(40.0f, (float)(rc.right - rc.left) - 52.0f);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol, L"Extracting...",
+                            tx, (float)rc.top + 5.0f, tw, 17.0f, 0, false, true);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, mutCol, L"TEXIFY OCR",
+                            tx, (float)rc.top + 23.0f, tw, 14.0f, 0, false, true);
+                    } else {
+                        rawCnt++;
+                    }
+                }
+                std::wstring badgeTxt;
+                if (procCnt > 0) badgeTxt = L"OCR...";
+                else if (rawCnt == 0 && extCnt > 0) badgeTxt = std::to_wstring(extCnt) + L"/" + std::to_wstring(MAX_AI_IMAGES) + L" text";
+                else badgeTxt = std::to_wstring(attachments_.size()) + L"/" + std::to_wstring(MAX_AI_IMAGES) + L" img";
                 drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, mutCol, badgeTxt,
-                    (float)(w - pad - 96), ay, 88.0f, 42.0f, 2, true, false);
+                    (float)(w - pad - 76), ay, 68.0f, 42.0f, 2, true, false);
             }
 
             // Quote bar text
@@ -3900,7 +4420,7 @@ private:
         // ==================== PASS D: FLOATING "COPY | REPLY" PILL & OUTER BORDER ====================
         float_bar_visible_ = false;
         float pillX = 0.0f, pillY = 0.0f, pillW = 132.0f, pillH = 28.0f;
-        if (hasChatSelection() && !selecting_chat_ && !menu_open) {
+        if (!isPrev && hasChatSelection() && !selecting_chat_ && !menu_open) {
             RECT selRel{};
             if (md_layout.getSelectionViewportRect(chat_sel_anchor_, chat_sel_pos_, answer_scroll, selRel)) {
                 float centerX = (float)chatClipRc.left + (float)(selRel.left + selRel.right) * 0.5f;
@@ -4084,9 +4604,14 @@ private:
         int trackH = answer_scroll_track.bottom - answer_scroll_track.top;
         if (trackH <= 1 || answer_max_scroll <= 0.0f) return;
         float ratio = std::clamp((float)(ptY - answer_scroll_track.top) / (float)trackH, 0.0f, 1.0f);
-        target_scroll = ratio * answer_max_scroll;
-        answer_scroll = target_scroll;
-        user_scrolled_chat_ = (target_scroll < answer_max_scroll - 20.0f);
+        if (ocr_preview_open_) {
+            ocr_preview_target_scroll_ = ratio * answer_max_scroll;
+            ocr_preview_scroll_ = ocr_preview_target_scroll_;
+        } else {
+            target_scroll = ratio * answer_max_scroll;
+            answer_scroll = target_scroll;
+            user_scrolled_chat_ = (target_scroll < answer_max_scroll - 20.0f);
+        }
         presentLayered();
     }
 
@@ -4161,15 +4686,21 @@ private:
             }
             return 0;
 
+        case WM_TEXIFY_OCR_DONE:
+            self->processOcrDoneQueue();
+            return 0;
+
         case WM_ANSWER_READY:
             self->answer_paint_queued_.store(false, std::memory_order_release);
             if (self->is_visible) {
                 self->ai_history_open_ = false;
-                if (!self->selecting_chat_ && !self->hasChatSelection()) {
-                    self->clearChatSelection();
+                if (!self->ocr_preview_open_) {
+                    if (!self->selecting_chat_ && !self->hasChatSelection()) {
+                        self->clearChatSelection();
+                    }
+                    self->recalcTargetHeight();
+                    self->presentLayered();
                 }
-                self->recalcTargetHeight();
-                self->presentLayered();
             } else if (self->preserved_chat_) {
                 self->clearChatSelection();
                 self->md_layout.invalidate();
@@ -4181,7 +4712,7 @@ private:
             return 0;
 
         case WM_ICON_READY:
-            if (self->is_visible && !self->isAnswerOpen()) {
+            if (self->is_visible && !self->isViewportOpen()) {
                 self->presentLayered();
             }
             return 0;
@@ -4209,17 +4740,27 @@ private:
                     }
                 }
             }
-            if (self->isAnswerOpen()) {
+            if (self->isViewportOpen()) {
                 if (self->answer_max_scroll > 0.0f) {
                     float step = self->computeMouseWheelStep(delta);
                     if (step != 0.0f) {
-                        self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
-                        self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
-                        if (!self->config->animations || !self->config->anim_scroll) {
-                            self->answer_scroll = self->target_scroll;
-                            self->presentLayered();
+                        if (self->ocr_preview_open_) {
+                            self->ocr_preview_target_scroll_ = std::clamp(self->ocr_preview_target_scroll_ + step, 0.0f, self->answer_max_scroll);
+                            if (!self->config->animations || !self->config->anim_scroll) {
+                                self->ocr_preview_scroll_ = self->ocr_preview_target_scroll_;
+                                self->presentLayered();
+                            } else {
+                                self->ensureAnimTimer();
+                            }
                         } else {
-                            self->ensureAnimTimer();
+                            self->target_scroll = std::clamp(self->target_scroll + step, 0.0f, self->answer_max_scroll);
+                            self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
+                            if (!self->config->animations || !self->config->anim_scroll) {
+                                self->answer_scroll = self->target_scroll;
+                                self->presentLayered();
+                            } else {
+                                self->ensureAnimTimer();
+                            }
                         }
                     }
                 }
@@ -4239,6 +4780,8 @@ private:
             return 1;
 
         case WM_DESTROY:
+            if (self->win_alive_) self->win_alive_->store(false, std::memory_order_relaxed);
+            self->clearAttachments(true);
             self->stopAnimTimer();
             self->cancelPendingQuery();
             KillTimer(h, TIMER_CARET);
@@ -4286,7 +4829,26 @@ private:
                     changed = true;
                 }
 
-                if (std::abs(self->answer_scroll - self->target_scroll) > 0.4f) {
+                if (self->hasProcessingAttachment()) {
+                    self->ocr_spinner_angle_ = std::fmod(self->ocr_spinner_angle_ + 16.0f, 360.0f);
+                    changed = true;
+                    stillActive = true;
+                }
+
+                if (self->ocr_preview_open_) {
+                    if (std::abs(self->ocr_preview_scroll_ - self->ocr_preview_target_scroll_) > 0.4f) {
+                        if (self->config->animations && self->config->anim_scroll) {
+                            self->ocr_preview_scroll_ += (self->ocr_preview_target_scroll_ - self->ocr_preview_scroll_) * self->animLerpFactor(0.36f);
+                            stillActive = true;
+                        } else {
+                            self->ocr_preview_scroll_ = self->ocr_preview_target_scroll_;
+                        }
+                        changed = true;
+                    } else if (self->ocr_preview_scroll_ != self->ocr_preview_target_scroll_) {
+                        self->ocr_preview_scroll_ = self->ocr_preview_target_scroll_;
+                        changed = true;
+                    }
+                } else if (std::abs(self->answer_scroll - self->target_scroll) > 0.4f) {
                     if (self->config->animations && self->config->anim_scroll) {
                         self->answer_scroll += (self->target_scroll - self->answer_scroll) * self->animLerpFactor(0.36f);
                         stillActive = true;
@@ -4299,7 +4861,7 @@ private:
                     changed = true;
                 }
 
-                if (self->sel_pill_init && !self->results.empty() && !self->isAnswerOpen()) {
+                if (self->sel_pill_init && !self->results.empty() && !self->isViewportOpen()) {
                     int idx = std::clamp(self->selected_idx, 0, (int)self->results.size() - 1);
                     int hdrTop = 0; float dY = 0.0f;
                     std::vector<float> rYs;
@@ -4375,6 +4937,10 @@ private:
                 self->pickImagesForAi();
                 return 0;
             }
+            if (ctrl && wp == 'P' && (self->isChatMode() || self->isWebBangChip())) {
+                self->toggleQueryPreview();
+                return 0;
+            }
             if (ctrl && wp == 'M' && self->isChatMode()) {
                 self->openAiModelPickerMenu();
                 return 0;
@@ -4403,15 +4969,19 @@ private:
             }
 
             if (wp == VK_ESCAPE) {
-                if (self->hasChatSelection()) {
+                if (self->ocr_preview_open_) {
+                    self->closeOcrPreview();
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                } else if (self->hasChatSelection()) {
                     self->clearChatSelection();
                     self->presentLayered();
                 } else if (!self->quoted_ref_text_.empty()) {
                     self->quoted_ref_text_.clear();
                     self->recalcTargetHeight();
                     self->presentLayered();
-                } else if (!self->attached_ai_images_.empty()) {
-                    self->attached_ai_images_.clear();
+                } else if (!self->attachments_.empty()) {
+                    self->clearAttachments(true);
                     self->recalcTargetHeight();
                     self->updateQuery();
                 } else if (self->isChatMode() && !ansOpen && self->ai_history_open_) {
@@ -4447,7 +5017,7 @@ private:
                 return 0;
             }
             if (ctrl && shift && wp == 'C') {
-                if (ansOpen && !self->md_layout.latest_code_block.empty()) {
+                if (self->isViewportOpen() && !self->md_layout.latest_code_block.empty()) {
                     self->copied_code_snippet = self->md_layout.latest_code_block;
                     self->chat_cache.invalidate();
                     ShellUtils::copyTextToClipboard(h, self->copied_code_snippet);
@@ -4459,14 +5029,23 @@ private:
                 if (self->hasSelection()) {
                     size_t a = self->selStart(), b = self->selEnd();
                     ShellUtils::copyTextToClipboard(h, self->input_text.substr(a, b - a));
-                } else if (ansOpen && self->hasChatSelection()) {
+                } else if (self->isViewportOpen() && self->hasChatSelection()) {
                     std::wstring selTxt = self->md_layout.getSelectedText(self->chat_sel_anchor_, self->chat_sel_pos_);
                     if (!selTxt.empty()) {
                         ShellUtils::copyTextToClipboard(h, selTxt);
-                        {
+                        if (self->ocr_preview_open_) {
+                            self->ocr_preview_copied_ = true;
+                        } else {
                             std::lock_guard<std::mutex> lock(self->answer_mtx);
                             if (self->config->chat_show_model) self->answer_title = L"Copied selection";
                         }
+                        self->presentLayered();
+                    }
+                } else if (self->ocr_preview_open_) {
+                    std::wstring pTxt = self->activePreviewMarkdown();
+                    if (!pTxt.empty()) {
+                        ShellUtils::copyTextToClipboard(h, pTxt);
+                        self->ocr_preview_copied_ = true;
                         self->presentLayered();
                     }
                 } else if (ansOpen) {
@@ -4522,6 +5101,12 @@ private:
             }
 
             if (wp == VK_LEFT) {
+                if (alt && self->ocr_preview_open_) {
+                    self->closeOcrPreview();
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                    return 0;
+                }
                 if (alt && self->isChatMode() && ansOpen) {
                     self->returnToRecentChats();
                     return 0;
@@ -4585,20 +5170,30 @@ private:
 
             if (wp == VK_DOWN || wp == VK_NEXT || wp == VK_UP || wp == VK_PRIOR) {
                 bool isDown = (wp == VK_DOWN || wp == VK_NEXT);
-                if (ansOpen) {
+                if (self->isViewportOpen()) {
                     float baseFontPx = std::max(12.0f, static_cast<float>(self->config->font_size) - 2.0f);
                     float lineH = baseFontPx * QpMarkdown::spacingFactor(self->config->chat_line_spacing);
                     float viewH = static_cast<float>(self->last_chat_clip_rc.bottom - self->last_chat_clip_rc.top);
                     float mag = (wp == VK_NEXT || wp == VK_PRIOR)
                         ? std::max(lineH * 4.0f, viewH - lineH)
                         : (lineH * 2.0f);
-                    self->target_scroll = std::clamp(self->target_scroll + (isDown ? mag : -mag), 0.0f, self->answer_max_scroll);
-                    self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
-                    if (!self->config->animations || !self->config->anim_scroll) {
-                        self->answer_scroll = self->target_scroll;
-                        self->presentLayered();
+                    if (self->ocr_preview_open_) {
+                        self->ocr_preview_target_scroll_ = std::clamp(self->ocr_preview_target_scroll_ + (isDown ? mag : -mag), 0.0f, self->answer_max_scroll);
+                        if (!self->config->animations || !self->config->anim_scroll) {
+                            self->ocr_preview_scroll_ = self->ocr_preview_target_scroll_;
+                            self->presentLayered();
+                        } else {
+                            self->ensureAnimTimer();
+                        }
                     } else {
-                        self->ensureAnimTimer();
+                        self->target_scroll = std::clamp(self->target_scroll + (isDown ? mag : -mag), 0.0f, self->answer_max_scroll);
+                        self->user_scrolled_chat_ = (self->target_scroll < self->answer_max_scroll - 20.0f);
+                        if (!self->config->animations || !self->config->anim_scroll) {
+                            self->answer_scroll = self->target_scroll;
+                            self->presentLayered();
+                        } else {
+                            self->ensureAnimTimer();
+                        }
                     }
                 } else {
                     // In empty Groq AI chat: history ONLY appears when pressing Up Arrow!
@@ -4695,8 +5290,8 @@ private:
                     self->quoted_ref_text_.clear();
                     self->recalcTargetHeight();
                     self->presentLayered();
-                } else if (!self->attached_ai_images_.empty()) {
-                    self->attached_ai_images_.pop_back();
+                } else if (!self->attachments_.empty()) {
+                    self->removeAttachmentAt(self->attachments_.size() - 1);
                     self->recalcTargetHeight();
                     self->updateQuery();
                 } else if (self->role_ == WindowRole::Ai) {
@@ -4710,6 +5305,7 @@ private:
                     self->active_chip.reset();
                     self->direct_chip_mode_ = false;
                     self->preserved_chat_ = false;
+                    self->closeOcrPreview();
                     self->copied_code_snippet.clear();
                     self->clearChatSelection();
                     self->md_layout.invalidate();
@@ -4807,22 +5403,60 @@ private:
                 return 0;
             }
 
-            // Attachment strip clicks (remove single image or '+' add more)
-            for (size_t i = 0; i < self->attach_close_rcs_.size() && i < self->attached_ai_images_.size(); ++i) {
+            // Preview Header Bar clicks (Copy / Close)
+            if (self->ocr_preview_open_) {
+                if (PtInRect(&self->ocr_preview_close_rc_, pt)) {
+                    self->closeOcrPreview();
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                    return 0;
+                }
+                if (PtInRect(&self->ocr_preview_copy_rc_, pt)) {
+                    std::wstring pTxt = self->activePreviewMarkdown();
+                    if (!pTxt.empty()) {
+                        ShellUtils::copyTextToClipboard(h, pTxt);
+                        self->ocr_preview_copied_ = true;
+                        self->presentLayered();
+                    }
+                    return 0;
+                }
+            }
+
+            // Attachment strip clicks: 'x' cancels/removes; clicking an ExtractedText chip opens full Markdown preview!
+            for (size_t i = 0; i < self->attach_close_rcs_.size() && i < self->attachments_.size(); ++i) {
                 if (PtInRect(&self->attach_close_rcs_[i], pt)) {
-                    self->attached_ai_images_.erase(self->attached_ai_images_.begin() + static_cast<ptrdiff_t>(i));
+                    self->removeAttachmentAt(i);
                     self->recalcTargetHeight();
                     self->updateQuery();
                     return 0;
                 }
             }
-            if (!self->attached_ai_images_.empty() && PtInRect(&self->attach_add_rc_, pt)) {
+            for (size_t i = 0; i < self->attach_item_rcs_.size() && i < self->attachments_.size(); ++i) {
+                if (PtInRect(&self->attach_item_rcs_[i], pt)) {
+                    if (self->attachments_[i].state == AttachedItem::State::ExtractedText) {
+                        self->openExtractedPreview(self->attachments_[i].id);
+                        return 0;
+                    }
+                }
+            }
+            if (!self->attachments_.empty() && PtInRect(&self->attach_add_rc_, pt)) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && self->query_preview_btn_rc_.right > self->query_preview_btn_rc_.left &&
+                PtInRect(&self->query_preview_btn_rc_, pt)) {
+                self->toggleQueryPreview();
                 return 0;
             }
             if (self->isChatMode() && !self->isHeaderHidden() && self->ai_back_btn_rc_.right > self->ai_back_btn_rc_.left &&
                 PtInRect(&self->ai_back_btn_rc_, pt)) {
-                self->returnToRecentChats();
+                if (self->ocr_preview_open_) {
+                    self->closeOcrPreview();
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                } else {
+                    self->returnToRecentChats();
+                }
                 return 0;
             }
             if (self->isChatMode() && !self->isHeaderHidden() && PtInRect(&self->action_btn_rc_, pt)) {
@@ -4907,9 +5541,9 @@ private:
                 return 0;
             }
 
-            if (self->isAnswerOpen() && PtInRect(&self->last_chat_clip_rc, pt)) {
+            if (self->isViewportOpen() && PtInRect(&self->last_chat_clip_rc, pt)) {
                 float docX = (float)(pt.x - self->last_chat_clip_rc.left);
-                float docY = (float)(pt.y - self->last_chat_clip_rc.top) + self->answer_scroll;
+                float docY = (float)(pt.y - self->last_chat_clip_rc.top) + (self->ocr_preview_open_ ? self->ocr_preview_scroll_ : self->answer_scroll);
                 size_t charIdx = self->md_layout.hitTestChar(docX, docY);
 
                 DWORD nowMs = GetTickCount();
@@ -5034,7 +5668,7 @@ private:
             }
             if (self->selecting_chat_) {
                 float docX = (float)(pt.x - self->last_chat_clip_rc.left);
-                float docY = (float)(pt.y - self->last_chat_clip_rc.top) + self->answer_scroll;
+                float docY = (float)(pt.y - self->last_chat_clip_rc.top) + (self->ocr_preview_open_ ? self->ocr_preview_scroll_ : self->answer_scroll);
                 size_t newPos = self->md_layout.hitTestChar(docX, docY);
                 if (newPos != self->chat_sel_pos_) {
                     self->chat_sel_pos_ = newPos;

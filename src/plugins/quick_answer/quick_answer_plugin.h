@@ -1448,7 +1448,7 @@ class QuickAnswerPlugin : public IPlugin {
                 if (TexifyOcr::runOcrBatchSync(ocrImgs, extractedOcrText, ocrErr, cancelFlag.get()) &&
                     !extractedOcrText.empty()) {
                     hasImages = false;
-                    // Push extracted text with the user's query instead of raw image bytes (works on ALL fast text models!)
+                    // Replace image with extracted text in BOTH the API request AND the visible USER query turn!
                     if (!apiSnapshot.empty() && apiSnapshot.back().is_user) {
                         std::vector<std::wstring> dummyI;
                         std::wstring uQuote, uQuest;
@@ -1466,6 +1466,29 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                         apiSnapshot.back().text = merged;
                         apiSnapshot.back().images.clear();
+
+                        if (!snapshot.empty() && snapshot.back().is_user) {
+                            snapshot.back().text = merged;
+                            snapshot.back().images.clear();
+                        }
+                        std::wstring oldStored = storedText;
+                        storedText = merged;
+                        savedImages.clear();
+
+                        {
+                            std::lock_guard<std::mutex> lock(session_mtx_);
+                            auto jit = active_jobs_.find(chatId);
+                            if (jit != active_jobs_.end() && jit->second.req_id == myReqId &&
+                                !jit->second.base_turns.empty() && jit->second.base_turns.back().is_user) {
+                                jit->second.base_turns.back().text = merged;
+                                jit->second.base_turns.back().images.clear();
+                            }
+                            if (active_chat_id_ == chatId && !turns_.empty() && turns_.back().is_user &&
+                                turns_.back().text == oldStored) {
+                                turns_.back().text = merged;
+                                turns_.back().images.clear();
+                            }
+                        }
                     }
                     // Strip older turn images too so text-only models are never blocked
                     for (auto& trn : apiSnapshot) trn.images.clear();

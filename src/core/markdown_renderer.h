@@ -2092,18 +2092,18 @@ namespace QpMarkdown {
                             float pillTop = y;
                             size_t bIdx = boxes.size();
                             boxes.push_back({ LayoutBox::Kind::UserPill, 0.0f, pillTop, width, 0.0f, 9.0f, L"", L"" });
-                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 24.0f), pillTop + 7.0f, baseFontPx, lineH, true);
+                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 24.0f), pillTop + 7.0f, baseFontPx, lineH, false);
                             boxes[bIdx].h = (endY + 5.0f) - pillTop;
                             y = pillTop + boxes[bIdx].h + 4.0f;
                         } else if (chatStyle == 1) {
                             // Hairline
-                            float endY = layoutMarkdownBlock(hdc, t.body, 4.0f, (std::max)(60.0f, width - 8.0f), y, baseFontPx, lineH, true);
+                            float endY = layoutMarkdownBlock(hdc, t.body, 4.0f, (std::max)(60.0f, width - 8.0f), y, baseFontPx, lineH, false);
                             boxes.push_back({ LayoutBox::Kind::UserHairline, 4.0f, endY + 4.0f, width - 8.0f, 1.0f, 0.0f, L"", L"" });
                             y = endY + 10.0f;
                         } else {
                             // Indented with accent bar
                             float barTop = y;
-                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 16.0f), y, baseFontPx, lineH, true);
+                            float endY = layoutMarkdownBlock(hdc, t.body, 12.0f, (std::max)(60.0f, width - 16.0f), y, baseFontPx, lineH, false);
                             boxes.push_back({ LayoutBox::Kind::UserAccentBar, 2.0f, barTop + 2.0f, 3.0f, (std::max)(14.0f, endY - barTop - 4.0f), 1.5f, L"", L"" });
                             y = endY + 4.0f;
                         }
