@@ -6,6 +6,10 @@
 #include <functional>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <memory>
+#include <thread>
 #include <algorithm>
 #include <iterator>
 #include <cwctype>
@@ -324,7 +328,8 @@ namespace HttpUtils {
                                    std::wstring& outErr,
                                    const std::atomic<bool>* cancelFlag = nullptr,
                                    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT,
-                                   bool secure = true) {
+                                   bool secure = true,
+                                   int firstByteTimeoutSec = 0) {
         outErrorBody.clear();
         outStatus = 0;
         outRetryAfterSec = 0;
@@ -362,9 +367,15 @@ namespace HttpUtils {
         DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
         WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
 
-        int recvMs = (std::max)(15, timeoutSec) * 1000;
-        int sendMs = (std::max)(25000, recvMs);
-        WinHttpSetTimeouts(hReq, 15000, 15000, sendMs, recvMs);
+        const int streamRecvMs = (std::max)(15, timeoutSec) * 1000;
+        const bool useFirstByteWatch = (firstByteTimeoutSec > 0);
+        const int firstMs = useFirstByteWatch ? ((std::max)(1, firstByteTimeoutSec) * 1000) : streamRecvMs;
+
+        if (useFirstByteWatch) {
+            WinHttpSetTimeouts(hReq, firstMs, firstMs, (std::max)(firstMs, 4000), firstMs);
+        } else {
+            WinHttpSetTimeouts(hReq, 15000, 15000, (std::max)(25000, streamRecvMs), streamRecvMs);
+        }
 
         // Request identity encoding so Cloudflare (Groq) & GFE (Gemini) flush SSE events immediately without gzip buffering
         std::vector<std::string> streamHeaders = headers;
@@ -380,32 +391,112 @@ namespace HttpUtils {
         }
         applyHeaders(hReq, streamHeaders);
 
+        // Hard wall-clock watchdog for first-byte timeout & instant Stop-button cancellation
+        // (Safely cancels blocked DNS/TLS/Send/Receive calls via thread-safe WinHttpCloseHandle)
+        struct WatchState {
+            std::mutex mtx;
+            std::condition_variable cv;
+            HINTERNET req = nullptr;
+            bool got_first_byte = false;
+            bool finished = false;
+            bool timed_out = false;
+            bool cancelled = false;
+        };
+        auto ws = std::make_shared<WatchState>();
+        ws->req = hReq;
+
+        std::thread watchdog;
+        if (useFirstByteWatch || cancelFlag) {
+            watchdog = std::thread([ws, useFirstByteWatch, firstMs, cancelFlag]() {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(firstMs);
+                std::unique_lock<std::mutex> lk(ws->mtx);
+                while (!ws->finished) {
+                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                        ws->cancelled = true;
+                        HINTERNET toClose = ws->req;
+                        ws->req = nullptr;
+                        lk.unlock();
+                        if (toClose) WinHttpCloseHandle(toClose);
+                        return;
+                    }
+                    if (useFirstByteWatch && !ws->got_first_byte && std::chrono::steady_clock::now() >= deadline) {
+                        ws->timed_out = true;
+                        HINTERNET toClose = ws->req;
+                        ws->req = nullptr;
+                        lk.unlock();
+                        if (toClose) WinHttpCloseHandle(toClose);
+                        return;
+                    }
+                    if (ws->got_first_byte && !cancelFlag) {
+                        return;
+                    }
+                    ws->cv.wait_for(lk, std::chrono::milliseconds(30), [&]() { return ws->finished; });
+                }
+            });
+        }
+
+        auto cleanup = [&]() {
+            HINTERNET toClose = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ws->mtx);
+                ws->finished = true;
+                toClose = ws->req;
+                ws->req = nullptr;
+            }
+            ws->cv.notify_all();
+            if (watchdog.joinable()) watchdog.join();
+            if (toClose) WinHttpCloseHandle(toClose);
+            WinHttpCloseHandle(hConn);
+        };
+
+        auto markFirstByteAndExtendTimeout = [&]() {
+            std::lock_guard<std::mutex> lk(ws->mtx);
+            if (!ws->got_first_byte) {
+                ws->got_first_byte = true;
+                if (useFirstByteWatch && ws->req) {
+                    DWORD extMs = static_cast<DWORD>(streamRecvMs);
+                    WinHttpSetOption(ws->req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &extMs, sizeof(extMs));
+                }
+            }
+        };
+
+        auto finalizeFail = [&](const wchar_t* step, DWORD err) -> bool {
+            cleanup();
+            if (ws->cancelled || isCancelled()) {
+                outErr.clear();
+                return false;
+            }
+            if (ws->timed_out) {
+                outErr = formatWinHttpError(L"FirstResponse", ERROR_WINHTTP_TIMEOUT, host);
+                return false;
+            }
+            outErr = formatWinHttpError(step, err, host);
+            return false;
+        };
+
         LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
         DWORD bodyLen = static_cast<DWORD>(body.size());
 
         if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
-            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError(), host);
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
-            return false;
+            return finalizeFail(L"WinHttpSendRequest", GetLastError());
         }
-        if (isCancelled()) {
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
-            return false;
+        if (isCancelled() || ws->timed_out) {
+            return finalizeFail(L"WinHttpSendRequest", ERROR_WINHTTP_TIMEOUT);
         }
 
         if (!WinHttpReceiveResponse(hReq, nullptr)) {
-            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError(), host);
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
-            return false;
+            return finalizeFail(L"WinHttpReceiveResponse", GetLastError());
         }
 
         DWORD statusSize = sizeof(outStatus);
         WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
         outRetryAfterSec = parseRetryAfterSeconds(hReq);
+
+        // Non-200 HTTP errors already arrived: mark first byte so we can read the error JSON body cleanly
+        if (outStatus != 200) {
+            markFirstByteAndExtendTimeout();
+        }
 
         char buf[8192];
         bool receivedAny = false;
@@ -414,10 +505,7 @@ namespace HttpUtils {
             if (!WinHttpQueryDataAvailable(hReq, &avail)) {
                 DWORD e = GetLastError();
                 if (!receivedAny && outStatus == 200) {
-                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e, host);
-                    WinHttpCloseHandle(hReq);
-                    WinHttpCloseHandle(hConn);
-                    return false;
+                    return finalizeFail(L"WinHttpQueryDataAvailable", e);
                 }
                 break;
             }
@@ -428,15 +516,16 @@ namespace HttpUtils {
             if (!WinHttpReadData(hReq, buf, toRead, &read)) {
                 DWORD e = GetLastError();
                 if (!receivedAny && outStatus == 200) {
-                    outErr = formatWinHttpError(L"WinHttpReadData", e, host);
-                    WinHttpCloseHandle(hReq);
-                    WinHttpCloseHandle(hConn);
-                    return false;
+                    return finalizeFail(L"WinHttpReadData", e);
                 }
                 break;
             }
             if (read == 0) break;
-            receivedAny = true;
+
+            if (!receivedAny) {
+                receivedAny = true;
+                markFirstByteAndExtendTimeout();
+            }
 
             if (outStatus != 200) {
                 if (outErrorBody.size() < 65536) {
@@ -447,9 +536,8 @@ namespace HttpUtils {
             }
         }
 
-        WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        return !isCancelled();
+        cleanup();
+        return !isCancelled() && !ws->cancelled && !(ws->timed_out && !receivedAny);
     }
 
 } // namespace HttpUtils

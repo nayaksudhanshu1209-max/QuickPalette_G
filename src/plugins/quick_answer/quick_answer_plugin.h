@@ -1130,6 +1130,36 @@ class QuickAnswerPlugin : public IPlugin {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
         if (!ctx_->config->hasAnyAiKey()) {
+            std::wstring trig = AppConfig::trim(ctx_->config->ai_fallback_bang);
+            if (!trig.empty()) {
+                std::wstring urlTmpl;
+                if (const BangDef* b = ctx_->config->findBangByTrigger(trig)) urlTmpl = b->url_template;
+                else if (AiModels::lowerCopy(trig) == L"ai") urlTmpl = L"https://www.google.com/search?q={q}&udm=50";
+                if (!urlTmpl.empty()) {
+                    std::vector<std::wstring> imgs;
+                    std::wstring qQuote, qText;
+                    parseIncomingPayload(rawPayload, imgs, qQuote, qText);
+                    for (const auto& ip : imgs) {
+                        if (ShellUtils::isRealFilePath(ip)) {
+                            ShellUtils::copyImageFileToClipboard(ctx_->main_hwnd, ip);
+                            break;
+                        }
+                    }
+                    std::wstring prompt = qQuote.empty() ? qText : (qQuote + (qText.empty() ? L"" : (L" — " + qText)));
+                    prompt = AppConfig::trim(prompt);
+                    if (prompt.empty()) prompt = L"Analyze this image";
+                    if (prompt.size() > 1800) prompt.resize(1800);
+                    std::wstring url = urlTmpl;
+                    std::wstring encoded = ShellUtils::urlEncode(prompt);
+                    size_t pos = url.find(L"{q}");
+                    if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                    else url += encoded;
+                    if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    if (ctx_->hide_palette) ctx_->hide_palette();
+                    return;
+                }
+            }
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
                 L"No AI API key saved yet. Open Settings (gear icon or Ctrl+,) -> AI Providers -> add a key for Groq, NVIDIA NIM, or Google Gemini and click Save & Apply.");
@@ -1272,6 +1302,77 @@ class QuickAnswerPlugin : public IPlugin {
                 }
             };
 
+            auto tryOpenFallbackBang = [&]() -> bool {
+                std::wstring trig = AppConfig::trim(cfgSnapshot.ai_fallback_bang);
+                if (trig.empty()) return false;
+
+                std::wstring urlTmpl;
+                if (const BangDef* b = cfgSnapshot.findBangByTrigger(trig)) {
+                    urlTmpl = b->url_template;
+                } else if (AiModels::lowerCopy(trig) == L"ai") {
+                    urlTmpl = L"https://www.google.com/search?q={q}&udm=50";
+                }
+                if (urlTmpl.empty()) return false;
+
+                std::vector<std::wstring> dummyImgs;
+                std::wstring qQuote, qText;
+                parseIncomingPayload(storedText, dummyImgs, qQuote, qText);
+                std::wstring searchPrompt = qText;
+                if (!qQuote.empty()) {
+                    searchPrompt = qQuote + (searchPrompt.empty() ? L"" : (L" — " + searchPrompt));
+                }
+                searchPrompt = AppConfig::trim(searchPrompt);
+                if (searchPrompt.empty()) searchPrompt = L"Analyze this image";
+                if (searchPrompt.size() > 1800) searchPrompt.resize(1800);
+
+                // Option 1: If image(s) attached, copy the image to Windows clipboard so user can press Ctrl+V in Google AI Mode
+                const std::vector<std::wstring>& imgsToUse = !savedImages.empty() ? savedImages : rawImages;
+                for (const auto& ip : imgsToUse) {
+                    if (ShellUtils::isRealFilePath(ip)) {
+                        ShellUtils::copyImageFileToClipboard(ctx_ ? ctx_->main_hwnd : nullptr, ip);
+                        break;
+                    }
+                }
+
+                std::wstring url = urlTmpl;
+                std::wstring encoded = ShellUtils::urlEncode(searchPrompt);
+                size_t pos = url.find(L"{q}");
+                if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+                else url += encoded;
+                if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+
+                // Clean up active job and unanswered user turn so chat history stays tidy
+                bool removeEmptySession = false;
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    auto jit = active_jobs_.find(chatId);
+                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
+                        active_jobs_.erase(jit);
+                    }
+                    if (active_chat_id_ == chatId) {
+                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
+                            turns_.pop_back();
+                        }
+                        removeEmptySession = turns_.empty();
+                    }
+                }
+                if (removeEmptySession && snapshot.size() <= 1) {
+                    std::lock_guard<std::mutex> lock(history_mtx_);
+                    saved_sessions_.erase(
+                        std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
+                            [chatId](const SavedSession& s) { return s.id == chatId; }),
+                        saved_sessions_.end()
+                    );
+                    saveSessionsLocked();
+                }
+
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (ctx_ && ctx_->hide_palette) {
+                    ctx_->hide_palette();
+                }
+                return true;
+            };
+
             // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px to stay well under Groq/Gemini/NIM limits)
             std::vector<std::wstring> savedImages;
             if (retryExistingLastTurn) {
@@ -1332,7 +1433,14 @@ class QuickAnswerPlugin : public IPlugin {
             if (isCancelled()) return;
 
             std::vector<ModelTarget> candidates = buildCandidateTargets(cfgSnapshot, hasImages);
+            const size_t maxModelsToTry = autoFailover
+                ? static_cast<size_t>(std::clamp(cfgSnapshot.ai_max_failover_models, 2, 6))
+                : 1u;
+            if (candidates.size() > maxModelsToTry) {
+                candidates.resize(maxModelsToTry);
+            }
             if (candidates.empty()) {
+                if (tryOpenFallbackBang()) return;
                 if (hasImages) {
                     showError(L"Vision Model Disabled", L"Enable a Vision model (Groq qwen3.8-27b, Gemini, or NVIDIA Nemotron Super VL) in Settings -> AI Providers.");
                 } else {
@@ -1459,14 +1567,15 @@ class QuickAnswerPlugin : public IPlugin {
                     };
 
                     const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
-                    const int readTimeoutSec = hasBackups
-                        ? ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 55 : 35)
-                        : ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 105 : 70);
+                    const int firstByteTimeoutSec = hasImages
+                        ? std::clamp(cfgSnapshot.ai_image_timeout_sec, 2, 20)
+                        : std::clamp(cfgSnapshot.ai_text_timeout_sec, 1, 15);
+                    const int streamTimeoutSec = (hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 55 : 35;
 
                     if (nonStream) {
                         std::string respBody;
                         lastNetOk = HttpUtils::httpsRequest(
-                            L"POST", pi.host, pi.chat_path, headers, body, readTimeoutSec,
+                            L"POST", pi.host, pi.chat_path, headers, body, firstByteTimeoutSec,
                             respBody, lastStatus, lastNetErr
                         );
                         if (lastNetOk && lastStatus == 200) {
@@ -1481,7 +1590,7 @@ class QuickAnswerPlugin : public IPlugin {
                         }
                     } else {
                         lastNetOk = HttpUtils::httpsStreamRequest(
-                            L"POST", pi.host, pi.chat_path, headers, body, readTimeoutSec,
+                            L"POST", pi.host, pi.chat_path, headers, body, streamTimeoutSec,
                             [&](const char* data, size_t len) -> bool {
                                 if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
                                 sseBuf.append(data, len);
@@ -1492,7 +1601,8 @@ class QuickAnswerPlugin : public IPlugin {
                                 }
                                 return true;
                             },
-                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get()
+                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
+                            INTERNET_DEFAULT_HTTPS_PORT, true, firstByteTimeoutSec
                         );
                     }
                     if (isCancelled()) return;
@@ -1573,7 +1683,8 @@ class QuickAnswerPlugin : public IPlugin {
                     // HTTP 429 / 498 / 500 / 502 / 503 / 504 / 404 / 410
                     if (lastNetOk && isFailoverStatus(lastStatus)) {
                         markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
-                        if (hasBackups || lastStatus == 404 || lastStatus == 410) {
+                        if (hasBackups || !AppConfig::trim(cfgSnapshot.ai_fallback_bang).empty() ||
+                            lastStatus == 404 || lastStatus == 410) {
                             break;
                         }
                         if (attempt + 1 < maxTries) {
@@ -1587,18 +1698,12 @@ class QuickAnswerPlugin : public IPlugin {
                         break;
                     }
 
-                    // Network / WinHTTP timeout
+                    // Network / WinHTTP first-response timeout -> switch immediately to next model (or AI Bang fallback)
                     if (!lastNetOk) {
                         if (lastNetErr.find(L"12002") != std::wstring::npos) {
-                            markModelCooldownMs(target.provider, target.model, 20000ULL);
+                            markModelCooldownMs(target.provider, target.model, 15000ULL);
                         }
-                        if (hasBackups) break;
-                        if (attempt + 1 < maxTries) {
-                            useNonStreamFallback = true;
-                            useMinimalRetry = true;
-                            if (!sleepInterruptible(400, cancelFlag)) return;
-                            continue;
-                        }
+                        break;
                     }
                     break;
                 }
@@ -1607,6 +1712,9 @@ class QuickAnswerPlugin : public IPlugin {
             if (isCancelled()) return;
 
             if (!succeeded) {
+                if (tryOpenFallbackBang()) {
+                    return;
+                }
                 const auto& lpi = AiModels::providerInfo(lastTriedProv);
                 if (!lastNetOk) {
                     showError(L"Connection Error", lastNetErr);

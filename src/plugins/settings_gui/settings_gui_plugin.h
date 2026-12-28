@@ -58,6 +58,7 @@ class SettingsGuiPlugin : public IPlugin {
     bool manage_models_view_ = false;
     int ui_prov_tab_ = AI_PROVIDER_GROQ;
     std::vector<std::wstring> manage_model_items_;
+    std::vector<std::wstring> fallback_bang_triggers_;
     std::wstring status_msg_;
     AppConfig draft_;
 
@@ -149,6 +150,12 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_AI_FAILOVER,
         IDC_SHOW_THINK,
         IDC_MODEL_STATUS,
+        IDC_SLD_AI_TEXT_TO,
+        IDC_VAL_AI_TEXT_TO,
+        IDC_SLD_AI_IMG_TO,
+        IDC_VAL_AI_IMG_TO,
+        IDC_AI_FALLBACK_BANG,
+        IDC_AI_MAX_FAILOVER,
         IDC_MGR_SUBTITLE,
         IDC_MGR_CUSTOM_EDIT,
         IDC_MGR_CUSTOM_ADD,
@@ -481,6 +488,59 @@ private:
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
+    void populateFallbackBangCombo(HWND h) {
+        HWND cb = GetDlgItem(h, IDC_AI_FALLBACK_BANG);
+        if (!cb) return;
+
+        // Parse live bangs from Tab 4 edit box if present, else fall back to draft_.bangs
+        std::vector<BangDef> liveBangs;
+        HWND bEdit = GetDlgItem(h, IDC_BANGS);
+        if (bEdit) {
+            std::wstringstream bs(getEditText(bEdit));
+            std::wstring line;
+            while (std::getline(bs, line)) {
+                line = AppConfig::trim(line);
+                size_t eq = line.find(L'=');
+                size_t pipe = line.find(L'|');
+                if (eq != std::wstring::npos && pipe != std::wstring::npos && pipe > eq) {
+                    liveBangs.push_back({
+                        AppConfig::trim(line.substr(0, eq)),
+                        AppConfig::trim(line.substr(eq + 1, pipe - eq - 1)),
+                        AppConfig::trim(line.substr(pipe + 1)),
+                        RGB(59, 130, 246)
+                    });
+                }
+            }
+        }
+        if (liveBangs.empty()) liveBangs = draft_.bangs;
+
+        // Ensure default "ai" (Google AI Mode udm=50) option is always selectable even on older config.ini
+        bool hasAiBang = false;
+        for (const auto& b : liveBangs) {
+            if (AiModels::lowerCopy(AppConfig::trim(b.trigger)) == L"ai") { hasAiBang = true; break; }
+        }
+        if (!hasAiBang) {
+            liveBangs.insert(liveBangs.begin(), { L"ai", L"Google AI", L"https://www.google.com/search?q={q}&udm=50", RGB(66, 133, 244) });
+        }
+
+        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+        fallback_bang_triggers_.clear();
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Off (Show Error)");
+        fallback_bang_triggers_.push_back(L"");
+
+        std::wstring curLow = AiModels::lowerCopy(AppConfig::trim(draft_.ai_fallback_bang));
+        int selIdx = 0;
+        for (const auto& b : liveBangs) {
+            std::wstring trig = AppConfig::trim(b.trigger);
+            if (trig.empty()) continue;
+            std::wstring disp = trig + L" \u2014 " + b.label;
+            int idx = (int)SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)disp.c_str());
+            fallback_bang_triggers_.push_back(trig);
+            if (!curLow.empty() && AiModels::lowerCopy(trig) == curLow) selIdx = idx;
+        }
+        SendMessageW(cb, CB_SETCURSEL, (WPARAM)selIdx, 0);
+    }
+
     void syncAiControls(HWND h) {
         if (!h) return;
         syncing_ai_ui_ = true;
@@ -520,6 +580,7 @@ private:
             }
         }
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
+        populateFallbackBangCombo(h);
         refreshManageModelsList(h, true);
         if (active_tab_ == 2) updateAiSubViewVisibility(h);
         syncing_ai_ui_ = false;
@@ -723,6 +784,10 @@ private:
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
         draft_.icon_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ICONSZ), TBM_GETPOS, 0, 0), 12, 22);
         draft_.chat_max_height_pct = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_CHATH), TBM_GETPOS, 0, 0), 35, 80);
+        if (HWND sTextTo = GetDlgItem(h, IDC_SLD_AI_TEXT_TO))
+            draft_.ai_text_timeout_sec = std::clamp((int)SendMessageW(sTextTo, TBM_GETPOS, 0, 0), 1, 15);
+        if (HWND sImgTo = GetDlgItem(h, IDC_SLD_AI_IMG_TO))
+            draft_.ai_image_timeout_sec = std::clamp((int)SendMessageW(sImgTo, TBM_GETPOS, 0, 0), 2, 20);
 
         draft_.bg_color     = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), draft_.bg_color);
         draft_.accent_color = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_ACCENT)), draft_.accent_color);
@@ -759,6 +824,11 @@ private:
         draft_.chat_style          = std::clamp(getComboIdx(h, IDC_CHAT_STYLE, draft_.chat_style), 0, 2);
         draft_.chat_line_spacing   = std::clamp(getComboIdx(h, IDC_CHAT_SPACING, draft_.chat_line_spacing), 0, 2);
         draft_.chat_scrollbar_style = std::clamp(getComboIdx(h, IDC_CHAT_SCROLLBAR, draft_.chat_scrollbar_style), 0, 2);
+        draft_.ai_max_failover_models = std::clamp(getComboIdx(h, IDC_AI_MAX_FAILOVER, draft_.ai_max_failover_models - 2) + 2, 2, 6);
+        int fbIdx = getComboIdx(h, IDC_AI_FALLBACK_BANG, -1);
+        if (fbIdx >= 0 && fbIdx < (int)fallback_bang_triggers_.size()) {
+            draft_.ai_fallback_bang = fallback_bang_triggers_[fbIdx];
+        }
 
         draft_.launcher_style      = (SendMessageW(GetDlgItem(h, IDC_DOCK_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
         draft_.dock_style          = std::clamp(getComboIdx(h, IDC_DOCK_STYLE, draft_.dock_style), 0, 2);
@@ -776,7 +846,9 @@ private:
         setVal(IDC_VAL_FONTSIZE,  std::to_wstring(draft_.font_size) + L"px");
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
         setVal(IDC_VAL_ICONSZ,    std::to_wstring(draft_.icon_size) + L"px");
-        setVal(IDC_VAL_CHATH,     std::to_wstring(draft_.chat_max_height_pct) + L"%");
+        setVal(IDC_VAL_CHATH,       std::to_wstring(draft_.chat_max_height_pct) + L"%");
+        setVal(IDC_VAL_AI_TEXT_TO,  std::to_wstring(draft_.ai_text_timeout_sec) + L"s");
+        setVal(IDC_VAL_AI_IMG_TO,   std::to_wstring(draft_.ai_image_timeout_sec) + L"s");
     }
 
     void showLivePreview(HWND h, int autoHideMs = 0) {
@@ -1212,7 +1284,21 @@ private:
             L"Enable or disable individual models or add custom IDs for this provider.");
         addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 227, iw - 372, 18, IDC_MODEL_STATUS);
 
-        addCtrl(2, L"STATIC", L"No max token limit is sent (models run up to their full native output capacity).", 0, ix, 258, iw, 16, 0);
+        addCompactSlider(2, ix,   258, L"Text Wait:",  1, 15, draft_.ai_text_timeout_sec,  IDC_SLD_AI_TEXT_TO, IDC_VAL_AI_TEXT_TO,
+            L"Seconds to wait for first token on text prompts before switching to the next model.");
+        addCompactSlider(2, col2, 258, L"Image Wait:", 2, 20, draft_.ai_image_timeout_sec, IDC_SLD_AI_IMG_TO,  IDC_VAL_AI_IMG_TO,
+            L"Seconds to wait for first token when an image is attached before switching models.");
+
+        addCtrl(2, L"STATIC", L"Fallback Bang:", 0, ix, 294, 92, 18, 0,
+            L"Web bang to open automatically if no AI model responds (attached image is auto-copied to clipboard).");
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 94, 291, 220, 200, IDC_AI_FALLBACK_BANG,
+            L"Choose which web bang handles prompts if all tried AI models time out or fail.");
+        addCtrl(2, L"STATIC", L"Max Models:", 0, col2, 294, 84, 18, 0,
+            L"Maximum number of models to try before opening your Fallback Bang.");
+        addDrop(2, col2 + 88, 291, std::max(100, iw - (col2 - ix) - 88),
+            { L"2 models", L"3 models", L"4 models", L"5 models", L"6 models" },
+            std::clamp(draft_.ai_max_failover_models - 2, 0, 4), IDC_AI_MAX_FAILOVER,
+            L"Cap how many models Auto Failover tries before switching to your Fallback Bang.");
 
         // Manage Models sub-view (covers Tab 2 cleanly when open)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
@@ -1229,27 +1315,27 @@ private:
         addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
             ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
 
-        // Card 2 (y=298, h=212): Markdown Preview, Chat Display & History
+        // Card 2 (y=338, h=222): Markdown Preview, Chat Display & History
         int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 330, cW, 18, 0);
-        addDrop(2, ix, 350, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 366, cW, 18, 0);
+        addDrop(2, ix, 386, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
 
-        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 330, cW, 18, 0);
-        addDrop(2, ix + (cW + 10), 350, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 366, cW, 18, 0);
+        addDrop(2, ix + (cW + 10), 386, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
 
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 330, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 2, 350, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 366, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 2, 386, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
 
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 330, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 3, 350, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 366, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 3, 386, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
 
-        addCompactSlider(2, ix, 392, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 392, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
+        addCompactSlider(2, ix, 424, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 424, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
 
-        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       436, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
-        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 436, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 442, iw - 244, 18, 0);
-        addCtrl(2, L"STATIC", L"Markdown Preview renders headings, bold, tables, LaTeX math ($, $$, \\(, \\[), links & code blocks.", 0, ix, 480, iw, 18, 0);
+        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       466, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
+        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 466, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 472, iw - 244, 18, 0);
+        addCtrl(2, L"STATIC", L"Failover switches after Text/Image Wait, then copies any image & opens your Fallback Bang.", 0, ix, 514, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
         setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
@@ -1594,8 +1680,8 @@ private:
                 if (manage_models_view_) {
                     drawCard(52, 504, L"MANAGE ENABLED MODELS");
                 } else {
-                    drawCard(52, 232, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
-                    drawCard(298, 212, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
+                    drawCard(52, 276, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
+                    drawCard(338, 222, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
                 }
             } else if (active_tab_ == 3) {
                 drawCard(52, 504, L"QUICK-DOCK BAR");
@@ -1993,6 +2079,13 @@ private:
                 break;
             }
 
+            case IDC_AI_FALLBACK_BANG:
+            case IDC_AI_MAX_FAILOVER: {
+                if (!self->syncing_ai_ui_ && code == CBN_SELCHANGE) {
+                    self->syncDraftFromControls(h);
+                }
+                break;
+            }
             case IDC_AI_MODEL: {
                 if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
                     int p = AppConfig::clampProvider(self->ui_prov_tab_);

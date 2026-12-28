@@ -630,7 +630,65 @@ namespace QpMath {
                 return subP.parseSequence(false, false, false, textMode, boldMode);
             }
 
-            std::unique_ptr<Node> parseAtom(bool textMode, bool boldMode) {
+            size_t findMatchingCloseDelim(size_t openPos, wchar_t closeC) const {
+                int parenD = 0, brackD = 0, braceD = 0, leftD = 0, envD = 0;
+                const size_t n = s_.size();
+                for (size_t i = openPos + 1; i < n; ++i) {
+                    wchar_t ch = s_[i];
+                    if (ch == L'\\') {
+                        if (i + 1 >= n) break;
+                        wchar_t nx = s_[i + 1];
+                        if (!iswalpha(nx)) {
+                            if (nx == L'\\' && parenD == 0 && brackD == 0 && braceD == 0 && leftD == 0 && envD == 0) {
+                                return std::wstring::npos;
+                            }
+                            i++;
+                            continue;
+                        }
+                        size_t st = i + 1;
+                        size_t en = st;
+                        while (en < n && iswalpha(s_[en])) en++;
+                        std::wstring cmd = s_.substr(st, en - st);
+                        i = en - 1;
+                        if (braceD == 0) {
+                            if (cmd == L"left") leftD++;
+                            else if (cmd == L"right") {
+                                if (leftD == 0) return std::wstring::npos;
+                                leftD--;
+                            } else if (cmd == L"begin") envD++;
+                            else if (cmd == L"end") {
+                                if (envD == 0) return std::wstring::npos;
+                                envD--;
+                            }
+                        }
+                        continue;
+                    }
+                    if (ch == L'{') { braceD++; continue; }
+                    if (ch == L'}') {
+                        if (braceD == 0) return std::wstring::npos;
+                        braceD--;
+                        continue;
+                    }
+                    if (braceD > 0 || leftD > 0 || envD > 0) continue;
+                    if (ch == L'&') return std::wstring::npos;
+
+                    if (ch == closeC && parenD == 0 && brackD == 0) {
+                        return i;
+                    }
+                    if (ch == L'(') parenD++;
+                    else if (ch == L')') {
+                        if (parenD == 0) return std::wstring::npos;
+                        parenD--;
+                    } else if (ch == L'[') brackD++;
+                    else if (ch == L']') {
+                        if (brackD == 0) return std::wstring::npos;
+                        brackD--;
+                    }
+                }
+                return std::wstring::npos;
+            }
+
+            std::unique_ptr<Node> parseAtom(bool textMode, bool boldMode, bool singleTokenArg = false) {
                 skipSpaces();
                 if (pos_ >= s_.size()) return nullptr;
                 wchar_t c = s_[pos_];
@@ -910,8 +968,12 @@ namespace QpMath {
                     return makeAtom(cmd, boldMode ? FontRole::Bold : FontRole::Upright);
                 }
 
-                // Number token (0-9 and decimal points)
+                // Number token (0-9 and decimal points; strict single digit for unbraced TeX args like \frac12)
                 if (iswdigit(c)) {
+                    if (singleTokenArg) {
+                        pos_++;
+                        return makeAtom(std::wstring(1, c), boldMode ? FontRole::Bold : FontRole::Upright);
+                    }
                     size_t st = pos_;
                     while (pos_ < s_.size() && (iswdigit(s_[pos_]) || (s_[pos_] == L'.' && pos_ + 1 < s_.size() && iswdigit(s_[pos_ + 1])))) {
                         pos_++;
@@ -919,8 +981,15 @@ namespace QpMath {
                     return makeAtom(s_.substr(st, pos_ - st), boldMode ? FontRole::Bold : FontRole::Upright);
                 }
 
-                // Word/variable token
+                // Word/variable token (strict single char for unbraced TeX args like \frac ab)
                 if (iswalpha(c)) {
+                    if (singleTokenArg) {
+                        pos_++;
+                        FontRole r = textMode
+                            ? (boldMode ? FontRole::Bold : FontRole::Upright)
+                            : (boldMode ? FontRole::BoldItalic : FontRole::Italic);
+                        return makeAtom(std::wstring(1, c), r);
+                    }
                     if (textMode) {
                         size_t st = pos_;
                         while (pos_ < s_.size() && (iswalpha(s_[pos_]) || s_[pos_] == L' ')) pos_++;
@@ -929,6 +998,21 @@ namespace QpMath {
                     // Single letter = math italic variable (V, T, P, x, n, R)
                     pos_++;
                     return makeAtom(std::wstring(1, c), boldMode ? FontRole::BoldItalic : FontRole::Italic);
+                }
+
+                // Auto-size balanced plain (...) and [...] around tall fractions/radicals/matrices
+                if (!textMode && !singleTokenArg && (c == L'(' || c == L'[')) {
+                    wchar_t closeC = (c == L'(') ? L')' : L']';
+                    size_t closeIdx = findMatchingCloseDelim(pos_, closeC);
+                    if (closeIdx != std::wstring::npos) {
+                        std::wstring innerStr = s_.substr(pos_ + 1, closeIdx - pos_ - 1);
+                        pos_ = closeIdx + 1;
+                        auto d = makeNode(Node::Kind::Delim);
+                        d->text  = std::wstring(1, c);
+                        d->text2 = std::wstring(1, closeC);
+                        d->children.push_back(parseSubExpr(innerStr, false, boldMode));
+                        return d;
+                    }
                 }
 
                 // ASCII operators & punctuation
@@ -941,15 +1025,21 @@ namespace QpMath {
             }
 
             std::unique_ptr<Node> parseArg(bool textMode, bool boldMode) {
-                skipSpaces();
-                if (pos_ >= s_.size()) return makeNode(Node::Kind::Row);
-                if (s_[pos_] == L'{') {
-                    pos_++;
-                    auto r = parseSequence(true, false, false, textMode, boldMode);
-                    if (pos_ < s_.size() && s_[pos_] == L'}') pos_++;
-                    return r;
+                while (pos_ < s_.size()) {
+                    skipSpaces();
+                    if (pos_ >= s_.size()) break;
+                    if (s_[pos_] == L'{') {
+                        pos_++;
+                        auto r = parseSequence(true, false, false, textMode, boldMode);
+                        if (pos_ < s_.size() && s_[pos_] == L'}') pos_++;
+                        return r;
+                    }
+                    size_t prevPos = pos_;
+                    auto atom = parseAtom(textMode, boldMode, true);
+                    if (atom) return atom;
+                    if (pos_ == prevPos) break;
                 }
-                return parseAtom(textMode, boldMode);
+                return makeNode(Node::Kind::Row);
             }
 
             std::unique_ptr<Node> parseSequence(bool stopAtRBrace, bool stopAtRight, bool stopAtGridSep,

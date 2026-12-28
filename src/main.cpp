@@ -16,6 +16,7 @@ static constexpr UINT WM_TOGGLE_PALETTE = WM_APP + 3;
 static constexpr UINT WM_SYNC_HOOKS     = WM_APP + 6;
 static constexpr UINT WM_TOGGLE_AI      = WM_APP + 8;
 static constexpr UINT WM_TOGGLE_FILES   = WM_APP + 12;
+static constexpr UINT WM_HIDE_ALL       = WM_APP + 13;
 static constexpr UINT_PTR TIMER_TOPMOST = 99;
 static constexpr int IDI_APP_ICON = 101;
 static constexpr WORD VK_MASK_DUMMY = 0xE8;
@@ -263,6 +264,9 @@ static void wireCrossWindowRouting() {
             g_aiWin.receiveAnswerCard(title, body);
         }
     };
+    g_palette.ctx.hide_palette    = []() {
+        if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_HIDE_ALL, 0, 0);
+    };
     g_palette.ctx.attach_ai_image = sendImgToAi;
     g_palette.ctx.refresh_results = refreshAllVisibleWindows;
     g_palette.ctx.reload_config   = reloadConfigAcrossAllWindows;
@@ -310,6 +314,12 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TOGGLE_FILES) {
         if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen());
         g_palette.toggleDirectChip(L"f");
+        syncHooks();
+        return 0;
+    }
+    if (msg == WM_HIDE_ALL) {
+        if (g_aiWin.is_visible) g_aiWin.hide(false);
+        if (g_palette.is_visible) g_palette.hide(false);
         syncHooks();
         return 0;
     }

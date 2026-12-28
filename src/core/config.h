@@ -91,6 +91,10 @@ struct AppConfig {
     std::wstring ai_thinking_level = L"low"; // off/none | minimal | low | medium | high | xhigh (auto-clamped per provider+model)
     bool ai_show_thinking = false;
     bool ai_auto_failover = true;
+    int ai_text_timeout_sec = 3;         // First-response timeout (sec) for text prompts before switching models
+    int ai_image_timeout_sec = 5;        // First-response timeout (sec) for image prompts before switching models
+    int ai_max_failover_models = 4;      // Max models to try (2..6) before falling back to AI web bang
+    std::wstring ai_fallback_bang = L"ai"; // Bang trigger opened in browser if no AI model responds (empty = off)
     std::set<std::wstring> ai_disabled_models; // lowercase "groq|id", "nvidia|id", "gemini|id"
 
     // [AI] — Chat Display & Markdown Preview
@@ -467,6 +471,19 @@ struct AppConfig {
         return fromUtf8(utf8);
     }
 
+    const BangDef* findBangByTrigger(const std::wstring& trig) const {
+        auto toLow = [](std::wstring s) {
+            for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+            return s;
+        };
+        std::wstring low = toLow(trim(trig));
+        if (low.empty()) return nullptr;
+        for (const auto& b : bangs) {
+            if (toLow(trim(b.trigger)) == low) return &b;
+        }
+        return nullptr;
+    }
+
     bool hasDockAction(const std::wstring& action) const {
         std::wstring target = lowerCopyW(trim(action));
         if (target.empty()) return false;
@@ -604,6 +621,10 @@ struct AppConfig {
         ai_thinking_level = L"low";
         ai_show_thinking = false;
         ai_auto_failover = true;
+        ai_text_timeout_sec = 3;
+        ai_image_timeout_sec = 5;
+        ai_max_failover_models = 4;
+        ai_fallback_bang = L"ai";
         ai_disabled_models.clear();
 
         ai_input_pos = 1;
@@ -671,6 +692,7 @@ struct AppConfig {
         }
 
         bangs = {
+            {L"ai", L"Google AI",  L"https://www.google.com/search?q={q}&udm=50",              RGB(66, 133, 244)},
             {L"g",  L"Google",     L"https://www.google.com/search?q={q}",                     RGB(66, 133, 244)},
             {L"yt", L"YouTube",    L"https://www.youtube.com/results?search_query={q}",        RGB(239, 68, 68)},
             {L"w",  L"Wikipedia",  L"https://en.wikipedia.org/wiki/Special:Search?search={q}", RGB(156, 163, 175)},
@@ -751,6 +773,10 @@ struct AppConfig {
                 else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
                 else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
+                else if (key == L"text_timeout_sec") ai_text_timeout_sec = std::clamp(_wtoi(val.c_str()), 1, 15);
+                else if (key == L"image_timeout_sec") ai_image_timeout_sec = std::clamp(_wtoi(val.c_str()), 2, 20);
+                else if (key == L"max_failover_models") ai_max_failover_models = std::clamp(_wtoi(val.c_str()), 2, 6);
+                else if (key == L"fallback_bang") ai_fallback_bang = trim(val);
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -767,6 +793,10 @@ struct AppConfig {
                 if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
                 else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
+                else if (key == L"text_timeout_sec") ai_text_timeout_sec = std::clamp(_wtoi(val.c_str()), 1, 15);
+                else if (key == L"image_timeout_sec") ai_image_timeout_sec = std::clamp(_wtoi(val.c_str()), 2, 20);
+                else if (key == L"max_failover_models") ai_max_failover_models = std::clamp(_wtoi(val.c_str()), 2, 6);
+                else if (key == L"fallback_bang") ai_fallback_bang = trim(val);
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -907,6 +937,10 @@ struct AppConfig {
         f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
         f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
         f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
+        f << "text_timeout_sec=" << std::clamp(ai_text_timeout_sec, 1, 15) << "\n";
+        f << "image_timeout_sec=" << std::clamp(ai_image_timeout_sec, 2, 20) << "\n";
+        f << "max_failover_models=" << std::clamp(ai_max_failover_models, 2, 6) << "\n";
+        f << "fallback_bang=" << toUtf8(trim(ai_fallback_bang)) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
