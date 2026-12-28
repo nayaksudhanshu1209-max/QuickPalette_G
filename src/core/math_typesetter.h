@@ -130,7 +130,8 @@ namespace QpMath {
         float y = 0.0f;
         float w = 0.0f;
         float h = 0.0f;
-        float extra = 0.0f; // stroke thickness or radical hook width
+        float extra = 0.0f;  // stroke thickness (px)
+        float extra2 = 0.0f; // radical hook width (px)
     };
 
     struct MathBox {
@@ -171,6 +172,7 @@ namespace QpMath {
                 v.w *= s;
                 v.h *= s;
                 v.extra *= s;
+                v.extra2 *= s;
             }
         }
     };
@@ -1251,10 +1253,11 @@ namespace QpMath {
 
                 case Node::Kind::Sqrt: {
                     MathBox radB = layoutNode(*n.children[0], px, displayStyle, depth + 1);
-                    float stroke = (std::max)(1.1f, px * 0.07f);
-                    float topPad = (std::max)(2.5f, px * 0.18f);
+                    float stroke = (std::max)(1.05f, px * 0.072f);
+                    float topPad = (std::max)(2.2f, px * 0.15f);
                     float hookW = (std::max)(8.5f, px * 0.56f);
-                    float rightPad = 2.5f;
+                    float innerLeftPad = 1.2f;
+                    float rightPad = 2.2f;
 
                     MathBox idxB;
                     bool hasIdx = (n.children.size() > 1 && n.children[1]);
@@ -1265,7 +1268,7 @@ namespace QpMath {
                     }
 
                     MathBox out;
-                    out.width = leftExtra + hookW + radB.width + rightPad;
+                    out.width = leftExtra + hookW + innerLeftPad + radB.width + rightPad;
                     out.ascent = radB.ascent + topPad + stroke;
                     out.descent = radB.descent + 1.0f;
 
@@ -1277,9 +1280,9 @@ namespace QpMath {
 
                     out.vectors.push_back({
                         VectorDrawCmd::Kind::Radical,
-                        leftExtra, 0.5f, hookW + radB.width + rightPad, out.height() - 1.5f, hookW
+                        leftExtra, 0.5f, hookW + innerLeftPad + radB.width + rightPad, out.height() - 1.2f, stroke, hookW
                     });
-                    out.appendFrom(radB, leftExtra + hookW, topPad + stroke);
+                    out.appendFrom(radB, leftExtra + hookW + innerLeftPad, topPad + stroke);
                     return out;
                 }
 
@@ -1654,14 +1657,15 @@ namespace QpMath {
                 break;
 
             case VectorDrawCmd::Kind::Radical: {
-                float hw = (std::max)(7.0f, v.extra);
-                Gdiplus::PointF pts[4] = {
-                    { x + 0.5f,          y + v.h * 0.58f },
-                    { x + hw * 0.38f,    y + v.h * 0.94f },
-                    { x + hw * 0.88f,    y + 0.8f },
+                float hw = (std::max)(7.0f, v.extra2 > 1.0f ? v.extra2 : 8.5f);
+                Gdiplus::PointF pts[5] = {
+                    { x + 0.4f,          y + v.h * 0.58f },
+                    { x + hw * 0.22f,    y + v.h * 0.52f },
+                    { x + hw * 0.46f,    y + v.h * 0.94f },
+                    { x + hw * 0.90f,    y + 0.8f },
                     { x + v.w - 0.5f,    y + 0.8f }
                 };
-                g.DrawLines(&pen, pts, 4);
+                g.DrawLines(&pen, pts, 5);
                 break;
             }
 

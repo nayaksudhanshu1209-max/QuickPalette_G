@@ -522,7 +522,7 @@ class QuickAnswerPlugin : public IPlugin {
         DWORD status = 0;
         std::wstring err;
         std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
-        if (!HttpUtils::httpsRequest(L"GET", pi.host, pi.models_path, headers, "", 14, resp, status, err) ||
+        if (!HttpUtils::httpsRequest(L"GET", pi.host, pi.models_path, headers, "", 20, resp, status, err) ||
             status != 200) {
             return {};
         }
@@ -1025,13 +1025,14 @@ class QuickAnswerPlugin : public IPlugin {
                 if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
                     lowModel.find(L"muse-spark") != std::wstring::npos) {
                     body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    body += showReasoning ? ",\"include_reasoning\":true" : ",\"include_reasoning\":false";
+                    // Always stream reasoning chunks as keep-alive heartbeats (UI hides them when showReasoning==false)
+                    body += ",\"include_reasoning\":true";
                 } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
                     if (effThink == L"none") {
                         body += ",\"reasoning_effort\":\"none\"";
                     } else {
                         body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                        body += showReasoning ? ",\"reasoning_format\":\"parsed\"" : ",\"reasoning_format\":\"hidden\"";
+                        body += ",\"reasoning_format\":\"parsed\"";
                     }
                 } else {
                     body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
@@ -1459,8 +1460,8 @@ class QuickAnswerPlugin : public IPlugin {
 
                     const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
                     const int readTimeoutSec = hasBackups
-                        ? ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 35 : 24)
-                        : ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 75 : 55);
+                        ? ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 55 : 35)
+                        : ((hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 105 : 70);
 
                     if (nonStream) {
                         std::string respBody;
@@ -1589,11 +1590,13 @@ class QuickAnswerPlugin : public IPlugin {
                     // Network / WinHTTP timeout
                     if (!lastNetOk) {
                         if (lastNetErr.find(L"12002") != std::wstring::npos) {
-                            markModelCooldownMs(target.provider, target.model, 35000ULL);
+                            markModelCooldownMs(target.provider, target.model, 20000ULL);
                         }
                         if (hasBackups) break;
                         if (attempt + 1 < maxTries) {
-                            if (!sleepInterruptible(600, cancelFlag)) return;
+                            useNonStreamFallback = true;
+                            useMinimalRetry = true;
+                            if (!sleepInterruptible(400, cancelFlag)) return;
                             continue;
                         }
                     }

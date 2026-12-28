@@ -6,8 +6,6 @@
 #include <functional>
 #include <atomic>
 #include <mutex>
-#include <thread>
-#include <unordered_map>
 #include <algorithm>
 #include <iterator>
 #include <cwctype>
@@ -93,23 +91,39 @@ namespace HttpUtils {
         return out;
     }
 
-    inline std::wstring formatWinHttpError(const wchar_t* step, DWORD err) {
+    inline std::wstring formatWinHttpError(const wchar_t* step, DWORD err, const std::wstring& host = L"") {
+        std::wstring hostTag = host.empty() ? L"" : (L" [" + host + L"]");
         if (err == ERROR_WINHTTP_TIMEOUT) {
-            return L"Request timed out (WinHTTP 12002)";
+            return std::wstring(L"Request timed out at ") + step + hostTag + L" (WinHTTP 12002)";
         }
         if (err == ERROR_WINHTTP_NAME_NOT_RESOLVED) {
-            return L"Could not resolve api.groq.com — check internet connection (12007)";
+            return std::wstring(L"Could not resolve ") + (host.empty() ? L"server" : host) + L" - check internet connection (12007)";
         }
         if (err == ERROR_WINHTTP_CANNOT_CONNECT) {
-            return L"Unable to connect to server (12029)";
+            return std::wstring(L"Unable to connect to ") + (host.empty() ? L"server" : host) + L" (12029)";
         }
         if (err == ERROR_WINHTTP_SECURE_FAILURE) {
-            return L"TLS/SSL handshake failed (12175)";
+            return std::wstring(L"TLS/SSL handshake failed") + hostTag + L" (12175)";
         }
         if (err == ERROR_WINHTTP_CONNECTION_ERROR) {
-            return L"Connection dropped by server (12030)";
+            return std::wstring(L"Connection dropped by server") + hostTag + L" (12030)";
         }
-        return std::wstring(step) + L" failed (WinHTTP " + std::to_wstring(err) + L")";
+        return std::wstring(step) + hostTag + L" failed (WinHTTP " + std::to_wstring(err) + L")";
+    }
+
+    inline bool hasExplicitSystemProxy() {
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+        bool hasProxy = false;
+        if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+            if ((ie.lpszProxy && ie.lpszProxy[0] != L'\0') ||
+                (ie.lpszAutoConfigUrl && ie.lpszAutoConfigUrl[0] != L'\0')) {
+                hasProxy = true;
+            }
+            if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+            if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+            if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        }
+        return hasProxy;
     }
 
     inline HINTERNET getSharedSession() {
@@ -117,9 +131,14 @@ namespace HttpUtils {
         static HINTERNET s_session = nullptr;
         std::lock_guard<std::mutex> lock(s_mtx);
         if (!s_session) {
+            // Avoid Windows WPAD auto-proxy discovery hangs (12002) when no explicit proxy/PAC is configured!
+            DWORD accessType = hasExplicitSystemProxy()
+                ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+                : WINHTTP_ACCESS_TYPE_NO_PROXY;
+
             s_session = WinHttpOpen(
                 L"QuickPalette/2.0",
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                accessType,
                 WINHTTP_NO_PROXY_NAME,
                 WINHTTP_NO_PROXY_BYPASS,
                 0
@@ -127,22 +146,26 @@ namespace HttpUtils {
             if (!s_session) {
                 s_session = WinHttpOpen(
                     L"QuickPalette/2.0",
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
                     WINHTTP_NO_PROXY_NAME,
                     WINHTTP_NO_PROXY_BYPASS,
                     0
                 );
             }
             if (s_session) {
+                // Use TLS 1.2 + TLS 1.3 (fallback safely to TLS 1.2 if OS rejects TLS 1.3 flag)
                 DWORD tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
                 tlsFlags |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
+                if (!WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags))) {
+                    tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                    WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
+                }
+#else
                 WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
-#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
-                DWORD http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
-                WinHttpSetOption(s_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
 #endif
+                // Intentionally keep HTTP/1.1 (do NOT enable WINHTTP_PROTOCOL_FLAG_HTTP2):
+                // WinHTTP synchronous HTTP/2 + SSE text/event-stream stalls on Cloudflare (Groq) & Google Front End (Gemini).
                 DWORD maxConns = 8;
                 WinHttpSetOption(s_session, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
             }
@@ -174,41 +197,8 @@ namespace HttpUtils {
         return (secs > 0 && secs <= 3600) ? secs : 0;
     }
 
-    inline void prewarmUrl(const std::wstring& url) {
-        HttpsUrlParts parts;
-        if (!parseHttpsUrl(url, parts)) return;
-
-        static std::mutex s_warmMtx;
-        static std::unordered_map<std::wstring, ULONGLONG> s_lastWarm;
-        ULONGLONG now = GetTickCount64();
-        {
-            std::lock_guard<std::mutex> lock(s_warmMtx);
-            auto it = s_lastWarm.find(parts.host);
-            if (it != s_lastWarm.end() && (now - it->second) < 45000ULL) {
-                return;
-            }
-            s_lastWarm[parts.host] = now;
-        }
-
-        std::thread([parts]() {
-            HINTERNET hSess = getSharedSession();
-            if (!hSess) return;
-            HINTERNET hConn = WinHttpConnect(hSess, parts.host.c_str(), parts.port, 0);
-            if (!hConn) return;
-            DWORD flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
-            HINTERNET hReq = WinHttpOpenRequest(hConn, L"HEAD", L"/", nullptr,
-                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-            if (hReq) {
-                WinHttpSetTimeouts(hReq, 3000, 3000, 3000, 3000);
-                if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                        WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-                    WinHttpReceiveResponse(hReq, nullptr);
-                }
-                WinHttpCloseHandle(hReq);
-            }
-            WinHttpCloseHandle(hConn);
-        }).detach();
-    }
+    // No-op: avoids sending 404/405 HEAD / requests that stall/poison pooled sockets on Cloudflare & GFE
+    inline void prewarmUrl(const std::wstring&) {}
 
     inline bool httpsRequest(const std::wstring& method,
                              const std::wstring& host,
@@ -227,13 +217,13 @@ namespace HttpUtils {
 
         HINTERNET hSess = getSharedSession();
         if (!hSess) {
-            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError(), host);
             return false;
         }
 
         HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
         if (!hConn) {
-            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError(), host);
             return false;
         }
 
@@ -243,13 +233,18 @@ namespace HttpUtils {
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
         );
         if (!hReq) {
-            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError(), host);
             WinHttpCloseHandle(hConn);
             return false;
         }
 
-        int tMs = (std::max)(3, timeoutSec) * 1000;
-        WinHttpSetTimeouts(hReq, (std::min)(8000, tMs), (std::min)(10000, tMs), tMs, tMs);
+        // Fresh TCP/TLS connection per request prevents stale CGNAT / CDN keep-alive 12002 hangs
+        DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
+
+        int recvMs = (std::max)(15, timeoutSec) * 1000;
+        int sendMs = (std::max)(20000, recvMs);
+        WinHttpSetTimeouts(hReq, 15000, 15000, sendMs, recvMs);
 
 #ifdef WINHTTP_OPTION_DECOMPRESSION
         DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
@@ -263,14 +258,14 @@ namespace HttpUtils {
 
         BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0);
         if (!ok) {
-            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError(), host);
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
             return false;
         }
 
         if (!WinHttpReceiveResponse(hReq, nullptr)) {
-            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError(), host);
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
             return false;
@@ -287,7 +282,7 @@ namespace HttpUtils {
             if (!WinHttpQueryDataAvailable(hReq, &avail)) {
                 DWORD e = GetLastError();
                 if (outBody.empty()) {
-                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e);
+                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e, host);
                     WinHttpCloseHandle(hReq);
                     WinHttpCloseHandle(hConn);
                     return false;
@@ -300,7 +295,7 @@ namespace HttpUtils {
             if (!WinHttpReadData(hReq, buf, toRead, &read)) {
                 DWORD e = GetLastError();
                 if (outBody.empty()) {
-                    outErr = formatWinHttpError(L"WinHttpReadData", e);
+                    outErr = formatWinHttpError(L"WinHttpReadData", e, host);
                     WinHttpCloseHandle(hReq);
                     WinHttpCloseHandle(hConn);
                     return false;
@@ -342,13 +337,13 @@ namespace HttpUtils {
 
         HINTERNET hSess = getSharedSession();
         if (!hSess) {
-            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError(), host);
             return false;
         }
 
         HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
         if (!hConn) {
-            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError(), host);
             return false;
         }
 
@@ -358,21 +353,38 @@ namespace HttpUtils {
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
         );
         if (!hReq) {
-            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError(), host);
             WinHttpCloseHandle(hConn);
             return false;
         }
 
-        int tMs = (std::max)(5, timeoutSec) * 1000;
-        WinHttpSetTimeouts(hReq, (std::min)(8000, tMs), (std::min)(10000, tMs), tMs, tMs);
+        // Fresh HTTP/1.1 connection per stream eliminates stale CGNAT / Cloudflare keep-alive 12002 stalls
+        DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
 
-        applyHeaders(hReq, headers);
+        int recvMs = (std::max)(15, timeoutSec) * 1000;
+        int sendMs = (std::max)(25000, recvMs);
+        WinHttpSetTimeouts(hReq, 15000, 15000, sendMs, recvMs);
+
+        // Request identity encoding so Cloudflare (Groq) & GFE (Gemini) flush SSE events immediately without gzip buffering
+        std::vector<std::string> streamHeaders = headers;
+        bool hasAcceptEnc = false;
+        for (const auto& hdr : streamHeaders) {
+            if (hdr.size() >= 15 && _strnicmp(hdr.c_str(), "Accept-Encoding", 15) == 0) {
+                hasAcceptEnc = true;
+                break;
+            }
+        }
+        if (!hasAcceptEnc) {
+            streamHeaders.push_back("Accept-Encoding: identity");
+        }
+        applyHeaders(hReq, streamHeaders);
 
         LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
         DWORD bodyLen = static_cast<DWORD>(body.size());
 
         if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
-            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError(), host);
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
             return false;
@@ -384,7 +396,7 @@ namespace HttpUtils {
         }
 
         if (!WinHttpReceiveResponse(hReq, nullptr)) {
-            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError());
+            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError(), host);
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
             return false;
@@ -402,7 +414,7 @@ namespace HttpUtils {
             if (!WinHttpQueryDataAvailable(hReq, &avail)) {
                 DWORD e = GetLastError();
                 if (!receivedAny && outStatus == 200) {
-                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e);
+                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e, host);
                     WinHttpCloseHandle(hReq);
                     WinHttpCloseHandle(hConn);
                     return false;
@@ -416,7 +428,7 @@ namespace HttpUtils {
             if (!WinHttpReadData(hReq, buf, toRead, &read)) {
                 DWORD e = GetLastError();
                 if (!receivedAny && outStatus == 200) {
-                    outErr = formatWinHttpError(L"WinHttpReadData", e);
+                    outErr = formatWinHttpError(L"WinHttpReadData", e, host);
                     WinHttpCloseHandle(hReq);
                     WinHttpCloseHandle(hConn);
                     return false;
