@@ -1161,9 +1161,9 @@ namespace AiModels {
             L"qwen/qwen3.8-27b"
         };
         static const std::vector<std::wstring> kNvidia = {
-            L"nvidia/nemotron-3-ultra-550b-a55b",
-            L"nvidia/nemotron-3.5-super-vl-120b-a12b",
             L"nvidia/nemotron-3.5-lightning-30b-a3b",
+            L"nvidia/nemotron-3.5-super-vl-120b-a12b",
+            L"nvidia/nemotron-3-ultra-550b-a55b",
             L"deepseek-ai/deepseek-v4.1-flash"
         };
         static const std::vector<std::wstring> kGemini = {
@@ -1247,7 +1247,9 @@ namespace AiModels {
         return (low.find(L"gpt-oss") != std::wstring::npos ||
                 low.find(L"qwen3") != std::wstring::npos ||
                 low.find(L"muse-spark") != std::wstring::npos ||
+                low.find(L"nemotron-3") != std::wstring::npos ||
                 low.find(L"deepseek-r1") != std::wstring::npos ||
+                low.find(L"deepseek-v4") != std::wstring::npos ||
                 low.find(L"qwq") != std::wstring::npos ||
                 low.find(L"thinking") != std::wstring::npos ||
                 low.find(L"reasoning") != std::wstring::npos);
@@ -1259,7 +1261,11 @@ namespace AiModels {
         std::wstring low = lowerCopy(model);
 
         if (provider == AI_PROVIDER_NVIDIA) {
-            // NVIDIA NIM hosted models frequently ignore or reject reasoning_effort; omit for max reliability
+            // Nemotron 3 / 3.5 hosted NIMs support chat_template_kwargs.enable_thinking (binary off/on).
+            // Default global "low" clamps to "none" (enable_thinking:false) for dramatically faster first-token speed!
+            if (low.find(L"nemotron-3") != std::wstring::npos) {
+                return { L"none", L"high" };
+            }
             return {};
         }
 

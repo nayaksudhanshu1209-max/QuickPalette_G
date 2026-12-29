@@ -3,6 +3,8 @@
 #include <winhttp.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <atomic>
 #include <mutex>
@@ -130,51 +132,78 @@ namespace HttpUtils {
         return hasProxy;
     }
 
-    inline HINTERNET getSharedSession() {
-        static std::mutex s_mtx;
-        static HINTERNET s_session = nullptr;
-        std::lock_guard<std::mutex> lock(s_mtx);
-        if (!s_session) {
-            // Avoid Windows WPAD auto-proxy discovery hangs (12002) when no explicit proxy/PAC is configured!
+    inline std::wstring hostKeyLower(const std::wstring& host) {
+        std::wstring k = host;
+        for (auto& c : k) c = static_cast<wchar_t>(towlower(c));
+        return k;
+    }
+
+
+    namespace Detail {
+        inline std::mutex& tls12HostsMtx() {
+            static std::mutex m;
+            return m;
+        }
+        inline std::unordered_set<std::wstring>& tls12HostsSet() {
+            static std::unordered_set<std::wstring> s;
+            return s;
+        }
+        inline bool isHostTls12Only(const std::wstring& host) {
+            std::lock_guard<std::mutex> lk(tls12HostsMtx());
+            return tls12HostsSet().count(hostKeyLower(host)) > 0;
+        }
+        inline void markHostTls12Only(const std::wstring& host) {
+            std::lock_guard<std::mutex> lk(tls12HostsMtx());
+            tls12HostsSet().insert(hostKeyLower(host));
+        }
+
+        inline HINTERNET createSessionInternal(bool tls12Only) {
+            // Avoid Windows WPAD auto-proxy discovery hangs (12002) when no explicit proxy/PAC is configured.
             DWORD accessType = hasExplicitSystemProxy()
                 ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
                 : WINHTTP_ACCESS_TYPE_NO_PROXY;
 
-            s_session = WinHttpOpen(
-                L"QuickPalette/2.0",
-                accessType,
-                WINHTTP_NO_PROXY_NAME,
-                WINHTTP_NO_PROXY_BYPASS,
-                0
-            );
-            if (!s_session) {
-                s_session = WinHttpOpen(
-                    L"QuickPalette/2.0",
-                    WINHTTP_ACCESS_TYPE_NO_PROXY,
-                    WINHTTP_NO_PROXY_NAME,
-                    WINHTTP_NO_PROXY_BYPASS,
-                    0
-                );
+            // Standard desktop UA prevents Cloudflare bare-client WAF 403/1010 or tarpit delays on api.groq.com.
+            const wchar_t* ua = L"QuickPalette/2.0 (Windows NT 10.0; Win64; x64)";
+            HINTERNET s = WinHttpOpen(ua, accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!s) {
+                s = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             }
-            if (s_session) {
-                // Use TLS 1.2 + TLS 1.3 (fallback safely to TLS 1.2 if OS rejects TLS 1.3 flag)
-                DWORD tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            if (!s) return nullptr;
+
+            DWORD tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+            if (!tls12Only) {
                 tlsFlags |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-                if (!WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags))) {
+                if (!WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags))) {
                     tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-                    WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
+                    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
                 }
-#else
-                WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
-#endif
-                // Intentionally keep HTTP/1.1 (do NOT enable WINHTTP_PROTOCOL_FLAG_HTTP2):
-                // WinHTTP synchronous HTTP/2 + SSE text/event-stream stalls on Cloudflare (Groq) & Google Front End (Gemini).
-                DWORD maxConns = 8;
-                WinHttpSetOption(s_session, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
+            } else {
+                WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
             }
+#else
+            (void)tls12Only;
+            WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
+#endif
+            // Keep HTTP/1.1 Keep-Alive connection pool enabled (synchronous WinHTTP HTTP/2 stalls SSE).
+            DWORD maxConns = 8;
+            WinHttpSetOption(s, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
+            return s;
         }
-        return s_session;
+    } // namespace Detail
+
+    inline HINTERNET getSharedSession(bool tls12Only = false) {
+        static std::mutex s_mtx;
+        static HINTERNET s_default = nullptr;
+        static HINTERNET s_tls12 = nullptr;
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (tls12Only) {
+            if (!s_tls12) s_tls12 = Detail::createSessionInternal(true);
+            return s_tls12;
+        }
+        if (!s_default) s_default = Detail::createSessionInternal(false);
+        return s_default;
     }
 
     inline void applyHeaders(HINTERNET hReq, const std::vector<std::string>& headers) {
@@ -201,8 +230,124 @@ namespace HttpUtils {
         return (secs > 0 && secs <= 3600) ? secs : 0;
     }
 
-    // No-op: avoids sending 404/405 HEAD / requests that stall/poison pooled sockets on Cloudflare & GFE
     inline void prewarmUrl(const std::wstring&) {}
+
+    namespace Detail {
+        inline bool httpsRequestOnce(const std::wstring& method,
+                                     const std::wstring& host,
+                                     const std::wstring& path,
+                                     const std::vector<std::string>& headers,
+                                     const std::string& body,
+                                     int timeoutSec,
+                                     bool forceFreshConn,
+                                     bool forceTls12,
+                                     std::string& outBody,
+                                     DWORD& outStatus,
+                                     DWORD& outWinHttpErr,
+                                     bool& outFailedBeforeRecv,
+                                     std::wstring& outErr,
+                                     INTERNET_PORT port,
+                                     bool secure) {
+            outBody.clear();
+            outStatus = 0;
+            outWinHttpErr = 0;
+            outFailedBeforeRecv = false;
+            outErr.clear();
+
+            HINTERNET hSess = getSharedSession(forceTls12);
+            if (!hSess) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeRecv = true;
+                outErr = formatWinHttpError(L"WinHttpOpen", outWinHttpErr, host);
+                return false;
+            }
+
+            HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
+            if (!hConn) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeRecv = true;
+                outErr = formatWinHttpError(L"WinHttpConnect", outWinHttpErr, host);
+                return false;
+            }
+
+            DWORD reqFlags = secure ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(
+                hConn, method.c_str(), path.c_str(), nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
+            );
+            if (!hReq) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeRecv = true;
+                outErr = formatWinHttpError(L"WinHttpOpenRequest", outWinHttpErr, host);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
+
+            if (forceFreshConn) {
+                DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
+                WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
+            }
+
+            int recvMs = (std::max)(8, timeoutSec) * 1000;
+            int sendMs = (std::max)(12000, recvMs);
+            WinHttpSetTimeouts(hReq, 6000, 6000, sendMs, recvMs);
+
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+            DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+#endif
+
+            applyHeaders(hReq, headers);
+
+            LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
+            DWORD bodyLen = static_cast<DWORD>(body.size());
+
+            if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeRecv = true;
+                outErr = formatWinHttpError(L"WinHttpSendRequest", outWinHttpErr, host);
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
+
+            if (!WinHttpReceiveResponse(hReq, nullptr)) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeRecv = true;
+                outErr = formatWinHttpError(L"WinHttpReceiveResponse", outWinHttpErr, host);
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
+
+            DWORD statusSize = sizeof(outStatus);
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
+
+            constexpr size_t kMaxResponseBytes = 12u * 1024u * 1024u;
+            char buf[16384];
+            while (outBody.size() < kMaxResponseBytes) {
+                DWORD read = 0;
+                if (!WinHttpReadData(hReq, buf, sizeof(buf), &read)) {
+                    DWORD e = GetLastError();
+                    if (outBody.empty()) {
+                        outWinHttpErr = e;
+                        outErr = formatWinHttpError(L"WinHttpReadData", e, host);
+                        WinHttpCloseHandle(hReq);
+                        WinHttpCloseHandle(hConn);
+                        return false;
+                    }
+                    break;
+                }
+                if (read == 0) break;
+                outBody.append(buf, read);
+            }
+
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            return true;
+        }
+    } // namespace Detail
 
     inline bool httpsRequest(const std::wstring& method,
                              const std::wstring& host,
@@ -215,105 +360,323 @@ namespace HttpUtils {
                              std::wstring& outErr,
                              INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT,
                              bool secure = true) {
-        outBody.clear();
-        outStatus = 0;
-        outErr.clear();
-
-        HINTERNET hSess = getSharedSession();
-        if (!hSess) {
-            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError(), host);
-            return false;
+        bool useTls12 = Detail::isHostTls12Only(host);
+        DWORD whErr = 0;
+        bool failedBeforeRecv = false;
+        if (Detail::httpsRequestOnce(method, host, path, headers, body, timeoutSec,
+                false, useTls12, outBody, outStatus, whErr, failedBeforeRecv, outErr, port, secure)) {
+            return true;
         }
-
-        HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
-        if (!hConn) {
-            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError(), host);
-            return false;
-        }
-
-        DWORD reqFlags = secure ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hReq = WinHttpOpenRequest(
-            hConn, method.c_str(), path.c_str(), nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
-        );
-        if (!hReq) {
-            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError(), host);
-            WinHttpCloseHandle(hConn);
-            return false;
-        }
-
-        // Fresh TCP/TLS connection per request prevents stale CGNAT / CDN keep-alive 12002 hangs
-        DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
-
-        int recvMs = (std::max)(15, timeoutSec) * 1000;
-        int sendMs = (std::max)(20000, recvMs);
-        WinHttpSetTimeouts(hReq, 15000, 15000, sendMs, recvMs);
-
-#ifdef WINHTTP_OPTION_DECOMPRESSION
-        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
-#endif
-
-        applyHeaders(hReq, headers);
-
-        LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
-        DWORD bodyLen = static_cast<DWORD>(body.size());
-
-        BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0);
-        if (!ok) {
-            outErr = formatWinHttpError(L"WinHttpSendRequest", GetLastError(), host);
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
-            return false;
-        }
-
-        if (!WinHttpReceiveResponse(hReq, nullptr)) {
-            outErr = formatWinHttpError(L"WinHttpReceiveResponse", GetLastError(), host);
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
-            return false;
-        }
-
-        DWORD statusSize = sizeof(outStatus);
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-        constexpr size_t kMaxResponseBytes = 12u * 1024u * 1024u;
-        char buf[16384];
-        while (outBody.size() < kMaxResponseBytes) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hReq, &avail)) {
-                DWORD e = GetLastError();
-                if (outBody.empty()) {
-                    outErr = formatWinHttpError(L"WinHttpQueryDataAvailable", e, host);
-                    WinHttpCloseHandle(hReq);
-                    WinHttpCloseHandle(hConn);
-                    return false;
-                }
-                break;
+        if (failedBeforeRecv &&
+            (whErr == ERROR_WINHTTP_CONNECTION_ERROR || whErr == ERROR_WINHTTP_TIMEOUT || whErr == ERROR_WINHTTP_SECURE_FAILURE)) {
+            bool retryTls12 = useTls12 || (whErr == ERROR_WINHTTP_SECURE_FAILURE) || (whErr == ERROR_WINHTTP_TIMEOUT);
+            if (Detail::httpsRequestOnce(method, host, path, headers, body, timeoutSec,
+                    true, retryTls12, outBody, outStatus, whErr, failedBeforeRecv, outErr, port, secure)) {
+                if (retryTls12 && !useTls12) Detail::markHostTls12Only(host);
+                return true;
             }
-            if (avail == 0) break;
-            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
-            DWORD read = 0;
-            if (!WinHttpReadData(hReq, buf, toRead, &read)) {
-                DWORD e = GetLastError();
-                if (outBody.empty()) {
-                    outErr = formatWinHttpError(L"WinHttpReadData", e, host);
-                    WinHttpCloseHandle(hReq);
-                    WinHttpCloseHandle(hConn);
-                    return false;
-                }
-                break;
-            }
-            if (read == 0) break;
-            outBody.append(buf, read);
         }
-
-        WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        return true;
+        return false;
     }
+
+    // Lightweight async HTTP/1.1 Keep-Alive TLS prewarm using the real authenticated /models path (throttled 25s/host).
+    inline void prewarmProvider(const std::wstring& host, const std::wstring& modelsPath, const std::wstring& rawApiKey) {
+        std::wstring key = sanitizeApiKey(rawApiKey);
+        if (host.empty() || modelsPath.empty() || key.empty()) return;
+
+        {
+            static std::mutex s_mtx;
+            static std::unordered_map<std::wstring, ULONGLONG> s_lastTick;
+            std::wstring hk = hostKeyLower(host);
+            ULONGLONG now = GetTickCount64();
+            std::lock_guard<std::mutex> lk(s_mtx);
+            auto it = s_lastTick.find(hk);
+            if (it != s_lastTick.end() && (now - it->second) < 25000ULL) return;
+            s_lastTick[hk] = now;
+        }
+
+        std::string keyUtf8;
+        int sz = WideCharToMultiByte(CP_UTF8, 0, key.c_str(), static_cast<int>(key.size()), nullptr, 0, nullptr, nullptr);
+        if (sz > 0) {
+            keyUtf8.resize(static_cast<size_t>(sz));
+            WideCharToMultiByte(CP_UTF8, 0, key.c_str(), static_cast<int>(key.size()), keyUtf8.data(), sz, nullptr, nullptr);
+        }
+
+        std::thread([host, modelsPath, keyUtf8]() {
+            std::string body;
+            DWORD status = 0;
+            std::wstring err;
+            std::vector<std::string> hdrs = { "Authorization: Bearer " + keyUtf8 };
+            httpsRequest(L"GET", host, modelsPath, hdrs, "", 8, body, status, err);
+        }).detach();
+    }
+
+    namespace Detail {
+        inline bool httpsStreamRequestOnce(const std::wstring& method,
+                                           const std::wstring& host,
+                                           const std::wstring& path,
+                                           const std::vector<std::string>& headers,
+                                           const std::string& body,
+                                           int timeoutSec,
+                                           int firstByteTimeoutSec,
+                                           bool forceFreshConn,
+                                           bool forceTls12,
+                                           const std::function<bool(const char*, size_t)>& onChunk,
+                                           std::string& outErrorBody,
+                                           DWORD& outStatus,
+                                           int& outRetryAfterSec,
+                                           DWORD& outWinHttpErr,
+                                           bool& outFailedBeforeSend,
+                                           bool& outReceivedHeaders,
+                                           std::wstring& outErr,
+                                           const std::atomic<bool>* cancelFlag,
+                                           INTERNET_PORT port,
+                                           bool secure) {
+            outErrorBody.clear();
+            outStatus = 0;
+            outRetryAfterSec = 0;
+            outWinHttpErr = 0;
+            outFailedBeforeSend = false;
+            outReceivedHeaders = false;
+            outErr.clear();
+
+            auto isCancelled = [&]() -> bool {
+                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            };
+            if (isCancelled()) return false;
+
+            HINTERNET hSess = getSharedSession(forceTls12);
+            if (!hSess) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeSend = true;
+                outErr = formatWinHttpError(L"WinHttpOpen", outWinHttpErr, host);
+                return false;
+            }
+
+            HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
+            if (!hConn) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeSend = true;
+                outErr = formatWinHttpError(L"WinHttpConnect", outWinHttpErr, host);
+                return false;
+            }
+
+            DWORD reqFlags = secure ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(
+                hConn, method.c_str(), path.c_str(), nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
+            );
+            if (!hReq) {
+                outWinHttpErr = GetLastError();
+                outFailedBeforeSend = true;
+                outErr = formatWinHttpError(L"WinHttpOpenRequest", outWinHttpErr, host);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
+
+            // Reuse HTTP/1.1 Keep-Alive sockets by default; only force a fresh socket on stale-connection retry.
+            if (forceFreshConn) {
+                DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
+                WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
+            }
+
+            const int streamRecvMs = (std::max)(15, timeoutSec) * 1000;
+            const bool useFirstByteWatch = (firstByteTimeoutSec > 0);
+            const int firstMs = useFirstByteWatch ? ((std::max)(1, firstByteTimeoutSec) * 1000) : streamRecvMs;
+            // Phase 1 (DNS/TCP/TLS/Upload) gets its own separate transport cap so cold handshakes NEVER burn
+            // the user's server-response Text Wait (firstByteTimeoutSec) timer!
+            const int connectCapMs = useFirstByteWatch
+                ? ((body.size() > 32768u) ? (std::max)(10000, firstMs * 2) : 6000)
+                : 10000;
+            const int sendCapMs = useFirstByteWatch
+                ? ((body.size() > 32768u) ? (std::max)(12000, firstMs * 2) : 6000)
+                : 15000;
+            // Once HTTP 200 OK SSE headers arrive, grant grace for the first data: chunk without killing live streams.
+            const int firstChunkGraceMs = useFirstByteWatch ? (std::max)(firstMs * 2, 10000) : streamRecvMs;
+
+            WinHttpSetTimeouts(hReq, connectCapMs, connectCapMs, sendCapMs, firstMs);
+
+            // Request identity encoding so Cloudflare (Groq) & GFE (Gemini) flush SSE events immediately without gzip buffering
+            std::vector<std::string> streamHeaders = headers;
+            bool hasAcceptEnc = false;
+            for (const auto& hdr : streamHeaders) {
+                if (hdr.size() >= 15 && _strnicmp(hdr.c_str(), "Accept-Encoding", 15) == 0) {
+                    hasAcceptEnc = true;
+                    break;
+                }
+            }
+            if (!hasAcceptEnc) {
+                streamHeaders.push_back("Accept-Encoding: identity");
+            }
+            applyHeaders(hReq, streamHeaders);
+
+            enum class Phase : uint8_t {
+                Connecting = 0,     // DNS + TCP + TLS + HTTP POST upload (separate from server Text Wait)
+                WaitingHeaders,     // Server received POST -> exact firstByteTimeoutSec clock ticks HERE
+                WaitingFirstChunk,  // HTTP 200 OK headers arrived -> grace window for first SSE data: frame
+                Streaming           // First data byte received -> full streamRecvMs
+            };
+
+            struct WatchState {
+                std::mutex mtx;
+                std::condition_variable cv;
+                HINTERNET req = nullptr;
+                Phase phase = Phase::Connecting;
+                std::chrono::steady_clock::time_point deadline;
+                bool finished = false;
+                bool timed_out = false;
+                Phase timeout_phase = Phase::Connecting;
+                bool cancelled = false;
+            };
+            auto ws = std::make_shared<WatchState>();
+            ws->req = hReq;
+            ws->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sendCapMs);
+
+            std::thread watchdog;
+            if (useFirstByteWatch) {
+                watchdog = std::thread([ws, useFirstByteWatch, cancelFlag]() {
+                    std::unique_lock<std::mutex> lk(ws->mtx);
+                    while (!ws->finished) {
+                        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                            ws->cancelled = true;
+                            HINTERNET toClose = ws->req;
+                            ws->req = nullptr;
+                            lk.unlock();
+                            if (toClose) WinHttpCloseHandle(toClose);
+                            return;
+                        }
+                        if (useFirstByteWatch && ws->phase != Phase::Streaming &&
+                            std::chrono::steady_clock::now() >= ws->deadline) {
+                            ws->timed_out = true;
+                            ws->timeout_phase = ws->phase;
+                            HINTERNET toClose = ws->req;
+                            ws->req = nullptr;
+                            lk.unlock();
+                            if (toClose) WinHttpCloseHandle(toClose);
+                            return;
+                        }
+                        if (ws->phase == Phase::Streaming && !cancelFlag) {
+                            return;
+                        }
+                        ws->cv.wait_for(lk, std::chrono::milliseconds(30), [&]() { return ws->finished; });
+                    }
+                });
+            }
+
+            auto cleanup = [&]() {
+                HINTERNET toClose = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(ws->mtx);
+                    ws->finished = true;
+                    toClose = ws->req;
+                    ws->req = nullptr;
+                }
+                ws->cv.notify_all();
+                if (watchdog.joinable()) watchdog.join();
+                if (toClose) WinHttpCloseHandle(toClose);
+                WinHttpCloseHandle(hConn);
+            };
+
+            auto transitionPhase = [&](Phase p, int nextTimeoutMs) {
+                std::lock_guard<std::mutex> lk(ws->mtx);
+                if (ws->finished || ws->cancelled || ws->timed_out) return;
+                ws->phase = p;
+                if (useFirstByteWatch && p != Phase::Streaming) {
+                    ws->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(nextTimeoutMs);
+                }
+                if (ws->req) {
+                    DWORD optMs = static_cast<DWORD>(nextTimeoutMs);
+                    WinHttpSetOption(ws->req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &optMs, sizeof(optMs));
+                }
+            };
+
+            auto finalizeFail = [&](const wchar_t* step, DWORD err, bool beforeSend) -> bool {
+                cleanup();
+                if (ws->cancelled || isCancelled()) {
+                    outErr.clear();
+                    return false;
+                }
+                if (ws->timed_out) {
+                    outWinHttpErr = ERROR_WINHTTP_TIMEOUT;
+                    if (ws->timeout_phase == Phase::Connecting) {
+                        outFailedBeforeSend = true;
+                        outErr = formatWinHttpError(L"Connect/TLS", ERROR_WINHTTP_TIMEOUT, host);
+                    } else if (ws->timeout_phase == Phase::WaitingFirstChunk) {
+                        outErr = formatWinHttpError(L"FirstChunk", ERROR_WINHTTP_TIMEOUT, host);
+                    } else {
+                        outErr = formatWinHttpError(L"FirstResponse", ERROR_WINHTTP_TIMEOUT, host);
+                    }
+                    return false;
+                }
+                outWinHttpErr = err;
+                outFailedBeforeSend = beforeSend;
+                outErr = formatWinHttpError(step, err, host);
+                return false;
+            };
+
+            LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
+            DWORD bodyLen = static_cast<DWORD>(body.size());
+
+            // Phase 1: DNS + TCP + TLS + Upload POST body
+            if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
+                return finalizeFail(L"WinHttpSendRequest", GetLastError(), true);
+            }
+            if (isCancelled() || ws->timed_out) {
+                return finalizeFail(L"WinHttpSendRequest", ERROR_WINHTTP_TIMEOUT, true);
+            }
+
+            // Phase 2: Request is now on the wire -> start the exact user-configured firstByteTimeoutSec clock!
+            transitionPhase(Phase::WaitingHeaders, firstMs);
+
+            if (!WinHttpReceiveResponse(hReq, nullptr)) {
+                return finalizeFail(L"WinHttpReceiveResponse", GetLastError(), false);
+            }
+            outReceivedHeaders = true;
+
+            DWORD statusSize = sizeof(outStatus);
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            outRetryAfterSec = parseRetryAfterSeconds(hReq);
+
+            if (outStatus != 200) {
+                transitionPhase(Phase::Streaming, streamRecvMs);
+            } else {
+                // HTTP 200 OK headers arrived! Give the model grace to flush the first SSE data: frame.
+                transitionPhase(Phase::WaitingFirstChunk, firstChunkGraceMs);
+            }
+
+            // Phase 3: Direct WinHttpReadData returns immediately when chunked SSE bytes arrive (avoids QueryDataAvailable stalls).
+            char buf[8192];
+            bool receivedAny = false;
+            while (!isCancelled()) {
+                DWORD read = 0;
+                if (!WinHttpReadData(hReq, buf, sizeof(buf), &read)) {
+                    DWORD e = GetLastError();
+                    if (!receivedAny && outStatus == 200) {
+                        return finalizeFail(L"WinHttpReadData", e, false);
+                    }
+                    break;
+                }
+                if (read == 0) break;
+
+                if (!receivedAny) {
+                    receivedAny = true;
+                    transitionPhase(Phase::Streaming, streamRecvMs);
+                }
+
+                if (outStatus != 200) {
+                    if (outErrorBody.size() < 65536) {
+                        outErrorBody.append(buf, read);
+                    }
+                } else if (onChunk) {
+                    if (!onChunk(buf, read)) break;
+                }
+            }
+
+            cleanup();
+            return !isCancelled() && !ws->cancelled && !(ws->timed_out && !receivedAny);
+        }
+    } // namespace Detail
 
     inline bool httpsStreamRequest(const std::wstring& method,
                                    const std::wstring& host,
@@ -329,215 +692,52 @@ namespace HttpUtils {
                                    const std::atomic<bool>* cancelFlag = nullptr,
                                    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT,
                                    bool secure = true,
-                                   int firstByteTimeoutSec = 0) {
-        outErrorBody.clear();
-        outStatus = 0;
-        outRetryAfterSec = 0;
-        outErr.clear();
-
+                                   int firstByteTimeoutSec = 0,
+                                   bool* outFailedBeforeSend = nullptr) {
         auto isCancelled = [&]() -> bool {
             return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
         };
-        if (isCancelled()) return false;
 
-        HINTERNET hSess = getSharedSession();
-        if (!hSess) {
-            outErr = formatWinHttpError(L"WinHttpOpen", GetLastError(), host);
+        bool useTls12 = Detail::isHostTls12Only(host);
+        DWORD whErr = 0;
+        bool failedBeforeSend = false;
+        bool receivedHeaders = false;
+
+        if (Detail::httpsStreamRequestOnce(
+                method, host, path, headers, body, timeoutSec, firstByteTimeoutSec,
+                false, useTls12, onChunk, outErrorBody, outStatus, outRetryAfterSec,
+                whErr, failedBeforeSend, receivedHeaders, outErr, cancelFlag, port, secure)) {
+            if (outFailedBeforeSend) *outFailedBeforeSend = false;
+            return true;
+        }
+        if (isCancelled()) {
+            if (outFailedBeforeSend) *outFailedBeforeSend = failedBeforeSend;
             return false;
         }
 
-        HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), port, 0);
-        if (!hConn) {
-            outErr = formatWinHttpError(L"WinHttpConnect", GetLastError(), host);
-            return false;
-        }
-
-        DWORD reqFlags = secure ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hReq = WinHttpOpenRequest(
-            hConn, method.c_str(), path.c_str(), nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags
+        // Transparent 1-shot recovery for:
+        //  1) Stale keep-alive socket (12030 drop before headers) -> retry on fresh socket
+        //  2) TLS 1.3 handshake failure (12175) or Connect/TLS stall -> retry on TLS 1.2 session + fresh socket
+        bool shouldRetryFresh = !receivedHeaders && (
+            whErr == ERROR_WINHTTP_CONNECTION_ERROR ||
+            whErr == ERROR_WINHTTP_SECURE_FAILURE ||
+            (failedBeforeSend && whErr == ERROR_WINHTTP_TIMEOUT)
         );
-        if (!hReq) {
-            outErr = formatWinHttpError(L"WinHttpOpenRequest", GetLastError(), host);
-            WinHttpCloseHandle(hConn);
-            return false;
-        }
-
-        // Fresh HTTP/1.1 connection per stream eliminates stale CGNAT / Cloudflare keep-alive 12002 stalls
-        DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
-
-        const int streamRecvMs = (std::max)(15, timeoutSec) * 1000;
-        const bool useFirstByteWatch = (firstByteTimeoutSec > 0);
-        const int firstMs = useFirstByteWatch ? ((std::max)(1, firstByteTimeoutSec) * 1000) : streamRecvMs;
-
-        if (useFirstByteWatch) {
-            WinHttpSetTimeouts(hReq, firstMs, firstMs, (std::max)(firstMs, 4000), firstMs);
-        } else {
-            WinHttpSetTimeouts(hReq, 15000, 15000, (std::max)(25000, streamRecvMs), streamRecvMs);
-        }
-
-        // Request identity encoding so Cloudflare (Groq) & GFE (Gemini) flush SSE events immediately without gzip buffering
-        std::vector<std::string> streamHeaders = headers;
-        bool hasAcceptEnc = false;
-        for (const auto& hdr : streamHeaders) {
-            if (hdr.size() >= 15 && _strnicmp(hdr.c_str(), "Accept-Encoding", 15) == 0) {
-                hasAcceptEnc = true;
-                break;
-            }
-        }
-        if (!hasAcceptEnc) {
-            streamHeaders.push_back("Accept-Encoding: identity");
-        }
-        applyHeaders(hReq, streamHeaders);
-
-        // Hard wall-clock watchdog for first-byte timeout & instant Stop-button cancellation
-        // (Safely cancels blocked DNS/TLS/Send/Receive calls via thread-safe WinHttpCloseHandle)
-        struct WatchState {
-            std::mutex mtx;
-            std::condition_variable cv;
-            HINTERNET req = nullptr;
-            bool got_first_byte = false;
-            bool finished = false;
-            bool timed_out = false;
-            bool cancelled = false;
-        };
-        auto ws = std::make_shared<WatchState>();
-        ws->req = hReq;
-
-        std::thread watchdog;
-        if (useFirstByteWatch || cancelFlag) {
-            watchdog = std::thread([ws, useFirstByteWatch, firstMs, cancelFlag]() {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(firstMs);
-                std::unique_lock<std::mutex> lk(ws->mtx);
-                while (!ws->finished) {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                        ws->cancelled = true;
-                        HINTERNET toClose = ws->req;
-                        ws->req = nullptr;
-                        lk.unlock();
-                        if (toClose) WinHttpCloseHandle(toClose);
-                        return;
-                    }
-                    if (useFirstByteWatch && !ws->got_first_byte && std::chrono::steady_clock::now() >= deadline) {
-                        ws->timed_out = true;
-                        HINTERNET toClose = ws->req;
-                        ws->req = nullptr;
-                        lk.unlock();
-                        if (toClose) WinHttpCloseHandle(toClose);
-                        return;
-                    }
-                    if (ws->got_first_byte && !cancelFlag) {
-                        return;
-                    }
-                    ws->cv.wait_for(lk, std::chrono::milliseconds(30), [&]() { return ws->finished; });
-                }
-            });
-        }
-
-        auto cleanup = [&]() {
-            HINTERNET toClose = nullptr;
-            {
-                std::lock_guard<std::mutex> lk(ws->mtx);
-                ws->finished = true;
-                toClose = ws->req;
-                ws->req = nullptr;
-            }
-            ws->cv.notify_all();
-            if (watchdog.joinable()) watchdog.join();
-            if (toClose) WinHttpCloseHandle(toClose);
-            WinHttpCloseHandle(hConn);
-        };
-
-        auto markFirstByteAndExtendTimeout = [&]() {
-            std::lock_guard<std::mutex> lk(ws->mtx);
-            if (!ws->got_first_byte) {
-                ws->got_first_byte = true;
-                if (useFirstByteWatch && ws->req) {
-                    DWORD extMs = static_cast<DWORD>(streamRecvMs);
-                    WinHttpSetOption(ws->req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &extMs, sizeof(extMs));
-                }
-            }
-        };
-
-        auto finalizeFail = [&](const wchar_t* step, DWORD err) -> bool {
-            cleanup();
-            if (ws->cancelled || isCancelled()) {
-                outErr.clear();
-                return false;
-            }
-            if (ws->timed_out) {
-                outErr = formatWinHttpError(L"FirstResponse", ERROR_WINHTTP_TIMEOUT, host);
-                return false;
-            }
-            outErr = formatWinHttpError(step, err, host);
-            return false;
-        };
-
-        LPVOID bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
-        DWORD bodyLen = static_cast<DWORD>(body.size());
-
-        if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
-            return finalizeFail(L"WinHttpSendRequest", GetLastError());
-        }
-        if (isCancelled() || ws->timed_out) {
-            return finalizeFail(L"WinHttpSendRequest", ERROR_WINHTTP_TIMEOUT);
-        }
-
-        if (!WinHttpReceiveResponse(hReq, nullptr)) {
-            return finalizeFail(L"WinHttpReceiveResponse", GetLastError());
-        }
-
-        DWORD statusSize = sizeof(outStatus);
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
-        outRetryAfterSec = parseRetryAfterSeconds(hReq);
-
-        // Non-200 HTTP errors already arrived: mark first byte so we can read the error JSON body cleanly
-        if (outStatus != 200) {
-            markFirstByteAndExtendTimeout();
-        }
-
-        char buf[8192];
-        bool receivedAny = false;
-        while (!isCancelled()) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hReq, &avail)) {
-                DWORD e = GetLastError();
-                if (!receivedAny && outStatus == 200) {
-                    return finalizeFail(L"WinHttpQueryDataAvailable", e);
-                }
-                break;
-            }
-            if (avail == 0) break;
-
-            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
-            DWORD read = 0;
-            if (!WinHttpReadData(hReq, buf, toRead, &read)) {
-                DWORD e = GetLastError();
-                if (!receivedAny && outStatus == 200) {
-                    return finalizeFail(L"WinHttpReadData", e);
-                }
-                break;
-            }
-            if (read == 0) break;
-
-            if (!receivedAny) {
-                receivedAny = true;
-                markFirstByteAndExtendTimeout();
-            }
-
-            if (outStatus != 200) {
-                if (outErrorBody.size() < 65536) {
-                    outErrorBody.append(buf, read);
-                }
-            } else if (onChunk) {
-                if (!onChunk(buf, read)) break;
+        if (!isCancelled() && shouldRetryFresh) {
+            bool retryTls12 = useTls12 || (whErr == ERROR_WINHTTP_SECURE_FAILURE) ||
+                              (failedBeforeSend && whErr == ERROR_WINHTTP_TIMEOUT);
+            if (Detail::httpsStreamRequestOnce(
+                    method, host, path, headers, body, timeoutSec, firstByteTimeoutSec,
+                    true, retryTls12, onChunk, outErrorBody, outStatus, outRetryAfterSec,
+                    whErr, failedBeforeSend, receivedHeaders, outErr, cancelFlag, port, secure)) {
+                if (retryTls12 && !useTls12) Detail::markHostTls12Only(host);
+                if (outFailedBeforeSend) *outFailedBeforeSend = false;
+                return true;
             }
         }
 
-        cleanup();
-        return !isCancelled() && !ws->cancelled && !(ws->timed_out && !receivedAny);
+        if (outFailedBeforeSend) *outFailedBeforeSend = failedBeforeSend;
+        return false;
     }
 
 } // namespace HttpUtils

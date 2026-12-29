@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <chrono>
 #include <unordered_map>
@@ -20,10 +21,12 @@
 #include "../../core/texify_ocr.h"
 
 class QuickAnswerPlugin : public IPlugin {
-    static constexpr wchar_t kImgMark   = 0x1C;
-    static constexpr wchar_t kQuoteMark = 0x1D;
-    static constexpr wchar_t kTurnMark  = 0x1E;
-    static constexpr wchar_t kFieldMark = 0x1F;
+    static constexpr wchar_t kVarSep     = 0x19;
+    static constexpr wchar_t kVarBarMark = 0x1B;
+    static constexpr wchar_t kImgMark    = 0x1C;
+    static constexpr wchar_t kQuoteMark  = 0x1D;
+    static constexpr wchar_t kTurnMark   = 0x1E;
+    static constexpr wchar_t kFieldMark  = 0x1F;
     static constexpr size_t  kMaxSavedSessions = 50;
     static constexpr size_t  kMaxPromptImages  = 3;
 
@@ -46,15 +49,71 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring api_key;
     };
 
-    struct ActiveJob {
+    struct RaceVariant {
+        enum class State : uint8_t {
+            Waiting = 0,
+            Streaming,
+            Done,
+            Error,
+            Stopped
+        };
+        int idx = 0;
+        int provider = AI_PROVIDER_GROQ;
+        std::wstring model;
+        std::wstring tab_label;
+        std::wstring pill_label;
+        std::wstring short_name;
+        COLORREF accent = RGB(99, 179, 237);
+
+        State state = State::Waiting;
+        bool in_background = false;
+        bool has_content = false;
+        bool has_activity = false;
+        bool settled = false;
+        bool logged_txt = false;
+
+        std::wstring text;          // Live partial or final markdown reply
+        std::wstring status_tag;    // e.g. "Thinking...", "Streaming...", "Reasoning..."
+        std::wstring status_note;   // Shown in INFO banner while waiting/errored
+
+        // Diagnostic info if this worker failed
+        bool last_net_ok = false;
+        DWORD last_status = 0;
+        std::wstring last_net_err;
+        std::string last_err_body;
+        bool failed_before_send = false;
+        std::wstring err_title;
+        std::wstring err_msg;
+    };
+
+    struct RaceSession {
         uint64_t chat_id = 0;
         uint64_t req_id = 0;
-        std::shared_ptr<std::atomic<bool>> cancel_flag;
-        std::wstring model_label;
-        std::wstring status_tag;
-        std::wstring status_note;
-        std::wstring partial_text;
         std::vector<ChatTurn> base_turns;
+        std::wstring stored_text;
+        std::vector<std::wstring> saved_images;
+        std::wstring thinking_level;
+        bool show_reasoning = false;
+        AppConfig cfg_snapshot;
+        bool has_images = false;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::vector<std::shared_ptr<RaceVariant>> variants;
+        int selected_idx = 0;
+        bool user_selected = false;
+        bool has_any_content = false;
+        bool stop_launching = false;
+        bool fallback_fired = false;
+        bool prepping = true;
+        std::wstring prep_label;
+        std::wstring prep_status;
+        int active_workers = 0;
+        int last_tried_prov = AI_PROVIDER_GROQ;
+        std::wstring last_tried_model_short;
+        bool failed_auth_providers[AI_PROVIDER_COUNT]{ false, false, false };
+        uint64_t touched_seq = 0;
     };
 
     AppContext* ctx_ = nullptr;
@@ -64,8 +123,9 @@ class QuickAnswerPlugin : public IPlugin {
     std::vector<ChatTurn> turns_;
     uint64_t active_chat_id_ = 0;
     uint64_t active_chat_req_id_ = 0;
-    std::unordered_map<uint64_t, ActiveJob> active_jobs_;
+    std::unordered_map<uint64_t, std::shared_ptr<RaceSession>> active_races_;
     std::atomic<uint64_t> req_seq_{ 0 };
+    std::atomic<uint64_t> race_touch_seq_{ 0 };
     std::atomic<bool> bg_fetching_models_{ false };
     std::vector<SavedSession> saved_sessions_;
 
@@ -107,13 +167,131 @@ class QuickAnswerPlugin : public IPlugin {
         return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
     }
 
-    static std::wstring buildLiveJobTranscript(const ActiveJob& job) {
-        if (!job.partial_text.empty()) {
-            std::vector<ChatTurn> live = job.base_turns;
-            live.push_back({ false, job.partial_text, {} });
-            return formatTranscript(live);
+    static std::wstring formatTabLabel(int provider, const std::wstring& model) {
+        const auto& pi = AiModels::providerInfo(provider);
+        std::wstring base = AiModels::shortModelName(model);
+        if (base.size() > 16) base = base.substr(0, 15) + L"..";
+        return std::wstring(pi.short_tag) + L" \u00B7 " + base;
+    }
+
+    static wchar_t variantStateChar(RaceVariant::State st) {
+        switch (st) {
+        case RaceVariant::State::Streaming: return L'S';
+        case RaceVariant::State::Done:      return L'D';
+        case RaceVariant::State::Error:     return L'E';
+        case RaceVariant::State::Stopped:   return L'X';
+        default:                            return L'W';
         }
-        return formatTranscript(job.base_turns, job.status_note.empty() ? L"Thinking..." : job.status_note);
+    }
+
+    static void sanitizeTabField(std::wstring& s) {
+        for (auto& c : s) {
+            if (c == kVarBarMark || c == kVarSep || c == kFieldMark || c == kTurnMark) c = L' ';
+        }
+    }
+
+    // Encodes multi-model switcher header before the first kTurnMark so markdown_renderer ignores it seamlessly.
+    static void renderRaceLocked(const RaceSession& race, std::wstring& outTitle, std::wstring& outBody) {
+        if (race.variants.empty()) {
+            outTitle = race.prep_label + L" \u00B7 " + (race.prep_status.empty() ? L"Thinking..." : race.prep_status);
+            outBody = formatTranscript(race.base_turns, race.prep_status.empty() ? L"Thinking..." : race.prep_status);
+            return;
+        }
+
+        int selIdx = std::clamp(race.selected_idx, 0, static_cast<int>(race.variants.size()) - 1);
+        const auto& sel = race.variants[static_cast<size_t>(selIdx)];
+
+        bool anyNonError = false;
+        for (const auto& v : race.variants) {
+            if (v->state != RaceVariant::State::Error) { anyNonError = true; break; }
+        }
+
+        // Build visible tabs: hide dead hard-error tabs once at least one real model is waiting/streaming/done
+        std::vector<std::shared_ptr<RaceVariant>> visTabs;
+        visTabs.reserve(race.variants.size());
+        for (const auto& v : race.variants) {
+            if (v->state != RaceVariant::State::Error || v->idx == sel->idx || !anyNonError) {
+                visTabs.push_back(v);
+            }
+        }
+
+        std::wstring header;
+        if (visTabs.size() >= 2) {
+            header.push_back(kVarBarMark);
+            for (size_t i = 0; i < visTabs.size(); ++i) {
+                if (i > 0) header.push_back(kVarSep);
+                const auto& v = visTabs[i];
+                std::wstring lbl = v->tab_label;
+                sanitizeTabField(lbl);
+                header += std::to_wstring(v->idx);
+                header.push_back(kFieldMark);
+                header += lbl;
+                header.push_back(kFieldMark);
+                header.push_back(variantStateChar(v->state));
+                header.push_back(kFieldMark);
+                header.push_back(v->idx == sel->idx ? L'1' : L'0');
+                header.push_back(kFieldMark);
+                header += std::to_wstring(static_cast<unsigned long>(v->accent));
+            }
+            header.push_back(kVarBarMark);
+        }
+
+        if (sel->state == RaceVariant::State::Done) {
+            outTitle = sel->pill_label;
+        } else if (sel->state == RaceVariant::State::Stopped) {
+            outTitle = sel->pill_label + L" \u00B7 Stopped";
+        } else if (sel->state == RaceVariant::State::Error) {
+            outTitle = sel->err_title.empty() ? (sel->pill_label + L" \u00B7 Error") : sel->err_title;
+        } else {
+            std::wstring tag = sel->status_tag.empty() ? L"Thinking..." : sel->status_tag;
+            outTitle = sel->pill_label + L" \u00B7 " + tag;
+        }
+
+        if (!sel->text.empty()) {
+            std::vector<ChatTurn> live = race.base_turns;
+            std::wstring displayTxt = sel->text;
+            if (sel->state == RaceVariant::State::Stopped &&
+                displayTxt.find(L"*(Stopped)*") == std::wstring::npos) {
+                displayTxt += L"\n\n*(Stopped)*";
+            }
+            live.push_back({ false, std::move(displayTxt), {} });
+            outBody = header + formatTranscript(live);
+        } else if (sel->state == RaceVariant::State::Error) {
+            std::wstring msg = sel->err_msg.empty() ? L"Model failed to respond." : sel->err_msg;
+            outBody = header + formatTranscript(race.base_turns, L"[Error] " + msg);
+        } else if (sel->state == RaceVariant::State::Stopped) {
+            outBody = header + formatTranscript(race.base_turns, L"Stopped.");
+        } else {
+            std::wstring note = sel->status_note.empty() ? L"Thinking..." : sel->status_note;
+            outBody = header + formatTranscript(race.base_turns, note);
+        }
+    }
+
+    static bool isRaceActivelyGeneratingLocked(const RaceSession& race) {
+        if (race.cancel_flag && race.cancel_flag->load(std::memory_order_relaxed)) return false;
+        if (race.prepping) return true;
+        if (race.variants.empty()) return false;
+        if (!race.has_any_content && race.active_workers > 0) return true;
+        int selIdx = std::clamp(race.selected_idx, 0, static_cast<int>(race.variants.size()) - 1);
+        const auto& sel = race.variants[static_cast<size_t>(selIdx)];
+        if (sel->state == RaceVariant::State::Streaming) return true;
+        if (sel->state == RaceVariant::State::Waiting && !sel->settled) return true;
+        return false;
+    }
+
+    void pruneRacesLocked() {
+        if (active_races_.size() <= 14) return;
+        std::vector<std::pair<uint64_t, uint64_t>> candidates;
+        for (const auto& [cid, r] : active_races_) {
+            if (cid == active_chat_id_) continue;
+            if (r->active_workers > 0) continue;
+            candidates.push_back({ r->touched_seq, cid });
+        }
+        std::sort(candidates.begin(), candidates.end());
+        size_t i = 0;
+        while (active_races_.size() > 12 && i < candidates.size()) {
+            active_races_.erase(candidates[i++].second);
+        }
     }
 
     // ==================== PAYLOAD & JSON HELPERS ====================
@@ -564,7 +742,8 @@ class QuickAnswerPlugin : public IPlugin {
         if (!ctx_ || !ctx_->config) return;
         for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
             if (ctx_->config->hasProviderKey(p)) {
-                HttpUtils::prewarmUrl(AiModels::providerInfo(p).base_url);
+                const auto& pi = AiModels::providerInfo(p);
+                HttpUtils::prewarmProvider(pi.host, pi.models_path, ctx_->config->providerApiKey(p));
             }
         }
     }
@@ -663,6 +842,17 @@ class QuickAnswerPlugin : public IPlugin {
                 bool aSame = (a.provider == activeP);
                 bool bSame = (b.provider == activeP);
                 if (aSame != bSame) return aSame;
+                if (a.provider == AI_PROVIDER_NVIDIA && b.provider == AI_PROVIDER_NVIDIA) {
+                    auto nimRank = [](const std::wstring& m) -> int {
+                        std::wstring lm = AiModels::lowerCopy(m);
+                        if (lm.find(L"lightning") != std::wstring::npos) return 0;
+                        if (lm.find(L"deepseek-v4.1-flash") != std::wstring::npos) return 3; // Often queued on free NIM
+                        if (lm.find(L"super-vl") != std::wstring::npos) return 1;
+                        return 2;
+                    };
+                    int ra = nimRank(a.model), rb = nimRank(b.model);
+                    if (ra != rb) return ra < rb;
+                }
                 return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
             });
         }
@@ -939,14 +1129,35 @@ class QuickAnswerPlugin : public IPlugin {
         if (!ctx_ || !ctx_->show_answer_card) return;
 
         {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            auto jit = active_jobs_.find(chatId);
-            if (jit != active_jobs_.end()) {
-                active_chat_id_ = chatId;
-                active_chat_req_id_ = jit->second.req_id;
-                turns_ = jit->second.base_turns;
-                std::wstring title = jit->second.model_label + L" \u00B7 " + jit->second.status_tag;
-                std::wstring body = buildLiveJobTranscript(jit->second);
+            std::shared_ptr<RaceSession> race;
+            {
+                std::lock_guard<std::mutex> lock(session_mtx_);
+                auto rit = active_races_.find(chatId);
+                if (rit != active_races_.end()) {
+                    race = rit->second;
+                    active_chat_id_ = chatId;
+                    active_chat_req_id_ = race->req_id;
+                    race->touched_seq = ++race_touch_seq_;
+                }
+            }
+            if (race) {
+                std::wstring title, body;
+                std::vector<ChatTurn> syncedTurns;
+                {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    renderRaceLocked(*race, title, body);
+                    syncedTurns = race->base_turns;
+                    if (!race->variants.empty()) {
+                        int si = std::clamp(race->selected_idx, 0, static_cast<int>(race->variants.size()) - 1);
+                        if (!race->variants[si]->text.empty()) {
+                            syncedTurns.push_back({ false, race->variants[si]->text, {} });
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    if (active_chat_id_ == chatId) turns_ = syncedTurns;
+                }
                 ctx_->show_answer_card(title, body);
                 return;
             }
@@ -980,6 +1191,14 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     void deleteSavedSession(uint64_t chatId) {
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            auto rit = active_races_.find(chatId);
+            if (rit != active_races_.end()) {
+                if (rit->second->cancel_flag) rit->second->cancel_flag->store(true, std::memory_order_relaxed);
+                active_races_.erase(rit);
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(history_mtx_);
             for (const auto& s : saved_sessions_) {
@@ -1020,13 +1239,13 @@ class QuickAnswerPlugin : public IPlugin {
                            "\",\"stream\":" + (useStream ? "true" : "false");
 
         // Exact provider-specific reasoning fields (NO max_tokens / max_completion_tokens anywhere!)
-        if (!minimalPayload && effThink != L"off") {
-            if (provider == AI_PROVIDER_GROQ) {
+        if (!minimalPayload) {
+            if (provider == AI_PROVIDER_GROQ && effThink != L"off") {
                 // Groq: include_reasoning and reasoning_format are mutually exclusive!
                 if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
                     lowModel.find(L"muse-spark") != std::wstring::npos) {
                     body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    // Always stream reasoning chunks as keep-alive heartbeats (UI hides them when showReasoning==false)
+                    // Keep reasoning streaming as live SSE heartbeats (UI hides them when showReasoning==false)
                     body += ",\"include_reasoning\":true";
                 } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
                     if (effThink == L"none") {
@@ -1035,15 +1254,21 @@ class QuickAnswerPlugin : public IPlugin {
                         body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
                         body += ",\"reasoning_format\":\"parsed\"";
                     }
-                } else {
-                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
                 }
-            } else if (provider == AI_PROVIDER_GEMINI) {
+            } else if (provider == AI_PROVIDER_GEMINI && effThink != L"off") {
                 // Google Gemini OpenAI compat (Dec 2026): ONLY reasoning_effort (no include_reasoning / reasoning_format!)
-                // AiModels::clampThinkingLevel already prevents sending "none"/"minimal" to Gemini 4 Hydrogen/Carbon/Neon!
                 body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+            } else if (provider == AI_PROVIDER_NVIDIA) {
+                // Official NVIDIA Nemotron 3 / 3.5 optimization: disable hidden thinking tokens for much faster TTFT
+                // unless user explicitly selected High thinking or enabled Show Thinking.
+                // (useMinimalRetry strips this automatically if any custom NIM endpoint rejects chat_template_kwargs.)
+                if (lowModel.find(L"nemotron-3") != std::wstring::npos) {
+                    bool enableThink = showReasoning || (effThink == L"high");
+                    body += enableThink
+                        ? ",\"chat_template_kwargs\":{\"enable_thinking\":true}"
+                        : ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                }
             }
-            // NVIDIA NIM: intentionally omits reasoning_effort & Groq flags for maximum compatibility across hosted NIMs
         }
 
         body += ",\"messages\":[";
@@ -1088,18 +1313,44 @@ class QuickAnswerPlugin : public IPlugin {
         const size_t maxImgs = AiModels::maxImagesForModel(provider, model);
         const size_t maxTotalB64Bytes = compactHistory ? (1400u * 1024u) : (3100u * 1024u);
 
+        // Merge consecutive same-role text turns so messages strictly alternate user <-> assistant
+        // (required by NVIDIA Nemotron 3.5 NIM & stricter OpenAI-compatible servers).
+        struct OutMsg {
+            bool is_user = true;
+            std::wstring text;
+            std::vector<std::wstring> imgs;
+        };
+        std::vector<OutMsg> outMsgs;
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& t = list[i];
             std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
-            std::string role = t.is_user ? "user" : "assistant";
-
             bool attachImgs = (t.is_user && visionOk && i == activeImgTurnIdx && !t.images.empty());
-            if (attachImgs) {
-                if (contentW.empty()) contentW = L"Describe this image clearly.";
-                std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+            if (!attachImgs && contentW.empty()) continue;
+            if (!outMsgs.empty() && outMsgs.back().is_user == t.is_user) {
+                if (!contentW.empty()) {
+                    if (!outMsgs.back().text.empty()) outMsgs.back().text += L"\n\n";
+                    outMsgs.back().text += contentW;
+                }
+                if (attachImgs) {
+                    for (const auto& ip : t.images) outMsgs.back().imgs.push_back(ip);
+                }
+            } else {
+                OutMsg m;
+                m.is_user = t.is_user;
+                m.text = contentW;
+                if (attachImgs) m.imgs = t.images;
+                outMsgs.push_back(std::move(m));
+            }
+        }
+
+        for (const auto& m : outMsgs) {
+            std::string role = m.is_user ? "user" : "assistant";
+            if (m.is_user && !m.imgs.empty()) {
+                std::wstring txt = m.text.empty() ? L"Describe this image clearly." : m.text;
+                std::string parts = "[{\"type\":\"text\",\"text\":\"" + jsonEscape(AppConfig::toUtf8(txt)) + "\"}";
                 size_t added = 0;
                 size_t usedB64 = 0;
-                for (const auto& imgPath : t.images) {
+                for (const auto& imgPath : m.imgs) {
                     if (added >= maxImgs) break;
                     std::string b64;
                     if (imgB64Cache) {
@@ -1117,8 +1368,8 @@ class QuickAnswerPlugin : public IPlugin {
                 parts += "]";
                 body += ",{\"role\":\"user\",\"content\":" + parts + "}";
             } else {
-                if (contentW.empty()) continue;
-                body += ",{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(contentW)) + "\"}";
+                if (m.text.empty()) continue;
+                body += ",{\"role\":\"" + role + "\",\"content\":\"" + jsonEscape(AppConfig::toUtf8(m.text)) + "\"}";
             }
         }
 
@@ -1126,7 +1377,559 @@ class QuickAnswerPlugin : public IPlugin {
         return body;
     }
 
-    // ==================== MAIN MULTI-PROVIDER STREAMING ENGINE ====================
+    // ==================== MAIN HEDGED MULTI-MODEL STREAMING ENGINE ====================
+    // Starts Model 0 immediately; if no answer arrives within Text/Image Wait, sends Model 0 to the
+    // background (does NOT kill it!) and immediately dispatches the same prompt to the next model.
+    // Whichever model replies first takes the stage; all other responding/background models remain
+    // available in the top switcher bar without interrupting what is currently showing.
+    void publishRaceToUiIfActive(const std::shared_ptr<RaceSession>& race) {
+        if (!race || !ctx_ || !ctx_->show_answer_card) return;
+        std::wstring title, body;
+        {
+            std::lock_guard<std::mutex> rlk(race->mtx);
+            renderRaceLocked(*race, title, body);
+        }
+        bool showNow = false;
+        {
+            std::lock_guard<std::mutex> slk(session_mtx_);
+            if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                showNow = true;
+            }
+        }
+        if (showNow) {
+            ctx_->show_answer_card(title, body);
+        }
+    }
+
+    bool tryOpenFallbackBangForRace(const std::shared_ptr<RaceSession>& race) {
+        const AppConfig& cfgSnapshot = race->cfg_snapshot;
+        std::wstring trig = AppConfig::trim(cfgSnapshot.ai_fallback_bang);
+        if (trig.empty()) return false;
+
+        std::wstring urlTmpl;
+        if (const BangDef* b = cfgSnapshot.findBangByTrigger(trig)) {
+            urlTmpl = b->url_template;
+        } else if (AiModels::lowerCopy(trig) == L"ai") {
+            urlTmpl = L"https://www.google.com/search?q={q}&udm=50";
+        }
+        if (urlTmpl.empty()) return false;
+
+        std::vector<std::wstring> dummyImgs;
+        std::wstring qQuote, qText;
+        parseIncomingPayload(race->stored_text, dummyImgs, qQuote, qText);
+        std::wstring searchPrompt = qText;
+        if (!qQuote.empty()) {
+            searchPrompt = qQuote + (searchPrompt.empty() ? L"" : (L" — " + searchPrompt));
+        }
+        searchPrompt = AppConfig::trim(searchPrompt);
+        if (searchPrompt.empty()) searchPrompt = L"Analyze this image";
+        if (searchPrompt.size() > 1800) searchPrompt.resize(1800);
+
+        for (const auto& ip : race->saved_images) {
+            if (ShellUtils::isRealFilePath(ip)) {
+                ShellUtils::copyImageFileToClipboard(ctx_ ? ctx_->main_hwnd : nullptr, ip);
+                break;
+            }
+        }
+
+        std::wstring url = urlTmpl;
+        std::wstring encoded = ShellUtils::urlEncode(searchPrompt);
+        size_t pos = url.find(L"{q}");
+        if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
+        else url += encoded;
+        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+
+        bool removeEmptySession = false;
+        size_t baseSz = race->base_turns.size();
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            auto rit = active_races_.find(race->chat_id);
+            if (rit != active_races_.end() && rit->second == race) active_races_.erase(rit);
+            if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                if (!turns_.empty() && turns_.back().is_user && turns_.back().text == race->stored_text) {
+                    turns_.pop_back();
+                }
+                removeEmptySession = turns_.empty();
+            }
+        }
+        if (removeEmptySession && baseSz <= 1) {
+            std::lock_guard<std::mutex> lock(history_mtx_);
+            saved_sessions_.erase(
+                std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
+                    [cid = race->chat_id](const SavedSession& s) { return s.id == cid; }),
+                saved_sessions_.end()
+            );
+            saveSessionsLocked();
+        }
+
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (ctx_ && ctx_->hide_palette) ctx_->hide_palette();
+        return true;
+    }
+
+    void finalizeAllFailedRace(const std::shared_ptr<RaceSession>& race) {
+        if (!race) return;
+        if (race->cancel_flag && race->cancel_flag->load(std::memory_order_relaxed)) return;
+
+        std::shared_ptr<RaceVariant> lastErrVar;
+        int lastProv = AI_PROVIDER_GROQ;
+        std::wstring lastModelShort;
+        {
+            std::lock_guard<std::mutex> rlk(race->mtx);
+            if (race->has_any_content || race->fallback_fired) return;
+            race->fallback_fired = true;
+            lastProv = race->last_tried_prov;
+            lastModelShort = race->last_tried_model_short;
+            for (int i = static_cast<int>(race->variants.size()) - 1; i >= 0; --i) {
+                if (race->variants[i]->state == RaceVariant::State::Error) {
+                    lastErrVar = race->variants[i];
+                    break;
+                }
+            }
+        }
+
+        if (tryOpenFallbackBangForRace(race)) return;
+
+        std::wstring errTitle = L"Connection Error";
+        std::wstring errMsg = L"No AI model responded.";
+        if (lastErrVar) {
+            const auto& lpi = AiModels::providerInfo(lastErrVar->provider);
+            if (!lastErrVar->last_net_ok) {
+                errTitle = L"Connection Error";
+                errMsg = lastErrVar->last_net_err.empty() ? L"Request timed out." : lastErrVar->last_net_err;
+            } else if (lastErrVar->last_status == 401 || lastErrVar->last_status == 403) {
+                errTitle = L"Auth Error";
+                errMsg = (lastErrVar->provider == AI_PROVIDER_NVIDIA && lastErrVar->last_status == 403)
+                    ? L"NVIDIA NIM returned HTTP 403 (check Public API Endpoints permission at build.nvidia.com or try another provider)."
+                    : (std::wstring(lpi.display_name) + L" rejected your API key (HTTP " + std::to_wstring(lastErrVar->last_status) + L"). Update it in Settings -> AI Providers.");
+            } else if (lastErrVar->last_status != 200) {
+                std::string err = extractJsonStringField(lastErrVar->last_err_body, "message");
+                if (err.empty()) err = extractJsonStringField(lastErrVar->last_err_body, "detail");
+                errTitle = std::wstring(lpi.display_name) + L" API Error";
+                errMsg = err.empty()
+                    ? (L"HTTP Error " + std::to_wstring(lastErrVar->last_status))
+                    : (L"HTTP " + std::to_wstring(lastErrVar->last_status) + L": " + AppConfig::fromUtf8(err));
+                if (!lastErrVar->short_name.empty()) errMsg = lastErrVar->short_name + L" - " + errMsg;
+            } else {
+                errTitle = L"Empty Reply";
+                errMsg = std::wstring(lpi.display_name) + L" returned an empty response.";
+            }
+        }
+        (void)lastProv;
+        (void)lastModelShort;
+
+        bool stillActive = false;
+        std::vector<ChatTurn> cur;
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            auto rit = active_races_.find(race->chat_id);
+            if (rit != active_races_.end() && rit->second == race) active_races_.erase(rit);
+            if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                stillActive = true;
+                if (!turns_.empty() && turns_.back().is_user && turns_.back().text == race->stored_text) {
+                    turns_.pop_back();
+                }
+                cur = turns_;
+            }
+        }
+        if (!stillActive) {
+            std::vector<ChatTurn> bgErr = race->base_turns;
+            bgErr.push_back({ false, L"**[" + errTitle + L"]** " + errMsg, {} });
+            upsertSavedSession(race->chat_id, L"", bgErr);
+        } else if (ctx_ && ctx_->show_answer_card) {
+            ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+        }
+    }
+
+    void spawnHedgedWorker(const std::shared_ptr<RaceSession>& race,
+                           const std::shared_ptr<RaceVariant>& v,
+                           const ModelTarget& target,
+                           const std::vector<ChatTurn>& apiSnapshot,
+                           const std::unordered_map<std::wstring, std::string>& imgB64Cache,
+                           bool hasImages,
+                           bool hasBackups) {
+        auto cancelFlag = race->cancel_flag;
+        const std::wstring thinkingLevel = race->thinking_level;
+        const bool showReasoning = race->show_reasoning;
+        const bool hasFallbackBang = !AppConfig::trim(race->cfg_snapshot.ai_fallback_bang).empty();
+
+        std::thread([this, race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups,
+                     cancelFlag, thinkingLevel, showReasoning, hasFallbackBang]() {
+            auto isCancelled = [&]() -> bool {
+                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            };
+
+            const auto& pi = AiModels::providerInfo(target.provider);
+            const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
+            const int streamTimeoutSec = (hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 60 : 45;
+            const int maxTries = 2;
+
+            bool useMinimalRetry = false;
+            bool useCompactHistory = false;
+            bool useNonStreamFallback = false;
+            bool succeeded = false;
+            std::string finalAnswerUtf8;
+            bool lastNetOk = false;
+            DWORD lastStatus = 0;
+            std::string lastErrorBody;
+            std::wstring lastNetErr;
+            bool failedBeforeSend = false;
+
+            for (int attempt = 0; attempt < maxTries && !succeeded && !isCancelled(); ++attempt) {
+                const bool nonStream = useNonStreamFallback;
+                const std::string body = buildProviderRequestJson(
+                    apiSnapshot, target.provider, target.model, thinkingLevel, showReasoning,
+                    useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
+                );
+
+                std::string repContent;
+                std::string repReasoning;
+                lastErrorBody.clear();
+                lastNetErr.clear();
+                lastStatus = 0;
+                int retryAfterSec = 0;
+                bool sseEmbeddedError = false;
+                failedBeforeSend = false;
+
+                std::vector<std::string> headers = {
+                    "Content-Type: application/json",
+                    nonStream ? "Accept: application/json" : "Accept: text/event-stream",
+                    "Cache-Control: no-cache",
+                    "Authorization: Bearer " + AppConfig::toUtf8(target.api_key)
+                };
+
+                std::string sseBuf;
+                std::string rawRespAccum;
+                const ULONGLONG reqStartTick = GetTickCount64();
+                bool ttftRecorded = false;
+                ULONGLONG lastUiTick = 0;
+                ULONGLONG lastThinkTick = 0;
+
+                auto processSseLine = [&](const std::string& rawLine) {
+                    if (isCancelled()) return;
+                    std::string line = rawLine;
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.rfind("data:", 0) != 0) return;
+
+                    size_t start = 5;
+                    while (start < line.size() && line[start] == ' ') start++;
+                    std::string payload = line.substr(start);
+                    if (payload.empty() || payload == "[DONE]") return;
+
+                    if (hasTopLevelErrorObject(payload) && repContent.empty()) {
+                        sseEmbeddedError = true;
+                        lastErrorBody = payload;
+                        return;
+                    }
+
+                    bool changed = false;
+                    bool reasonArrived = false;
+                    std::string dc, dr;
+                    extractOpenAiDelta(payload, dc, dr);
+                    if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
+                    if (!dc.empty()) { repContent += dc; changed = true; }
+
+                    if ((changed || reasonArrived) && !ttftRecorded) {
+                        ttftRecorded = true;
+                        recordModelTtft(target.provider, target.model,
+                            static_cast<double>(std::max<ULONGLONG>(1, GetTickCount64() - reqStartTick)));
+                    }
+
+                    if (changed) {
+                        std::string disp = composeDisplayUtf8(repReasoning, repContent, showReasoning, false);
+                        if (!disp.empty()) {
+                            ULONGLONG now = GetTickCount64();
+                            bool firstClaim = false;
+                            bool shouldPublish = false;
+                            {
+                                std::lock_guard<std::mutex> rlk(race->mtx);
+                                v->has_activity = true;
+                                v->state = RaceVariant::State::Streaming;
+                                v->status_tag = L"Streaming...";
+                                v->status_note.clear();
+                                v->text = AppConfig::fromUtf8(disp);
+
+                                if (!v->has_content) {
+                                    v->has_content = true;
+                                    firstClaim = true;
+                                    if (!race->has_any_content) {
+                                        // First responder claims the stage — even if it was a previous backgrounded model!
+                                        race->has_any_content = true;
+                                        race->stop_launching = true;
+                                        if (!race->user_selected) {
+                                            race->selected_idx = v->idx;
+                                        }
+                                    }
+                                    shouldPublish = true;
+                                } else if (v->idx == race->selected_idx && (lastUiTick == 0 || (now - lastUiTick) >= 45ULL)) {
+                                    shouldPublish = true;
+                                }
+                            }
+                            if (firstClaim) race->cv.notify_all();
+                            if (shouldPublish) {
+                                lastUiTick = now;
+                                publishRaceToUiIfActive(race);
+                            }
+                        }
+                    } else if (reasonArrived && repContent.empty() && !showReasoning) {
+                        ULONGLONG now = GetTickCount64();
+                        bool firstAct = false;
+                        bool shouldPublish = false;
+                        {
+                            std::lock_guard<std::mutex> rlk(race->mtx);
+                            if (!v->has_activity) { v->has_activity = true; firstAct = true; }
+                            if (!v->has_content && (lastThinkTick == 0 || (now - lastThinkTick) >= 280ULL)) {
+                                v->status_tag = v->in_background ? L"Reasoning (bg)..." : L"Reasoning...";
+                                v->status_note = L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...";
+                                shouldPublish = (v->idx == race->selected_idx);
+                            }
+                        }
+                        if (firstAct) race->cv.notify_all();
+                        if (shouldPublish) {
+                            lastThinkTick = now;
+                            publishRaceToUiIfActive(race);
+                        }
+                    }
+                };
+
+                if (nonStream) {
+                    std::string respBody;
+                    lastNetOk = HttpUtils::httpsRequest(
+                        L"POST", pi.host, pi.chat_path, headers, body, streamTimeoutSec,
+                        respBody, lastStatus, lastNetErr
+                    );
+                    if (lastNetOk && lastStatus == 200) {
+                        if (hasTopLevelErrorObject(respBody)) {
+                            sseEmbeddedError = true;
+                            lastErrorBody = respBody;
+                        } else {
+                            extractOpenAiDelta(respBody, repContent, repReasoning);
+                        }
+                    } else {
+                        lastErrorBody = std::move(respBody);
+                    }
+                } else {
+                    // Pass firstByteTimeoutSec = 0 so HttpUtils runs cleanly without a cross-thread handle-close watchdog;
+                    // the coordinator handles hedging at exact Text/Image Wait while this worker keeps running in background!
+                    lastNetOk = HttpUtils::httpsStreamRequest(
+                        L"POST", pi.host, pi.chat_path, headers, body, streamTimeoutSec,
+                        [&](const char* data, size_t len) -> bool {
+                            if (isCancelled()) return false;
+                            if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
+                            sseBuf.append(data, len);
+                            size_t nl = 0;
+                            while ((nl = sseBuf.find('\n')) != std::string::npos) {
+                                processSseLine(sseBuf.substr(0, nl));
+                                sseBuf.erase(0, nl + 1);
+                            }
+                            return !isCancelled();
+                        },
+                        lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
+                        INTERNET_DEFAULT_HTTPS_PORT, true, 0, &failedBeforeSend
+                    );
+                }
+                if (isCancelled()) break;
+
+                if (lastNetOk && lastStatus == 200) {
+                    if (!nonStream && !sseBuf.empty()) processSseLine(sseBuf);
+                    if (repContent.empty() && repReasoning.empty() && !sseEmbeddedError &&
+                        !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
+                        rawRespAccum.find("data:") == std::string::npos) {
+                        if (hasTopLevelErrorObject(rawRespAccum)) {
+                            sseEmbeddedError = true;
+                            lastErrorBody = rawRespAccum;
+                        } else {
+                            extractOpenAiDelta(rawRespAccum, repContent, repReasoning);
+                        }
+                    }
+                    std::string finalCandidate = composeDisplayUtf8(repReasoning, repContent, showReasoning, true);
+                    if (!finalCandidate.empty()) {
+                        finalAnswerUtf8 = std::move(finalCandidate);
+                        succeeded = true;
+                        break;
+                    }
+                    if (sseEmbeddedError) {
+                        lastStatus = extractEmbeddedErrorStatus(lastErrorBody);
+                    } else if (attempt + 1 < maxTries) {
+                        useMinimalRetry = true;
+                        useNonStreamFallback = true;
+                        continue;
+                    }
+                }
+
+                // Auth error (401)
+                if (lastNetOk && lastStatus == 401) {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    race->failed_auth_providers[target.provider] = true;
+                    break;
+                }
+                // HTTP 403
+                if (lastNetOk && lastStatus == 403) {
+                    if (target.provider == AI_PROVIDER_NVIDIA && hasBackups) {
+                        markModelCooldownMs(target.provider, target.model, 3600000ULL);
+                        break;
+                    }
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    race->failed_auth_providers[target.provider] = true;
+                    break;
+                }
+                // HTTP 413: compact history & retry once
+                if (lastNetOk && lastStatus == 413) {
+                    if (!useCompactHistory && attempt + 1 < maxTries) {
+                        useCompactHistory = true;
+                        continue;
+                    }
+                    break;
+                }
+                // HTTP 400 / 422
+                if (lastNetOk && (lastStatus == 400 || lastStatus == 422)) {
+                    if (isModelDecommissionedOrUnsupported(lastErrorBody)) {
+                        markModelCooldownMs(target.provider, target.model, 86400000ULL);
+                        break;
+                    }
+                    if (!useMinimalRetry && attempt + 1 < maxTries) {
+                        useMinimalRetry = true;
+                        continue;
+                    }
+                    break;
+                }
+                // HTTP 429 / 498 / 5xx / 404 / 410
+                if (lastNetOk && isFailoverStatus(lastStatus)) {
+                    markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
+                    if (hasBackups || hasFallbackBang || lastStatus == 404 || lastStatus == 410) {
+                        break;
+                    }
+                    if (attempt + 1 < maxTries) {
+                        int waitMs = (retryAfterSec > 0 && retryAfterSec <= 6) ? (retryAfterSec * 1000) : 900;
+                        if (!sleepInterruptible(waitMs, cancelFlag)) break;
+                        continue;
+                    }
+                    break;
+                }
+                // Network / timeout error
+                if (!lastNetOk) {
+                    if (!failedBeforeSend && lastNetErr.find(L"12002") != std::wstring::npos) {
+                        markModelCooldownMs(target.provider, target.model, 15000ULL);
+                    }
+                    break;
+                }
+                break;
+            }
+
+            // Finalize this worker's outcome
+            bool checkAllFailed = false;
+            bool shouldLogTxt = false;
+            std::wstring chosenModelForSave;
+            std::vector<ChatTurn> saveTurns;
+            bool shouldSaveSession = false;
+
+            {
+                std::lock_guard<std::mutex> rlk(race->mtx);
+                v->settled = true;
+                v->last_net_ok = lastNetOk;
+                v->last_status = lastStatus;
+                v->last_net_err = lastNetErr;
+                v->last_err_body = lastErrorBody;
+                v->failed_before_send = failedBeforeSend;
+
+                if (race->active_workers > 0) race->active_workers--;
+
+                if (isCancelled()) {
+                    if (v->state != RaceVariant::State::Done) {
+                        v->state = RaceVariant::State::Stopped;
+                        v->status_tag = L"Stopped";
+                    }
+                } else if (succeeded && !finalAnswerUtf8.empty()) {
+                    std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
+                    v->text = ansW;
+                    v->state = RaceVariant::State::Done;
+                    v->status_tag.clear();
+                    v->status_note.clear();
+                    v->has_activity = true;
+                    if (!v->has_content) {
+                        v->has_content = true;
+                        if (!race->has_any_content) {
+                            race->has_any_content = true;
+                            race->stop_launching = true;
+                            if (!race->user_selected) race->selected_idx = v->idx;
+                        }
+                    }
+                    if (!v->logged_txt) {
+                        v->logged_txt = true;
+                        shouldLogTxt = true;
+                    }
+                    if (v->idx == race->selected_idx) {
+                        chosenModelForSave = v->model;
+                        saveTurns = race->base_turns;
+                        saveTurns.push_back({ false, ansW, {} });
+                        shouldSaveSession = true;
+                    }
+                } else if (v->has_content && !v->text.empty()) {
+                    // Partial streamed text survived a mid-stream drop
+                    v->state = RaceVariant::State::Done;
+                    v->status_tag.clear();
+                    if (v->idx == race->selected_idx) {
+                        chosenModelForSave = v->model;
+                        saveTurns = race->base_turns;
+                        saveTurns.push_back({ false, v->text, {} });
+                        shouldSaveSession = true;
+                    }
+                } else {
+                    v->state = RaceVariant::State::Error;
+                    v->status_tag = L"Failed";
+                    if (!lastNetOk) {
+                        v->err_title = L"Connection Error";
+                        v->err_msg = lastNetErr.empty() ? L"Network error" : lastNetErr;
+                    } else if (lastStatus == 401 || lastStatus == 403) {
+                        v->err_title = L"Auth Error";
+                        v->err_msg = std::wstring(pi.display_name) + L" HTTP " + std::to_wstring(lastStatus);
+                    } else if (lastStatus != 200) {
+                        std::string err = extractJsonStringField(lastErrorBody, "message");
+                        if (err.empty()) err = extractJsonStringField(lastErrorBody, "detail");
+                        v->err_title = std::wstring(pi.display_name) + L" API Error";
+                        v->err_msg = err.empty()
+                            ? (L"HTTP Error " + std::to_wstring(lastStatus))
+                            : (L"HTTP " + std::to_wstring(lastStatus) + L": " + AppConfig::fromUtf8(err));
+                    } else {
+                        v->err_title = L"Empty Reply";
+                        v->err_msg = std::wstring(pi.display_name) + L" returned an empty response.";
+                    }
+                }
+
+                race->last_tried_prov = target.provider;
+                race->last_tried_model_short = v->short_name;
+                race->touched_seq = ++race_touch_seq_;
+
+                if (!race->has_any_content && race->stop_launching && race->active_workers == 0 && !isCancelled()) {
+                    checkAllFailed = true;
+                }
+            }
+
+            race->cv.notify_all();
+
+            if (shouldLogTxt) {
+                appendChatHistoryTxt(target.provider, target.model, race->stored_text,
+                                     race->saved_images.size(), finalAnswerUtf8);
+            }
+
+            if (shouldSaveSession) {
+                {
+                    std::lock_guard<std::mutex> slk(session_mtx_);
+                    if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                        turns_ = saveTurns;
+                    }
+                }
+                upsertSavedSession(race->chat_id, chosenModelForSave, saveTurns);
+            }
+
+            if (checkAllFailed) {
+                finalizeAllFailedRace(race);
+            } else if (!isCancelled()) {
+                publishRaceToUiIfActive(race);
+            }
+        }).detach();
+    }
+
     void fetchAnswer(const std::wstring& rawPayload, bool retryExistingLastTurn = false) {
         if (!ctx_ || !ctx_->config || !ctx_->show_answer_card) return;
 
@@ -1199,29 +2002,35 @@ class QuickAnswerPlugin : public IPlugin {
 
         uint64_t chatId = 0;
         uint64_t myReqId = ++req_seq_;
+        std::vector<ChatTurn> snapshot;
+        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
-            if (active_chat_id_ != 0 && active_jobs_.count(active_chat_id_) > 0) return;
+            if (active_chat_id_ != 0) {
+                auto rit = active_races_.find(active_chat_id_);
+                if (rit != active_races_.end()) {
+                    std::lock_guard<std::mutex> rlk(rit->second->mtx);
+                    if (isRaceActivelyGeneratingLocked(*rit->second)) return;
+                    // Cancel any slow trailing background workers from the previous completed turn
+                    if (rit->second->cancel_flag) rit->second->cancel_flag->store(true, std::memory_order_relaxed);
+                }
+            }
             if (active_chat_id_ == 0) {
                 active_chat_id_ = (static_cast<uint64_t>(std::time(nullptr)) << 16) ^ ((GetTickCount64() ^ myReqId) & 0xFFFF);
             }
             chatId = active_chat_id_;
             active_chat_req_id_ = myReqId;
-        }
 
-        std::vector<ChatTurn> snapshot;
-        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-
-        if (retryExistingLastTurn) {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            if (turns_.empty() || !turns_.back().is_user) return;
-            storedText = turns_.back().text;
-            rawImages = turns_.back().images;
-            snapshot = turns_;
-        } else {
-            std::lock_guard<std::mutex> lock(session_mtx_);
-            turns_.push_back({ true, storedText, rawImages });
-            snapshot = turns_;
+            if (retryExistingLastTurn) {
+                if (turns_.empty() || !turns_.back().is_user) return;
+                storedText = turns_.back().text;
+                rawImages = turns_.back().images;
+                snapshot = turns_;
+            } else {
+                turns_.push_back({ true, storedText, rawImages });
+                snapshot = turns_;
+            }
         }
 
         const bool willRunTexifyOcr = (!rawImages.empty() && cfgSnapshot.ai_use_texify_ocr && TexifyOcr::isReady());
@@ -1241,17 +2050,25 @@ class QuickAnswerPlugin : public IPlugin {
             ? L"Extracting text (Texify)..."
             : ((!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...");
 
+        auto race = std::make_shared<RaceSession>();
+        race->chat_id = chatId;
+        race->req_id = myReqId;
+        race->base_turns = snapshot;
+        race->stored_text = storedText;
+        race->thinking_level = thinkingLevel;
+        race->show_reasoning = showReasoning;
+        race->cfg_snapshot = cfgSnapshot;
+        race->has_images = hasImages;
+        race->cancel_flag = cancelFlag;
+        race->prepping = true;
+        race->prep_label = initialLabel;
+        race->prep_status = startStatus;
+        race->touched_seq = ++race_touch_seq_;
+
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
-            ActiveJob job;
-            job.chat_id = chatId;
-            job.req_id = myReqId;
-            job.cancel_flag = cancelFlag;
-            job.model_label = initialLabel;
-            job.status_tag = startStatus;
-            job.status_note = startStatus;
-            job.base_turns = snapshot;
-            active_jobs_[chatId] = std::move(job);
+            active_races_[chatId] = race;
+            pruneRacesLocked();
         }
 
         ctx_->show_answer_card(
@@ -1259,147 +2076,19 @@ class QuickAnswerPlugin : public IPlugin {
             formatTranscript(snapshot, startStatus)
         );
 
-        std::thread([this, storedText, rawImages, retryExistingLastTurn, initialModel, initialLabel,
-                     cfgSnapshot, autoFailover, thinkingLevel, showReasoning,
-                     willRunTexifyOcr, hasImages, chatId, myReqId, snapshot, cancelFlag]() mutable {
+        std::thread([this, race, rawImages, retryExistingLastTurn, initialModel, initialLabel,
+                     cfgSnapshot, autoFailover, thinkingLevel,
+                     willRunTexifyOcr, hasImages, chatId, myReqId, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
                 return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
             };
 
-            auto publishJobUpdate = [&](const std::wstring& modelLbl, const std::wstring& statusTag,
-                                        const std::wstring& statusNote, const std::wstring* partialOverride = nullptr) {
-                if (isCancelled()) return;
-                bool showNow = false;
-                std::wstring cardTitle, cardBody;
-                {
-                    std::lock_guard<std::mutex> lock(session_mtx_);
-                    auto it = active_jobs_.find(chatId);
-                    if (it == active_jobs_.end() || it->second.req_id != myReqId) return;
-                    it->second.model_label = modelLbl;
-                    it->second.status_tag = statusTag;
-                    it->second.status_note = statusNote;
-                    if (partialOverride) it->second.partial_text = *partialOverride;
-                    if (active_chat_id_ == chatId) {
-                        showNow = true;
-                        cardTitle = modelLbl + L" \u00B7 " + statusTag;
-                        cardBody = buildLiveJobTranscript(it->second);
-                    }
-                }
-                if (showNow && ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(cardTitle, cardBody);
-                }
-            };
-
-            auto showError = [&](const std::wstring& errTitle, const std::wstring& errMsg) {
-                if (isCancelled()) return;
-                bool stillActive = false;
-                std::vector<ChatTurn> cur;
-                {
-                    std::lock_guard<std::mutex> lock(session_mtx_);
-                    auto jit = active_jobs_.find(chatId);
-                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
-                        active_jobs_.erase(jit);
-                    }
-                    if (active_chat_id_ == chatId) {
-                        stillActive = true;
-                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
-                            turns_.pop_back();
-                        }
-                        cur = turns_;
-                    }
-                }
-                if (!stillActive) {
-                    std::vector<ChatTurn> bgErr = snapshot;
-                    bgErr.push_back({ false, L"**[" + errTitle + L"]** " + errMsg, {} });
-                    upsertSavedSession(chatId, L"", bgErr);
-                } else if (ctx_ && ctx_->show_answer_card) {
-                    ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
-                }
-            };
-
+            // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px)
             std::vector<std::wstring> savedImages;
-            std::wstring extractedOcrText;
+            std::vector<ChatTurn> snapshot = race->base_turns;
+            std::wstring storedText = race->stored_text;
 
-            auto tryOpenFallbackBang = [&]() -> bool {
-                std::wstring trig = AppConfig::trim(cfgSnapshot.ai_fallback_bang);
-                if (trig.empty()) return false;
-
-                std::wstring urlTmpl;
-                if (const BangDef* b = cfgSnapshot.findBangByTrigger(trig)) {
-                    urlTmpl = b->url_template;
-                } else if (AiModels::lowerCopy(trig) == L"ai") {
-                    urlTmpl = L"https://www.google.com/search?q={q}&udm=50";
-                }
-                if (urlTmpl.empty()) return false;
-
-                std::vector<std::wstring> dummyImgs;
-                std::wstring qQuote, qText;
-                parseIncomingPayload(storedText, dummyImgs, qQuote, qText);
-                std::wstring searchPrompt = qText;
-                if (!qQuote.empty()) {
-                    searchPrompt = qQuote + (searchPrompt.empty() ? L"" : (L" — " + searchPrompt));
-                }
-                searchPrompt = AppConfig::trim(searchPrompt);
-                if (!extractedOcrText.empty()) {
-                    if (searchPrompt.empty() || searchPrompt == L"Describe this image.") {
-                        searchPrompt = extractedOcrText;
-                    } else if (searchPrompt.find(extractedOcrText) == std::wstring::npos) {
-                        searchPrompt += L" " + extractedOcrText;
-                    }
-                }
-                if (searchPrompt.empty()) searchPrompt = L"Analyze this image";
-                if (searchPrompt.size() > 1800) searchPrompt.resize(1800);
-
-                // Option 1: If image(s) attached, copy the image to Windows clipboard so user can press Ctrl+V in Google AI Mode
-                const std::vector<std::wstring>& imgsToUse = !savedImages.empty() ? savedImages : rawImages;
-                for (const auto& ip : imgsToUse) {
-                    if (ShellUtils::isRealFilePath(ip)) {
-                        ShellUtils::copyImageFileToClipboard(ctx_ ? ctx_->main_hwnd : nullptr, ip);
-                        break;
-                    }
-                }
-
-                std::wstring url = urlTmpl;
-                std::wstring encoded = ShellUtils::urlEncode(searchPrompt);
-                size_t pos = url.find(L"{q}");
-                if (pos != std::wstring::npos) url.replace(pos, 3, encoded);
-                else url += encoded;
-                if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
-
-                // Clean up active job and unanswered user turn so chat history stays tidy
-                bool removeEmptySession = false;
-                {
-                    std::lock_guard<std::mutex> lock(session_mtx_);
-                    auto jit = active_jobs_.find(chatId);
-                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
-                        active_jobs_.erase(jit);
-                    }
-                    if (active_chat_id_ == chatId) {
-                        if (!turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
-                            turns_.pop_back();
-                        }
-                        removeEmptySession = turns_.empty();
-                    }
-                }
-                if (removeEmptySession && snapshot.size() <= 1) {
-                    std::lock_guard<std::mutex> lock(history_mtx_);
-                    saved_sessions_.erase(
-                        std::remove_if(saved_sessions_.begin(), saved_sessions_.end(),
-                            [chatId](const SavedSession& s) { return s.id == chatId; }),
-                        saved_sessions_.end()
-                    );
-                    saveSessionsLocked();
-                }
-
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                if (ctx_ && ctx_->hide_palette) {
-                    ctx_->hide_palette();
-                }
-                return true;
-            };
-
-            // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px to stay well under Groq/Gemini/NIM limits)
             if (retryExistingLastTurn) {
                 savedImages = rawImages;
             } else if (!rawImages.empty()) {
@@ -1426,29 +2115,33 @@ class QuickAnswerPlugin : public IPlugin {
                 }
                 if (!snapshot.empty() && snapshot.back().is_user) snapshot.back().images = savedImages;
                 {
-                    std::lock_guard<std::mutex> lock(session_mtx_);
-                    auto jit = active_jobs_.find(chatId);
-                    if (jit != active_jobs_.end() && jit->second.req_id == myReqId &&
-                        !jit->second.base_turns.empty() && jit->second.base_turns.back().is_user) {
-                        jit->second.base_turns.back().images = savedImages;
-                    }
-                    if (active_chat_id_ == chatId && !turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    race->base_turns = snapshot;
+                    race->saved_images = savedImages;
+                    race->prep_status = L"Thinking...";
+                }
+                {
+                    std::lock_guard<std::mutex> slk(session_mtx_);
+                    if (active_chat_id_ == chatId && active_chat_req_id_ == myReqId &&
+                        !turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
                         turns_.back().images = savedImages;
                     }
                 }
-                publishJobUpdate(initialLabel, L"Thinking...", L"Thinking...");
+                publishRaceToUiIfActive(race);
             }
 
-            // 1b. On-demand Texify OCR (one-shot qp_texify_ocr.exe -> exits immediately, 0 MB idle RAM!)
+            // 1b. On-demand Texify OCR (one-shot helper -> exits immediately)
             std::vector<ChatTurn> apiSnapshot = snapshot;
             if (willRunTexifyOcr) {
                 const std::vector<std::wstring>& ocrImgs = !savedImages.empty() ? savedImages : rawImages;
-                std::wstring ocrErr;
-                publishJobUpdate(initialLabel, L"OCR (Texify)...", L"Extracting text & equations with Texify...");
-                if (TexifyOcr::runOcrBatchSync(ocrImgs, extractedOcrText, ocrErr, cancelFlag.get()) &&
-                    !extractedOcrText.empty()) {
+                std::wstring ocrText, ocrErr;
+                {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    race->prep_status = L"Extracting text & equations with Texify...";
+                }
+                publishRaceToUiIfActive(race);
+                if (TexifyOcr::runOcrBatchSync(ocrImgs, ocrText, ocrErr, cancelFlag.get()) && !ocrText.empty()) {
                     hasImages = false;
-                    // Replace image with extracted text in BOTH the API request AND the visible USER query turn!
                     if (!apiSnapshot.empty() && apiSnapshot.back().is_user) {
                         std::vector<std::wstring> dummyI;
                         std::wstring uQuote, uQuest;
@@ -1459,48 +2152,50 @@ class QuickAnswerPlugin : public IPlugin {
                             merged += uQuote;
                             merged.push_back(kQuoteMark);
                         }
-                        if (uQuest.empty() || uQuest == L"Describe this image.") {
-                            merged += extractedOcrText;
-                        } else {
-                            merged += uQuest + L"\n\n" + extractedOcrText;
-                        }
+                        if (uQuest.empty() || uQuest == L"Describe this image.") merged += ocrText;
+                        else merged += uQuest + L"\n\n" + ocrText;
+
                         apiSnapshot.back().text = merged;
                         apiSnapshot.back().images.clear();
-
-                        if (!snapshot.empty() && snapshot.back().is_user) {
-                            snapshot.back().text = merged;
-                            snapshot.back().images.clear();
-                        }
+                        snapshot.back().text = merged;
+                        snapshot.back().images.clear();
                         std::wstring oldStored = storedText;
                         storedText = merged;
                         savedImages.clear();
-
                         {
-                            std::lock_guard<std::mutex> lock(session_mtx_);
-                            auto jit = active_jobs_.find(chatId);
-                            if (jit != active_jobs_.end() && jit->second.req_id == myReqId &&
-                                !jit->second.base_turns.empty() && jit->second.base_turns.back().is_user) {
-                                jit->second.base_turns.back().text = merged;
-                                jit->second.base_turns.back().images.clear();
-                            }
-                            if (active_chat_id_ == chatId && !turns_.empty() && turns_.back().is_user &&
-                                turns_.back().text == oldStored) {
+                            std::lock_guard<std::mutex> rlk(race->mtx);
+                            race->base_turns = snapshot;
+                            race->stored_text = merged;
+                            race->saved_images.clear();
+                            race->has_images = false;
+                            race->prep_status = L"Thinking...";
+                        }
+                        {
+                            std::lock_guard<std::mutex> slk(session_mtx_);
+                            if (active_chat_id_ == chatId && active_chat_req_id_ == myReqId &&
+                                !turns_.empty() && turns_.back().is_user && turns_.back().text == oldStored) {
                                 turns_.back().text = merged;
                                 turns_.back().images.clear();
                             }
                         }
                     }
-                    // Strip older turn images too so text-only models are never blocked
                     for (auto& trn : apiSnapshot) trn.images.clear();
-                    publishJobUpdate(initialLabel, L"Thinking...", L"Thinking...");
+                    publishRaceToUiIfActive(race);
                 } else {
                     if (isCancelled()) return;
-                    // Texify returned empty or failed -> seamlessly fall back to Vision model with the image
                     hasImages = !savedImages.empty() || !rawImages.empty();
-                    publishJobUpdate(initialLabel, L"Thinking...", L"Thinking (Vision)...");
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    race->has_images = hasImages;
+                    race->prep_status = L"Thinking (Vision)...";
                 }
             }
 
+            {
+                std::lock_guard<std::mutex> rlk(race->mtx);
+                race->saved_images = savedImages;
+                race->has_images = hasImages;
+                race->prepping = false;
+            }
             upsertSavedSession(chatId, initialModel, snapshot);
 
             std::unordered_map<std::wstring, std::string> imgB64Cache;
@@ -1523,333 +2218,178 @@ class QuickAnswerPlugin : public IPlugin {
             const size_t maxModelsToTry = autoFailover
                 ? static_cast<size_t>(std::clamp(cfgSnapshot.ai_max_failover_models, 2, 6))
                 : 1u;
-            if (candidates.size() > maxModelsToTry) {
-                candidates.resize(maxModelsToTry);
-            }
+            if (candidates.size() > maxModelsToTry) candidates.resize(maxModelsToTry);
+
             if (candidates.empty()) {
-                if (tryOpenFallbackBang()) return;
-                if (hasImages) {
-                    showError(L"Vision Model Disabled", L"Enable a Vision model (Groq qwen3.8-27b, Gemini, or NVIDIA Nemotron Super VL) in Settings -> AI Providers.");
-                } else {
-                    showError(L"No Enabled Models", L"Open Settings -> AI Providers -> Models to enable at least one model.");
+                if (tryOpenFallbackBangForRace(race)) return;
+                std::wstring title = hasImages ? L"Vision Model Disabled" : L"No Enabled Models";
+                std::wstring msg = hasImages
+                    ? L"Enable a Vision model (Groq qwen3.8-27b, Gemini, or NVIDIA Nemotron Super VL) in Settings -> AI Providers."
+                    : L"Open Settings -> AI Providers -> Models to enable at least one model.";
+                {
+                    std::lock_guard<std::mutex> lock(session_mtx_);
+                    auto rit = active_races_.find(chatId);
+                    if (rit != active_races_.end() && rit->second == race) active_races_.erase(rit);
+                    if (active_chat_id_ == chatId && active_chat_req_id_ == myReqId &&
+                        !turns_.empty() && turns_.back().is_user && turns_.back().text == storedText) {
+                        turns_.pop_back();
+                    }
+                }
+                if (ctx_ && ctx_->show_answer_card) {
+                    ctx_->show_answer_card(title, formatTranscript(race->base_turns, L"[Error] " + msg));
                 }
                 return;
             }
 
-            std::vector<std::wstring> triedKeys;
-            std::string finalAnswerUtf8;
-            int usedProvider = AI_PROVIDER_GROQ;
-            std::wstring usedModel;
-            bool succeeded = false;
-            bool lastNetOk = false;
-            DWORD lastStatus = 0;
-            std::string lastErrorBody;
-            std::wstring lastNetErr;
-            std::wstring lastFailReason;
-            int lastTriedProv = AI_PROVIDER_GROQ;
-            std::wstring lastTriedModelShort;
-            bool failedAuthProviders[AI_PROVIDER_COUNT]{ false, false, false };
+            const int hedgeWaitSec = hasImages
+                ? std::clamp(cfgSnapshot.ai_image_timeout_sec, 2, 20)
+                : std::clamp(cfgSnapshot.ai_text_timeout_sec, 1, 15);
+            const int reasonGraceSec = std::max(hedgeWaitSec * 2, 6);
 
-            for (size_t idx = 0; idx < candidates.size() && !succeeded && !isCancelled(); ++idx) {
+            std::vector<std::wstring> triedKeys;
+            bool launchedAny = false;
+
+            // 2. Hedged Coordinator Loop:
+            //    Launch Model i -> wait up to hedgeWaitSec -> if no answer yet, send it to background
+            //    (keep it running!) and immediately launch Model i+1 with the exact same command.
+            for (size_t idx = 0; idx < candidates.size() && !isCancelled(); ++idx) {
                 const ModelTarget target = candidates[idx];
-                if (failedAuthProviders[target.provider]) continue;
+                {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    if (race->has_any_content || race->stop_launching) break;
+                    if (race->failed_auth_providers[target.provider]) continue;
+                }
+
                 const std::wstring mKey = cooldownKey(target.provider, target.model);
                 if (std::find(triedKeys.begin(), triedKeys.end(), mKey) != triedKeys.end()) continue;
                 triedKeys.push_back(mKey);
 
                 const auto& pi = AiModels::providerInfo(target.provider);
-                lastTriedProv = target.provider;
-                lastTriedModelShort = std::wstring(pi.short_tag) + L" " + AiModels::shortModelName(target.model);
+                auto v = std::make_shared<RaceVariant>();
+                v->provider = target.provider;
+                v->model = target.model;
+                v->tab_label = formatTabLabel(target.provider, target.model);
+                v->pill_label = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
+                v->short_name = std::wstring(pi.short_tag) + L" " + AiModels::shortModelName(target.model);
+                v->accent = pi.color;
+                v->state = RaceVariant::State::Waiting;
+                v->status_tag = (idx == 0) ? L"Thinking..." : L"Trying backup...";
+                v->status_note = (idx == 0)
+                    ? L"Thinking..."
+                    : (L"Previous model(s) running in background \u00B7 trying " + std::wstring(pi.display_name) + L" " + v->pill_label + L"...");
 
-                const std::wstring pillLabel = AiModels::formatModelPillLabel(target.provider, target.model, thinkingLevel);
-                const bool hasBackups = autoFailover && (idx + 1 < candidates.size());
-                const int maxTries = 2;
-                bool useMinimalRetry = false;
-                bool useCompactHistory = false;
-                bool useNonStreamFallback = false;
-
-                for (int attempt = 0; attempt < maxTries && !succeeded && !isCancelled(); ++attempt) {
-                    if (idx > 0 && attempt == 0) {
-                        std::wstring routeMsg = lastFailReason.empty()
-                            ? (L"Routing to " + std::wstring(pi.display_name) + L" " + pillLabel + L"...")
-                            : (lastFailReason + L" -> Switching to " + std::wstring(pi.display_name) + L" " + pillLabel + L"...");
-                        publishJobUpdate(pillLabel, L"Switching...", routeMsg);
-                    }
-
-                    const bool nonStream = useNonStreamFallback;
-                    const std::string body = buildProviderRequestJson(
-                        apiSnapshot, target.provider, target.model, thinkingLevel, showReasoning,
-                        useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
-                    );
-
-                    std::string repContent;
-                    std::string repReasoning;
-                    lastErrorBody.clear();
-                    lastNetErr.clear();
-                    lastStatus = 0;
-                    int retryAfterSec = 0;
-                    bool sseEmbeddedError = false;
-
-                    std::vector<std::string> headers = {
-                        "Content-Type: application/json",
-                        nonStream ? "Accept: application/json" : "Accept: text/event-stream",
-                        "Cache-Control: no-cache",
-                        "Authorization: Bearer " + AppConfig::toUtf8(target.api_key)
-                    };
-
-                    std::string sseBuf;
-                    std::string rawRespAccum;
-                    const ULONGLONG reqStartTick = GetTickCount64();
-                    bool ttftRecorded = false;
-                    ULONGLONG lastUiTick = 0;
-                    ULONGLONG lastThinkTick = 0;
-
-                    auto processSseLine = [&](const std::string& rawLine) {
-                        std::string line = rawLine;
-                        if (!line.empty() && line.back() == '\r') line.pop_back();
-                        if (line.rfind("data:", 0) != 0) return;
-
-                        size_t start = 5;
-                        while (start < line.size() && line[start] == ' ') start++;
-                        std::string payload = line.substr(start);
-                        if (payload.empty() || payload == "[DONE]") return;
-
-                        if (hasTopLevelErrorObject(payload) && repContent.empty()) {
-                            sseEmbeddedError = true;
-                            lastErrorBody = payload;
-                            return;
-                        }
-
-                        bool changed = false;
-                        bool reasonArrived = false;
-                        std::string dc, dr;
-                        extractOpenAiDelta(payload, dc, dr);
-                        if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
-                        if (!dc.empty()) { repContent += dc; changed = true; }
-
-                        if ((changed || reasonArrived) && !ttftRecorded) {
-                            ttftRecorded = true;
-                            recordModelTtft(target.provider, target.model,
-                                static_cast<double>(std::max<ULONGLONG>(1, GetTickCount64() - reqStartTick)));
-                        }
-
-                        if (changed) {
-                            std::string disp = composeDisplayUtf8(repReasoning, repContent, showReasoning, false);
-                            if (!disp.empty()) {
-                                ULONGLONG now = GetTickCount64();
-                                if (lastUiTick == 0 || (now - lastUiTick) >= 45ULL) {
-                                    lastUiTick = now;
-                                    std::wstring dispW = AppConfig::fromUtf8(disp);
-                                    publishJobUpdate(pillLabel, L"Streaming...", L"", &dispW);
-                                }
-                            }
-                        } else if (reasonArrived && repContent.empty() && !showReasoning) {
-                            ULONGLONG now = GetTickCount64();
-                            if (lastThinkTick == 0 || (now - lastThinkTick) >= 280ULL) {
-                                lastThinkTick = now;
-                                publishJobUpdate(pillLabel, L"Reasoning...",
-                                    L"Thinking (" + std::to_wstring(repReasoning.size()) + L" chars)...");
-                            }
-                        }
-                    };
-
-                    const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
-                    const int firstByteTimeoutSec = hasImages
-                        ? std::clamp(cfgSnapshot.ai_image_timeout_sec, 2, 20)
-                        : std::clamp(cfgSnapshot.ai_text_timeout_sec, 1, 15);
-                    const int streamTimeoutSec = (hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 55 : 35;
-
-                    if (nonStream) {
-                        std::string respBody;
-                        lastNetOk = HttpUtils::httpsRequest(
-                            L"POST", pi.host, pi.chat_path, headers, body, firstByteTimeoutSec,
-                            respBody, lastStatus, lastNetErr
-                        );
-                        if (lastNetOk && lastStatus == 200) {
-                            if (hasTopLevelErrorObject(respBody)) {
-                                sseEmbeddedError = true;
-                                lastErrorBody = respBody;
-                            } else {
-                                extractOpenAiDelta(respBody, repContent, repReasoning);
-                            }
-                        } else {
-                            lastErrorBody = std::move(respBody);
-                        }
-                    } else {
-                        lastNetOk = HttpUtils::httpsStreamRequest(
-                            L"POST", pi.host, pi.chat_path, headers, body, streamTimeoutSec,
-                            [&](const char* data, size_t len) -> bool {
-                                if (rawRespAccum.size() < 262144) rawRespAccum.append(data, len);
-                                sseBuf.append(data, len);
-                                size_t nl = 0;
-                                while ((nl = sseBuf.find('\n')) != std::string::npos) {
-                                    processSseLine(sseBuf.substr(0, nl));
-                                    sseBuf.erase(0, nl + 1);
-                                }
-                                return true;
-                            },
-                            lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
-                            INTERNET_DEFAULT_HTTPS_PORT, true, firstByteTimeoutSec
-                        );
-                    }
-                    if (isCancelled()) return;
-
-                    if (lastNetOk && lastStatus == 200) {
-                        if (!nonStream && !sseBuf.empty()) processSseLine(sseBuf);
-                        if (repContent.empty() && repReasoning.empty() && !sseEmbeddedError &&
-                            !rawRespAccum.empty() && rawRespAccum.find('{') != std::string::npos &&
-                            rawRespAccum.find("data:") == std::string::npos) {
-                            if (hasTopLevelErrorObject(rawRespAccum)) {
-                                sseEmbeddedError = true;
-                                lastErrorBody = rawRespAccum;
-                            } else {
-                                extractOpenAiDelta(rawRespAccum, repContent, repReasoning);
-                            }
-                        }
-                        std::string finalCandidate = composeDisplayUtf8(repReasoning, repContent, showReasoning, true);
-                        if (!finalCandidate.empty()) {
-                            finalAnswerUtf8 = std::move(finalCandidate);
-                            usedProvider = target.provider;
-                            usedModel = target.model;
-                            succeeded = true;
-                            break;
-                        }
-                        if (sseEmbeddedError) {
-                            lastStatus = extractEmbeddedErrorStatus(lastErrorBody);
-                        } else if (attempt + 1 < maxTries) {
-                            useMinimalRetry = true;
-                            useNonStreamFallback = true;
-                            continue;
+                bool hasBackups = autoFailover && (idx + 1 < candidates.size());
+                {
+                    std::lock_guard<std::mutex> rlk(race->mtx);
+                    if (race->has_any_content || race->stop_launching) break;
+                    v->idx = static_cast<int>(race->variants.size());
+                    // Mark earlier waiting variants as backgrounded when hedging a new model
+                    for (auto& prev : race->variants) {
+                        if (prev->state == RaceVariant::State::Waiting && !prev->settled) {
+                            prev->in_background = true;
+                            prev->status_tag = L"In bg...";
+                            prev->status_note = L"Waiting in background for " + prev->short_name + L"...";
                         }
                     }
-
-                    std::wstring shortM = std::wstring(pi.short_tag) + L" " + AiModels::shortModelName(target.model);
-                    if (!lastNetOk) lastFailReason = shortM + L" (timeout/net)";
-                    else if (lastStatus == 200) lastFailReason = shortM + L" (empty reply)";
-                    else lastFailReason = shortM + L" (HTTP " + std::to_wstring(lastStatus) + L")";
-
-                    // Auth error (401): mark provider failed; fail over to OTHER providers if available!
-                    if (lastNetOk && lastStatus == 401) {
-                        failedAuthProviders[target.provider] = true;
-                        break;
+                    race->variants.push_back(v);
+                    race->active_workers++;
+                    race->last_tried_prov = target.provider;
+                    race->last_tried_model_short = v->short_name;
+                    if (!race->has_any_content && !race->user_selected) {
+                        race->selected_idx = v->idx;
                     }
+                }
+                launchedAny = true;
+                publishRaceToUiIfActive(race);
 
-                    // HTTP 403: on NVIDIA NIM specific models/vision can return 403; fail over to next model/provider!
-                    if (lastNetOk && lastStatus == 403) {
-                        if (target.provider == AI_PROVIDER_NVIDIA && hasBackups) {
-                            markModelCooldownMs(target.provider, target.model, 3600000ULL);
-                            break;
-                        }
-                        failedAuthProviders[target.provider] = true;
-                        break;
-                    }
+                spawnHedgedWorker(race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups);
 
-                    // HTTP 413 (Request Too Large): silently self-heal by trimming to latest turn & retrying once!
-                    if (lastNetOk && lastStatus == 413) {
-                        if (!useCompactHistory && attempt + 1 < maxTries) {
-                            useCompactHistory = true;
-                            continue;
-                        }
-                        break;
-                    }
+                // If this is the last candidate, no more hedges to launch — exit launch loop and wait cleanly
+                if (idx + 1 >= candidates.size()) break;
 
-                    // HTTP 400 / 422: if unavailable/decommissioned, block for session; else 1 minimal-payload retry
-                    if (lastNetOk && (lastStatus == 400 || lastStatus == 422)) {
-                        if (isModelDecommissionedOrUnsupported(lastErrorBody)) {
-                            markModelCooldownMs(target.provider, target.model, 86400000ULL);
-                            lastFailReason = shortM + L" (unavailable)";
-                            break;
-                        }
-                        if (!useMinimalRetry && attempt + 1 < maxTries) {
-                            useMinimalRetry = true;
-                            continue;
-                        }
-                        break;
+                // Wait up to hedgeWaitSec (exact Text/Image Wait) for this worker (or any earlier bg worker) to answer
+                const auto baseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(hedgeWaitSec);
+                const auto reasonDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(reasonGraceSec);
+                {
+                    std::unique_lock<std::mutex> rlk(race->mtx);
+                    while (!isCancelled() && !v->settled && !v->has_content && !race->has_any_content && !race->stop_launching) {
+                        auto targetDl = v->has_activity ? reasonDeadline : baseDeadline;
+                        if (std::chrono::steady_clock::now() >= targetDl) break;
+                        race->cv.wait_until(rlk, targetDl);
                     }
-
-                    // HTTP 429 / 498 / 500 / 502 / 503 / 504 / 404 / 410
-                    if (lastNetOk && isFailoverStatus(lastStatus)) {
-                        markModelCooldown(target.provider, target.model, lastStatus, retryAfterSec);
-                        if (hasBackups || !AppConfig::trim(cfgSnapshot.ai_fallback_bang).empty() ||
-                            lastStatus == 404 || lastStatus == 410) {
-                            break;
-                        }
-                        if (attempt + 1 < maxTries) {
-                            int waitMs = (retryAfterSec > 0 && retryAfterSec <= 6) ? (retryAfterSec * 1000) : 900;
-                            publishJobUpdate(pillLabel, L"Retrying...",
-                                std::wstring(pi.display_name) + L" busy (HTTP " + std::to_wstring(lastStatus) + L") — retrying in " +
-                                std::to_wstring(std::max(1, waitMs / 1000)) + L"s...");
-                            if (!sleepInterruptible(waitMs, cancelFlag)) return;
-                            continue;
-                        }
-                        break;
+                    if (race->has_any_content || race->stop_launching) break;
+                    if (!v->settled && !v->has_content) {
+                        // Timeout expired without response -> move this model to background (keep it alive!)
+                        v->in_background = true;
+                        v->status_tag = L"In bg...";
+                        v->status_note = L"Moved to background after " + std::to_wstring(hedgeWaitSec) + L"s \u00B7 still waiting...";
                     }
-
-                    // Network / WinHTTP first-response timeout -> switch immediately to next model (or AI Bang fallback)
-                    if (!lastNetOk) {
-                        if (lastNetErr.find(L"12002") != std::wstring::npos) {
-                            markModelCooldownMs(target.provider, target.model, 15000ULL);
-                        }
-                        break;
-                    }
-                    break;
                 }
             }
 
-            if (isCancelled()) return;
-
-            if (!succeeded) {
-                if (tryOpenFallbackBang()) {
-                    return;
-                }
-                const auto& lpi = AiModels::providerInfo(lastTriedProv);
-                if (!lastNetOk) {
-                    showError(L"Connection Error", lastNetErr);
-                } else if (lastStatus == 401 || lastStatus == 403) {
-                    std::wstring hint = (lastTriedProv == AI_PROVIDER_NVIDIA && lastStatus == 403)
-                        ? L"NVIDIA NIM returned HTTP 403 (check Public API Endpoints permission at build.nvidia.com or try another provider)."
-                        : (std::wstring(lpi.display_name) + L" rejected your API key (HTTP " + std::to_wstring(lastStatus) + L"). Update it in Settings -> AI Providers.");
-                    showError(L"Auth Error", hint);
-                } else if (lastStatus != 200) {
-                    std::string err = extractJsonStringField(lastErrorBody, "message");
-                    if (err.empty()) err = extractJsonStringField(lastErrorBody, "detail");
-                    std::wstring errW = err.empty()
-                        ? (L"HTTP Error " + std::to_wstring(lastStatus))
-                        : (L"HTTP " + std::to_wstring(lastStatus) + L": " + AppConfig::fromUtf8(err));
-                    if (!lastTriedModelShort.empty()) errW = lastTriedModelShort + L" - " + errW;
-                    showError(std::wstring(lpi.display_name) + L" API Error", errW);
-                } else {
-                    showError(L"Empty Reply", std::wstring(lpi.display_name) + L" returned an empty response.");
-                }
-                return;
-            }
-
-            appendChatHistoryTxt(usedProvider, usedModel, storedText, savedImages.size(), finalAnswerUtf8);
-            std::wstring ansW = AppConfig::fromUtf8(finalAnswerUtf8);
-
-            std::vector<ChatTurn> completed = snapshot;
-            completed.push_back({ false, ansW, {} });
-
-            bool stillActive = false;
+            // 3. No more candidates to launch — mark stop_launching = true; if all workers already failed, finalize now!
+            bool finalizeNow = false;
             {
-                std::lock_guard<std::mutex> lock(session_mtx_);
-                auto jit = active_jobs_.find(chatId);
-                if (jit != active_jobs_.end() && jit->second.req_id == myReqId) {
-                    active_jobs_.erase(jit);
-                }
-                if (active_chat_id_ == chatId) {
-                    stillActive = true;
-                    turns_ = completed;
+                std::lock_guard<std::mutex> rlk(race->mtx);
+                race->stop_launching = true;
+                if (!launchedAny || (!race->has_any_content && race->active_workers == 0 && !isCancelled())) {
+                    finalizeNow = true;
                 }
             }
-
-            upsertSavedSession(chatId, usedModel, completed);
-
-            std::wstring finalTag = AiModels::formatModelPillLabel(usedProvider, usedModel, thinkingLevel);
-            if (stillActive && ctx_ && ctx_->show_answer_card) {
-                ctx_->show_answer_card(finalTag, formatTranscript(completed));
+            if (finalizeNow) {
+                finalizeAllFailedRace(race);
             }
         }).detach();
+    }
+
+    void switchActiveVariant(int targetIdx) {
+        std::shared_ptr<RaceSession> race;
+        {
+            std::lock_guard<std::mutex> slk(session_mtx_);
+            if (active_chat_id_ == 0) return;
+            auto rit = active_races_.find(active_chat_id_);
+            if (rit == active_races_.end()) return;
+            race = rit->second;
+        }
+        if (!race) return;
+
+        std::wstring title, body;
+        std::vector<ChatTurn> saveTurns;
+        std::wstring saveModel;
+        bool shouldSave = false;
+        bool changed = false;
+
+        {
+            std::lock_guard<std::mutex> rlk(race->mtx);
+            if (targetIdx < 0 || targetIdx >= static_cast<int>(race->variants.size())) return;
+            changed = true;
+            race->selected_idx = targetIdx;
+            race->user_selected = true;
+            race->touched_seq = ++race_touch_seq_;
+            renderRaceLocked(*race, title, body);
+
+            const auto& sel = race->variants[static_cast<size_t>(targetIdx)];
+            if (!sel->text.empty()) {
+                saveTurns = race->base_turns;
+                saveTurns.push_back({ false, sel->text, {} });
+                saveModel = sel->model;
+                shouldSave = (sel->state == RaceVariant::State::Done || sel->state == RaceVariant::State::Stopped);
+            }
+        }
+        if (!changed) return;
+
+        if (!saveTurns.empty()) {
+            std::lock_guard<std::mutex> slk(session_mtx_);
+            if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                turns_ = saveTurns;
+            }
+        }
+        if (shouldSave) {
+            upsertSavedSession(race->chat_id, saveModel, saveTurns);
+        }
+        if (ctx_ && ctx_->show_answer_card) {
+            ctx_->show_answer_card(title, body);
+        }
     }
 
 public:
@@ -1886,16 +2426,26 @@ public:
         turns_.clear();
         active_chat_id_ = 0;
         active_chat_req_id_ = 0;
+        pruneRacesLocked();
     }
 
     bool isGeneratingActiveChat() const override {
-        std::lock_guard<std::mutex> lock(session_mtx_);
-        return (active_chat_id_ != 0 && active_jobs_.count(active_chat_id_) > 0);
+        std::shared_ptr<RaceSession> race;
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            if (active_chat_id_ == 0) return false;
+            auto rit = active_races_.find(active_chat_id_);
+            if (rit == active_races_.end()) return false;
+            race = rit->second;
+        }
+        std::lock_guard<std::mutex> rlk(race->mtx);
+        return isRaceActivelyGeneratingLocked(*race);
     }
 
     bool canRetryActiveChat() const override {
+        if (isGeneratingActiveChat()) return false;
         std::lock_guard<std::mutex> lock(session_mtx_);
-        if (active_chat_id_ == 0 || active_jobs_.count(active_chat_id_) > 0 || turns_.empty()) return false;
+        if (active_chat_id_ == 0 || turns_.empty()) return false;
         for (const auto& t : turns_) {
             if (t.is_user) return true;
         }
@@ -1904,10 +2454,11 @@ public:
 
     void retryActiveChatWithModel(int provider, const std::wstring& model) override {
         if (!ctx_ || !ctx_->config || model.empty()) return;
+        if (isGeneratingActiveChat()) return;
         int p = AppConfig::clampProvider(provider);
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
-            if (active_chat_id_ == 0 || active_jobs_.count(active_chat_id_) > 0 || turns_.empty()) return;
+            if (active_chat_id_ == 0 || turns_.empty()) return;
             while (!turns_.empty() && !turns_.back().is_user) turns_.pop_back();
             if (turns_.empty()) return;
         }
@@ -1919,47 +2470,57 @@ public:
     }
 
     void stopActiveGeneration() override {
-        uint64_t chatId = 0;
-        ActiveJob stoppedJob;
-        bool found = false;
+        std::shared_ptr<RaceSession> race;
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             if (active_chat_id_ == 0) return;
-            auto it = active_jobs_.find(active_chat_id_);
-            if (it == active_jobs_.end()) return;
-            chatId = active_chat_id_;
-            if (it->second.cancel_flag) it->second.cancel_flag->store(true, std::memory_order_relaxed);
-            stoppedJob = std::move(it->second);
-            active_jobs_.erase(it);
-            found = true;
+            auto rit = active_races_.find(active_chat_id_);
+            if (rit == active_races_.end()) return;
+            race = rit->second;
         }
-        if (!found) return;
+        if (!race) return;
 
-        int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
-        std::wstring activeModel = (ctx_ && ctx_->config) ? ctx_->config->providerModel(ap) : L"";
-        std::wstring activeThink = (ctx_ && ctx_->config) ? ctx_->config->ai_thinking_level : L"low";
-        std::wstring cleanTitle = AiModels::formatModelPillLabel(ap, activeModel, activeThink);
+        if (race->cancel_flag) race->cancel_flag->store(true, std::memory_order_relaxed);
+        race->cv.notify_all();
 
-        std::vector<ChatTurn> finalTurns = stoppedJob.base_turns;
-        if (!stoppedJob.partial_text.empty()) {
-            finalTurns.push_back({ false, stoppedJob.partial_text + L"\n\n*(Stopped)*", {} });
-            {
-                std::lock_guard<std::mutex> lock(session_mtx_);
-                if (active_chat_id_ == chatId) turns_ = finalTurns;
+        std::wstring title, body;
+        std::vector<ChatTurn> finalTurns;
+        std::wstring saveModel;
+        bool hasSavedText = false;
+
+        {
+            std::lock_guard<std::mutex> rlk(race->mtx);
+            race->stop_launching = true;
+            race->prepping = false;
+            for (auto& v : race->variants) {
+                if (v->state == RaceVariant::State::Waiting || v->state == RaceVariant::State::Streaming) {
+                    v->state = RaceVariant::State::Stopped;
+                    v->status_tag = L"Stopped";
+                }
             }
-            upsertSavedSession(chatId, activeModel, finalTurns);
-            if (ctx_ && ctx_->show_answer_card) {
-                ctx_->show_answer_card(cleanTitle, formatTranscript(finalTurns));
-            }
-        } else {
-            {
-                std::lock_guard<std::mutex> lock(session_mtx_);
-                if (active_chat_id_ == chatId) turns_ = finalTurns;
-            }
-            if (ctx_ && ctx_->show_answer_card) {
-                ctx_->show_answer_card(cleanTitle, formatTranscript(finalTurns, L"Stopped."));
+            renderRaceLocked(*race, title, body);
+            finalTurns = race->base_turns;
+            if (!race->variants.empty()) {
+                int si = std::clamp(race->selected_idx, 0, static_cast<int>(race->variants.size()) - 1);
+                const auto& sel = race->variants[static_cast<size_t>(si)];
+                if (!sel->text.empty()) {
+                    std::wstring t = sel->text;
+                    if (t.find(L"*(Stopped)*") == std::wstring::npos) t += L"\n\n*(Stopped)*";
+                    finalTurns.push_back({ false, std::move(t), {} });
+                    saveModel = sel->model;
+                    hasSavedText = true;
+                }
             }
         }
+
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                turns_ = finalTurns;
+            }
+        }
+        if (hasSavedText) upsertSavedSession(race->chat_id, saveModel, finalTurns);
+        if (ctx_ && ctx_->show_answer_card) ctx_->show_answer_card(title, body);
     }
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
@@ -1978,6 +2539,12 @@ public:
 
     void query(const std::wstring& text, const std::optional<ChipInfo>& active_chip,
                std::vector<SearchResult>& out) override {
+        // Zero-ABI-change variant switcher channel from PaletteWindow top tabs / Ctrl+Tab
+        if (text.size() > 8 && text[0] == kVarBarMark && text.compare(1, 7, L"SWITCH:") == 0) {
+            int idx = _wtoi(text.c_str() + 8);
+            switchActiveVariant(idx);
+            return;
+        }
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
 
         int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
@@ -2018,9 +2585,7 @@ public:
             snap = saved_sessions_;
         }
 
-        if (snap.empty()) {
-            return;
-        }
+        if (snap.empty()) return;
 
         size_t limit = std::min<size_t>(snap.size(), kMaxSavedSessions);
         for (size_t i = 0; i < limit; ++i) {
@@ -2033,8 +2598,15 @@ public:
             std::wstring liveStatus;
             {
                 std::lock_guard<std::mutex> lock(session_mtx_);
-                auto jit = active_jobs_.find(sess.id);
-                if (jit != active_jobs_.end()) liveStatus = jit->second.status_tag;
+                auto rit = active_races_.find(sess.id);
+                if (rit != active_races_.end()) {
+                    std::lock_guard<std::mutex> rlk(rit->second->mtx);
+                    if (isRaceActivelyGeneratingLocked(*rit->second)) {
+                        liveStatus = rit->second->variants.empty()
+                            ? rit->second->prep_status
+                            : rit->second->variants[std::clamp(rit->second->selected_idx, 0, (int)rit->second->variants.size() - 1)]->status_tag;
+                    }
+                }
             }
             size_t msgCount = sess.turns.size();
             std::wstring meta = !liveStatus.empty()

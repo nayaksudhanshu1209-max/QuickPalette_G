@@ -47,6 +47,9 @@ public:
     static constexpr int QUOTE_BAR_H = 34;
     static constexpr int ATTACH_BAR_H = 54;
     static constexpr int PREVIEW_HDR_H = 30;
+    static constexpr int VARIANT_BAR_H = 30;
+    static constexpr wchar_t kVarSep = 0x19;
+    static constexpr wchar_t kVarBarMark = 0x1B;
     static constexpr int MAX_AI_IMAGES = 3; // Safe shared vision cap across Groq, NVIDIA NIM & Gemini
     static constexpr int AI_INPUT_VISIBLE_LINES = 2;
     static constexpr int AI_TOOLBAR_H = 30;
@@ -178,6 +181,18 @@ public:
     RECT ocr_preview_copy_rc_{};
     RECT ocr_preview_close_rc_{};
     RECT query_preview_btn_rc_{};
+
+    // Multi-model hedged response switcher bar (shown at top of chat response when >= 2 models are running/ready)
+    struct ResponseTab {
+        int idx = 0;
+        std::wstring label;
+        wchar_t state = L'W'; // W=waiting/bg, S=streaming, D=done, E=error, X=stopped
+        bool active = false;
+        COLORREF color = RGB(99, 179, 237);
+        RECT rc{};
+    };
+    std::vector<ResponseTab> response_tabs_;
+    int active_response_tab_idx_ = -1;
     RECT ai_back_btn_rc_{};
     RECT attach_btn_rc_{};
     RECT retry_btn_rc_{};
@@ -399,10 +414,86 @@ public:
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
+    static std::wstring stripAndParseVariantBar(const std::wstring& raw,
+                                                std::vector<ResponseTab>& outTabs,
+                                                int& outActiveIdx) {
+        outTabs.clear();
+        outActiveIdx = -1;
+        if (raw.size() < 2 || raw[0] != kVarBarMark) return raw;
+        size_t closePos = raw.find(kVarBarMark, 1);
+        if (closePos == std::wstring::npos) return raw;
+
+        std::wstring header = raw.substr(1, closePos - 1);
+        size_t cur = 0;
+        while (cur <= header.size()) {
+            size_t sep = header.find(kVarSep, cur);
+            std::wstring entry = (sep == std::wstring::npos) ? header.substr(cur) : header.substr(cur, sep - cur);
+            if (!entry.empty()) {
+                std::vector<std::wstring> fields;
+                size_t fp = 0;
+                while (fp <= entry.size()) {
+                    size_t fsep = entry.find(QpMarkdown::kFieldMark, fp);
+                    fields.push_back((fsep == std::wstring::npos) ? entry.substr(fp) : entry.substr(fp, fsep - fp));
+                    if (fsep == std::wstring::npos) break;
+                    fp = fsep + 1;
+                }
+                if (fields.size() >= 4) {
+                    ResponseTab t;
+                    t.idx = _wtoi(fields[0].c_str());
+                    t.label = fields[1];
+                    t.state = fields[2].empty() ? L'W' : fields[2][0];
+                    t.active = (fields[3] == L"1");
+                    if (fields.size() >= 5 && !fields[4].empty()) {
+                        t.color = static_cast<COLORREF>(_wcstoul(fields[4].c_str(), nullptr, 10));
+                    }
+                    if (t.active) outActiveIdx = t.idx;
+                    outTabs.push_back(std::move(t));
+                }
+            }
+            if (sep == std::wstring::npos) break;
+            cur = sep + 1;
+        }
+        return raw.substr(closePos + 1);
+    }
+
+    void switchResponseTab(int tabIdx) {
+        if (!plugins) return;
+        std::wstring cmd = std::wstring(1, kVarBarMark) + L"SWITCH:" + std::to_wstring(tabIdx);
+        std::vector<SearchResult> dummy;
+        for (auto& p : *plugins) {
+            if (p) p->query(cmd, active_chip, dummy);
+        }
+    }
+
+    void cycleResponseTab(int delta) {
+        std::vector<ResponseTab> tabs;
+        int curActive = -1;
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            tabs = response_tabs_;
+            curActive = active_response_tab_idx_;
+        }
+        if (tabs.size() < 2) return;
+        size_t pos = 0;
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            if (tabs[i].active || tabs[i].idx == curActive) { pos = i; break; }
+        }
+        int n = static_cast<int>(tabs.size());
+        int nextPos = ((static_cast<int>(pos) + delta) % n + n) % n;
+        switchResponseTab(tabs[static_cast<size_t>(nextPos)].idx);
+    }
+
     void receiveAnswerCard(const std::wstring& title, const std::wstring& body) {
+        std::vector<ResponseTab> parsedTabs;
+        int parsedActiveIdx = -1;
+        std::wstring cleanBody = stripAndParseVariantBar(body, parsedTabs, parsedActiveIdx);
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             bool wasOpen = answer_open;
+            int prevActiveIdx = active_response_tab_idx_;
+            bool sameVisibleBody = (wasOpen && cleanBody == answer_body);
+            bool tabChanged = (wasOpen && parsedTabs.size() >= 2 && parsedActiveIdx != prevActiveIdx && parsedActiveIdx != -1);
+
             bool isStreaming = (title.find(L"Streaming") != std::wstring::npos);
             bool isNewPrompt = (title.find(L"Thinking") != std::wstring::npos ||
                                 title.find(L"Preparing") != std::wstring::npos);
@@ -410,12 +501,19 @@ public:
                             answer_title.find(L"Thinking") != std::wstring::npos ||
                             answer_title.find(L"Preparing") != std::wstring::npos ||
                             answer_title.find(L"Reasoning") != std::wstring::npos ||
-                            answer_title.find(L"Switching") != std::wstring::npos);
+                            answer_title.find(L"Switching") != std::wstring::npos ||
+                            answer_title.find(L"In bg") != std::wstring::npos);
             bool isOpenedChat = (!isStreaming && !wasBusy);
+
             answer_title = title;
-            answer_body = body;
+            answer_body = cleanBody;
+            response_tabs_ = std::move(parsedTabs);
+            active_response_tab_idx_ = parsedActiveIdx;
             answer_open = true;
-            if (!wasOpen || isNewPrompt || isOpenedChat) {
+
+            if (sameVisibleBody && !tabChanged) {
+                // Background model tab updated status/dot only — keep user's current scroll untouched!
+            } else if (!wasOpen || tabChanged || isNewPrompt || isOpenedChat) {
                 user_scrolled_chat_ = false;
                 answer_auto_scroll = true;
             } else {
@@ -601,6 +699,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            response_tabs_.clear();
+            active_response_tab_idx_ = -1;
             answer_scroll = 0.0f;
             target_scroll = 0.0f;
             answer_max_scroll = 0.0f;
@@ -716,6 +816,8 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(answer_mtx);
                     answer_open = false;
+                    response_tabs_.clear();
+                    active_response_tab_idx_ = -1;
                     answer_scroll = target_scroll = answer_max_scroll = 0.0f;
                     answer_auto_scroll = true;
                     user_scrolled_chat_ = false;
@@ -764,6 +866,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            response_tabs_.clear();
+            active_response_tab_idx_ = -1;
             answer_scroll = 0.0f;
             target_scroll = 0.0f;
             answer_max_scroll = 0.0f;
@@ -848,6 +952,8 @@ public:
             {
                 std::lock_guard<std::mutex> lock(answer_mtx);
                 answer_open = false;
+                response_tabs_.clear();
+                active_response_tab_idx_ = -1;
                 answer_scroll = 0.0f;
                 target_scroll = 0.0f;
                 answer_max_scroll = 0.0f;
@@ -881,6 +987,8 @@ public:
             if (!keepBangImages) clearAttachments();
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            response_tabs_.clear();
+            active_response_tab_idx_ = -1;
             answer_scroll = 0.0f;
             target_scroll = 0.0f;
             answer_max_scroll = 0.0f;
@@ -1609,6 +1717,8 @@ private:
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             answer_open = false;
+            response_tabs_.clear();
+            active_response_tab_idx_ = -1;
             answer_scroll = 0.0f;
             target_scroll = 0.0f;
             answer_max_scroll = 0.0f;
@@ -2697,6 +2807,7 @@ private:
 
         bool isPrev = ocr_preview_open_;
         bool isAns = false;
+        bool hasVarBar = false;
         std::wstring bodyCopy;
         bool autoScroll = false;
         if (isPrev) {
@@ -2709,12 +2820,13 @@ private:
             if (isAns) {
                 bodyCopy = answer_body;
                 autoScroll = answer_auto_scroll;
+                hasVarBar = (response_tabs_.size() >= 2);
             }
         }
         if (isAns) {
             RECT wa = getActiveWorkArea();
             int workH = wa.bottom - wa.top;
-            int clipBarH = isPrev ? PREVIEW_HDR_H : 0;
+            int clipBarH = isPrev ? PREVIEW_HDR_H : (hasVarBar ? VARIANT_BAR_H : 0);
             int anchorCapH = maxAnchoredHeight(wa);
             bool useCustomAiH = (role_ == WindowRole::Ai && ai_custom_h_ > 0);
             int maxWindowH = useCustomAiH
@@ -3174,6 +3286,8 @@ private:
     void renderToBackbuffer(int w, int h) {
         bool isPrev = ocr_preview_open_;
         bool isAns = false;
+        bool hasVarBar = false;
+        std::vector<ResponseTab> tabsSnap;
         std::wstring tCopy, bCopy;
         if (isPrev) {
             isAns = true;
@@ -3186,6 +3300,8 @@ private:
             if (isAns) {
                 tCopy = answer_title;
                 bCopy = answer_body;
+                tabsSnap = response_tabs_;
+                hasVarBar = (tabsSnap.size() >= 2);
             }
         }
 
@@ -3208,7 +3324,7 @@ private:
             drag_bar_rc_ = { dHitX, 0, dHitX + dHitW, DRAG_BAR_STRIP_H + 2 };
         }
 
-        int clipBarH = isPrev ? PREVIEW_HDR_H : 0;
+        int clipBarH = isPrev ? PREVIEW_HDR_H : (hasVarBar ? VARIANT_BAR_H : 0);
         ocr_preview_copy_rc_ = { 0, 0, 0, 0 };
         ocr_preview_close_rc_ = { 0, 0, 0, 0 };
         float prevHdrTop = 0.0f;
@@ -3268,6 +3384,35 @@ private:
         float fTitle = std::max(12.0f, fInput - 1.5f);
         float fSub   = std::max(10.5f, fInput - 4.0f);
         gdi_fonts_.ensure(config->font_family, config->font_size);
+
+        // Compute clickable tab rects for the multi-model response switcher bar
+        if (hasVarBar) {
+            float barX = (float)(pad + 8);
+            float barW = (float)std::max(140, w - (pad * 2 + 24));
+            float gap = 6.0f;
+            float maxTotal = barW - gap * static_cast<float>(tabsSnap.size() - 1);
+            std::vector<float> desiredWs(tabsSnap.size(), 60.0f);
+            float sumW = 0.0f;
+            for (size_t i = 0; i < tabsSnap.size(); ++i) {
+                float tw = measureGdiTextW(win_buf_dc, gdi_fonts_.meta, tabsSnap[i].label);
+                desiredWs[i] = std::clamp(std::round(tw) + 28.0f, 56.0f, 185.0f);
+                sumW += desiredWs[i];
+            }
+            float scale = (sumW > maxTotal && sumW > 1.0f) ? (maxTotal / sumW) : 1.0f;
+            float cx = barX;
+            float pillY = prevHdrTop + 2.0f;
+            float pillH = 22.0f;
+            for (size_t i = 0; i < tabsSnap.size(); ++i) {
+                float pw = std::max(44.0f, std::floor(desiredWs[i] * scale));
+                tabsSnap[i].rc = { static_cast<LONG>(cx), static_cast<LONG>(pillY),
+                                   static_cast<LONG>(cx + pw), static_cast<LONG>(pillY + pillH) };
+                cx += pw + gap;
+            }
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            if (response_tabs_.size() == tabsSnap.size()) {
+                for (size_t i = 0; i < tabsSnap.size(); ++i) response_tabs_[i].rc = tabsSnap[i].rc;
+            }
+        }
 
         // Precompute header / composer geometry using exact GDI font metrics
         bool hideHdr = isHeaderHidden();
@@ -3846,6 +3991,54 @@ private:
                 };
                 drawMiniBtn(ocr_preview_copy_rc_, ocr_preview_copied_);
                 drawMiniBtn(ocr_preview_close_rc_, false);
+            } else if (hasVarBar) {
+                float pBarX = (float)(pad + 8);
+                float pBarW = (float)std::max(140, w - (pad * 2 + 24));
+                Gdiplus::Pen pDiv(Gdiplus::Color(28, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                g.DrawLine(&pDiv, pBarX, prevHdrTop + (float)VARIANT_BAR_H - 2.0f, pBarX + pBarW, prevHdrTop + (float)VARIANT_BAR_H - 2.0f);
+
+                for (const auto& t : tabsSnap) {
+                    float tx = (float)t.rc.left;
+                    float ty = (float)t.rc.top;
+                    float tw = (float)(t.rc.right - t.rc.left);
+                    float th = (float)(t.rc.bottom - t.rc.top);
+                    if (tw < 10.0f) continue;
+
+                    BYTE tr = GetRValue(t.color), tg = GetGValue(t.color), tb = GetBValue(t.color);
+                    Gdiplus::GraphicsPath tp;
+                    addRoundedRect(tp, tx, ty, tw, th, 6.0f);
+                    if (t.active) {
+                        Gdiplus::SolidBrush fill(Gdiplus::Color(isLight ? 38 : 48, tr, tg, tb));
+                        Gdiplus::Pen brd(Gdiplus::Color(175, tr, tg, tb), 1.15f);
+                        g.FillPath(&fill, &tp);
+                        g.DrawPath(&brd, &tp);
+                    } else {
+                        Gdiplus::SolidBrush fill(Gdiplus::Color(isLight ? 16 : 20, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen brd(Gdiplus::Color(isLight ? 30 : 32, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&fill, &tp);
+                        g.DrawPath(&brd, &tp);
+                    }
+
+                    // Status dot (S=streaming provider color, W=hollow bg ring, D=emerald done, E=red error, X=muted stopped)
+                    float dotX = tx + 8.0f;
+                    float dotY = ty + (th - 6.0f) * 0.5f;
+                    if (t.state == L'D') {
+                        Gdiplus::SolidBrush db(Gdiplus::Color(245, 52, 211, 153));
+                        g.FillEllipse(&db, dotX, dotY, 6.0f, 6.0f);
+                    } else if (t.state == L'S') {
+                        Gdiplus::SolidBrush db(Gdiplus::Color(255, tr, tg, tb));
+                        g.FillEllipse(&db, dotX, dotY, 6.0f, 6.0f);
+                    } else if (t.state == L'W') {
+                        Gdiplus::Pen ring(Gdiplus::Color(215, tr, tg, tb), 1.35f);
+                        g.DrawEllipse(&ring, dotX + 0.5f, dotY + 0.5f, 5.0f, 5.0f);
+                    } else if (t.state == L'E') {
+                        Gdiplus::SolidBrush db(Gdiplus::Color(235, 248, 113, 113));
+                        g.FillEllipse(&db, dotX, dotY, 6.0f, 6.0f);
+                    } else {
+                        Gdiplus::SolidBrush db(QpMarkdown::toGdipColor(mutCol, 180));
+                        g.FillEllipse(&db, dotX, dotY, 6.0f, 6.0f);
+                    }
+                }
             }
 
             // Attachment Strip: Raw thumbnail -> Processing spinner card -> Clickable Extracted-Text chip (replaces image!)
@@ -4262,6 +4455,15 @@ private:
                 drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, L"Close",
                     (float)ocr_preview_close_rc_.left, (float)ocr_preview_close_rc_.top,
                     (float)(ocr_preview_close_rc_.right - ocr_preview_close_rc_.left), 22.0f, 1, true, false);
+            } else if (hasVarBar) {
+                for (const auto& t : tabsSnap) {
+                    float tw = (float)(t.rc.right - t.rc.left);
+                    if (tw < 24.0f) continue;
+                    COLORREF lblCol = t.active ? fgCol : (t.state == L'D' ? softMutCol : mutCol);
+                    drawGdiTextBox(win_buf_dc, t.active ? gdi_fonts_.pill : gdi_fonts_.meta, lblCol, t.label,
+                        (float)t.rc.left + 18.0f, (float)t.rc.top,
+                        std::max(10.0f, tw - 24.0f), 22.0f, 0, true, true);
+                }
             }
 
             // Attachment chips ClearType text (Processing / Extracted-Text snippet) + right badge
@@ -5240,6 +5442,10 @@ private:
                 return 0;
             }
             if (wp == VK_TAB) {
+                if (ctrl && ansOpen && !self->ocr_preview_open_) {
+                    self->cycleResponseTab(shift ? -1 : 1);
+                    return 0;
+                }
                 self->flushPendingQuery();
                 if (!self->current_ghost.empty() && !ansOpen) {
                     self->caret_pos = self->sel_anchor = self->input_text.size();
@@ -5313,6 +5519,8 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(self->answer_mtx);
                         self->answer_open = false;
+                        self->response_tabs_.clear();
+                        self->active_response_tab_idx_ = -1;
                         self->answer_scroll = 0.0f;
                         self->target_scroll = 0.0f;
                         self->answer_max_scroll = 0.0f;
@@ -5401,6 +5609,23 @@ private:
                     }
                 }
                 return 0;
+            }
+
+            // Multi-model response switcher bar clicks
+            if (!self->ocr_preview_open_ && self->isAnswerOpen()) {
+                int clickedTabIdx = -1;
+                {
+                    std::lock_guard<std::mutex> lock(self->answer_mtx);
+                    if (self->response_tabs_.size() >= 2) {
+                        for (const auto& t : self->response_tabs_) {
+                            if (PtInRect(&t.rc, pt)) { clickedTabIdx = t.idx; break; }
+                        }
+                    }
+                }
+                if (clickedTabIdx >= 0) {
+                    self->switchResponseTab(clickedTabIdx);
+                    return 0;
+                }
             }
 
             // Preview Header Bar clicks (Copy / Close)
