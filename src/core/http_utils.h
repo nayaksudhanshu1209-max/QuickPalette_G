@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <iterator>
 #include <cwctype>
+#include <cstdint>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -415,6 +416,25 @@ namespace HttpUtils {
     }
 
     namespace Detail {
+        enum class StreamPhase : uint8_t {
+            Connecting = 0,     // DNS + TCP + TLS + HTTP POST upload (separate from server Text Wait)
+            WaitingHeaders,     // Server received POST -> exact firstByteTimeoutSec clock ticks HERE
+            WaitingFirstChunk,  // HTTP 200 OK headers arrived -> grace window for first SSE data: frame
+            Streaming           // First data byte received -> full streamRecvMs
+        };
+
+        struct StreamWatchState {
+            std::mutex mtx;
+            std::condition_variable cv;
+            HINTERNET req = nullptr;
+            StreamPhase phase = StreamStreamPhase::Connecting;
+            std::chrono::steady_clock::time_point deadline;
+            bool finished = false;
+            bool timed_out = false;
+            StreamPhase timeout_phase = StreamStreamPhase::Connecting;
+            bool cancelled = false;
+        };
+
         inline bool httpsStreamRequestOnce(const std::wstring& method,
                                            const std::wstring& host,
                                            const std::wstring& path,
@@ -512,25 +532,7 @@ namespace HttpUtils {
             }
             applyHeaders(hReq, streamHeaders);
 
-            enum class Phase : uint8_t {
-                Connecting = 0,     // DNS + TCP + TLS + HTTP POST upload (separate from server Text Wait)
-                WaitingHeaders,     // Server received POST -> exact firstByteTimeoutSec clock ticks HERE
-                WaitingFirstChunk,  // HTTP 200 OK headers arrived -> grace window for first SSE data: frame
-                Streaming           // First data byte received -> full streamRecvMs
-            };
-
-            struct WatchState {
-                std::mutex mtx;
-                std::condition_variable cv;
-                HINTERNET req = nullptr;
-                Phase phase = Phase::Connecting;
-                std::chrono::steady_clock::time_point deadline;
-                bool finished = false;
-                bool timed_out = false;
-                Phase timeout_phase = Phase::Connecting;
-                bool cancelled = false;
-            };
-            auto ws = std::make_shared<WatchState>();
+            auto ws = std::make_shared<StreamWatchState>();
             ws->req = hReq;
             ws->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sendCapMs);
 
@@ -547,7 +549,7 @@ namespace HttpUtils {
                             if (toClose) WinHttpCloseHandle(toClose);
                             return;
                         }
-                        if (useFirstByteWatch && ws->phase != Phase::Streaming &&
+                        if (useFirstByteWatch && ws->phase != StreamPhase::Streaming &&
                             std::chrono::steady_clock::now() >= ws->deadline) {
                             ws->timed_out = true;
                             ws->timeout_phase = ws->phase;
@@ -557,7 +559,7 @@ namespace HttpUtils {
                             if (toClose) WinHttpCloseHandle(toClose);
                             return;
                         }
-                        if (ws->phase == Phase::Streaming && !cancelFlag) {
+                        if (ws->phase == StreamPhase::Streaming && !cancelFlag) {
                             return;
                         }
                         ws->cv.wait_for(lk, std::chrono::milliseconds(30), [&]() { return ws->finished; });
@@ -579,11 +581,11 @@ namespace HttpUtils {
                 WinHttpCloseHandle(hConn);
             };
 
-            auto transitionPhase = [&](Phase p, int nextTimeoutMs) {
+            auto transitionPhase = [&](StreamPhase p, int nextTimeoutMs) {
                 std::lock_guard<std::mutex> lk(ws->mtx);
                 if (ws->finished || ws->cancelled || ws->timed_out) return;
                 ws->phase = p;
-                if (useFirstByteWatch && p != Phase::Streaming) {
+                if (useFirstByteWatch && p != StreamPhase::Streaming) {
                     ws->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(nextTimeoutMs);
                 }
                 if (ws->req) {
@@ -600,10 +602,10 @@ namespace HttpUtils {
                 }
                 if (ws->timed_out) {
                     outWinHttpErr = ERROR_WINHTTP_TIMEOUT;
-                    if (ws->timeout_phase == Phase::Connecting) {
+                    if (ws->timeout_phase == StreamPhase::Connecting) {
                         outFailedBeforeSend = true;
                         outErr = formatWinHttpError(L"Connect/TLS", ERROR_WINHTTP_TIMEOUT, host);
-                    } else if (ws->timeout_phase == Phase::WaitingFirstChunk) {
+                    } else if (ws->timeout_phase == StreamPhase::WaitingFirstChunk) {
                         outErr = formatWinHttpError(L"FirstChunk", ERROR_WINHTTP_TIMEOUT, host);
                     } else {
                         outErr = formatWinHttpError(L"FirstResponse", ERROR_WINHTTP_TIMEOUT, host);
@@ -628,7 +630,7 @@ namespace HttpUtils {
             }
 
             // Phase 2: Request is now on the wire -> start the exact user-configured firstByteTimeoutSec clock!
-            transitionPhase(Phase::WaitingHeaders, firstMs);
+            transitionPhase(StreamPhase::WaitingHeaders, firstMs);
 
             if (!WinHttpReceiveResponse(hReq, nullptr)) {
                 return finalizeFail(L"WinHttpReceiveResponse", GetLastError(), false);
@@ -641,10 +643,10 @@ namespace HttpUtils {
             outRetryAfterSec = parseRetryAfterSeconds(hReq);
 
             if (outStatus != 200) {
-                transitionPhase(Phase::Streaming, streamRecvMs);
+                transitionPhase(StreamPhase::Streaming, streamRecvMs);
             } else {
                 // HTTP 200 OK headers arrived! Give the model grace to flush the first SSE data: frame.
-                transitionPhase(Phase::WaitingFirstChunk, firstChunkGraceMs);
+                transitionPhase(StreamPhase::WaitingFirstChunk, firstChunkGraceMs);
             }
 
             // Phase 3: Direct WinHttpReadData returns immediately when chunked SSE bytes arrive (avoids QueryDataAvailable stalls).
@@ -663,7 +665,7 @@ namespace HttpUtils {
 
                 if (!receivedAny) {
                     receivedAny = true;
-                    transitionPhase(Phase::Streaming, streamRecvMs);
+                    transitionPhase(StreamPhase::Streaming, streamRecvMs);
                 }
 
                 if (outStatus != 200) {
