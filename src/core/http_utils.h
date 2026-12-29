@@ -427,11 +427,11 @@ namespace HttpUtils {
             std::mutex mtx;
             std::condition_variable cv;
             HINTERNET req = nullptr;
-            StreamPhase phase = StreamStreamPhase::Connecting;
+            StreamPhase phase = StreamPhase::Connecting;
             std::chrono::steady_clock::time_point deadline;
             bool finished = false;
             bool timed_out = false;
-            StreamPhase timeout_phase = StreamStreamPhase::Connecting;
+            StreamPhase timeout_phase = StreamPhase::Connecting;
             bool cancelled = false;
         };
 
