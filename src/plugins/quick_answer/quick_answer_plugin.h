@@ -836,25 +836,68 @@ class QuickAnswerPlugin : public IPlugin {
             else healthy.push_back(t);
         }
 
+        // Rank backups by model speed tier + observed EMA TTFT, then round-robin interleave ACROSS providers
+        // so if the primary provider's host is slow or stalled, a different provider races immediately at slot #2!
         if (healthy.size() > 2) {
-            std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const ModelTarget& a, const ModelTarget& b) {
-                // Prefer active provider backups slightly ahead of cross-provider, then fastest observed TTFT
-                bool aSame = (a.provider == activeP);
-                bool bSame = (b.provider == activeP);
-                if (aSame != bSame) return aSame;
-                if (a.provider == AI_PROVIDER_NVIDIA && b.provider == AI_PROVIDER_NVIDIA) {
-                    auto nimRank = [](const std::wstring& m) -> int {
-                        std::wstring lm = AiModels::lowerCopy(m);
-                        if (lm.find(L"lightning") != std::wstring::npos) return 0;
-                        if (lm.find(L"deepseek-v4.1-flash") != std::wstring::npos) return 3; // Often queued on free NIM
-                        if (lm.find(L"super-vl") != std::wstring::npos) return 1;
-                        return 2;
-                    };
-                    int ra = nimRank(a.model), rb = nimRank(b.model);
-                    if (ra != rb) return ra < rb;
+            auto speedTier = [](int p, const std::wstring& m) -> int {
+                std::wstring lm = AiModels::lowerCopy(m);
+                if (p == AI_PROVIDER_GROQ) {
+                    if (lm.find(L"gpt-oss-20b") != std::wstring::npos || lm.find(L"8b-instant") != std::wstring::npos) return 0;
+                    if (lm.find(L"qwen3") != std::wstring::npos || lm.find(L"llama-4-scout") != std::wstring::npos) return 1;
+                    return 2;
                 }
-                return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
-            });
+                if (p == AI_PROVIDER_GEMINI) {
+                    if (lm.find(L"flash-lite") != std::wstring::npos || lm.find(L"gemini-helium") != std::wstring::npos) return 0;
+                    if (lm.find(L"flash") != std::wstring::npos) return 1;
+                    return 2;
+                }
+                // NVIDIA NIM
+                if (lm.find(L"lightning") != std::wstring::npos) return 0;
+                if (lm.find(L"super-vl") != std::wstring::npos) return 1;
+                if (lm.find(L"deepseek-v4.1-flash") != std::wstring::npos) return 4; // Frequently queued on free NIM
+                return 2;
+            };
+
+            ModelTarget primary = healthy.front();
+            std::array<std::vector<ModelTarget>, AI_PROVIDER_COUNT> buckets;
+            for (size_t i = 1; i < healthy.size(); ++i) {
+                buckets[AppConfig::clampProvider(healthy[i].provider)].push_back(healthy[i]);
+            }
+            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (buckets[p].size() > 1) {
+                    std::stable_sort(buckets[p].begin(), buckets[p].end(), [&](const ModelTarget& a, const ModelTarget& b) {
+                        int ta = speedTier(a.provider, a.model);
+                        int tb = speedTier(b.provider, b.model);
+                        if (ta != tb) return ta < tb;
+                        return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
+                    });
+                }
+            }
+
+            // Provider interleave order for backups: put OTHER configured providers (fastest first: Groq -> Gemini -> NVIDIA)
+            // ahead of repeating the primary host, so a host-level stall never delays switching to a different provider!
+            std::vector<int> provOrder;
+            for (int p : { AI_PROVIDER_GROQ, AI_PROVIDER_GEMINI, AI_PROVIDER_NVIDIA }) {
+                if (p != primary.provider && !buckets[p].empty()) provOrder.push_back(p);
+            }
+            if (!buckets[primary.provider].empty()) provOrder.push_back(primary.provider);
+
+            std::vector<ModelTarget> interleaved;
+            interleaved.reserve(healthy.size());
+            interleaved.push_back(std::move(primary));
+
+            std::array<size_t, AI_PROVIDER_COUNT> cursors{ 0, 0, 0 };
+            bool progress = true;
+            while (progress) {
+                progress = false;
+                for (int p : provOrder) {
+                    if (cursors[p] < buckets[p].size()) {
+                        interleaved.push_back(std::move(buckets[p][cursors[p]++]));
+                        progress = true;
+                    }
+                }
+            }
+            healthy = std::move(interleaved);
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
         return healthy;
@@ -1235,8 +1278,10 @@ class QuickAnswerPlugin : public IPlugin {
         const std::wstring effThink = AiModels::clampThinkingLevel(provider, model, requestedThinkingLevel);
         const bool visionOk = AiModels::isVisionModel(provider, model);
 
-        std::string body = "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
-                           "\",\"stream\":" + (useStream ? "true" : "false");
+        std::string body;
+        body.reserve(2048);
+        body += "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
+                "\",\"stream\":" + (useStream ? "true" : "false");
 
         // Exact provider-specific reasoning fields (NO max_tokens / max_completion_tokens anywhere!)
         if (!minimalPayload) {
@@ -1273,9 +1318,7 @@ class QuickAnswerPlugin : public IPlugin {
 
         body += ",\"messages\":[";
         const std::string sysPrompt =
-            "Direct, accurate, well-structured answers. Use clean Markdown (headings, bold, lists, tables, fenced code blocks). "
-            "For math/chemistry always use $...$ for inline and $$...$$ for display blocks (never \\(...\\) or \\[...\\], and never \\bigl/\\bigr). "
-            "Use standard ASCII hyphens and punctuation only; no filler.";
+            "Direct, accurate, concise Markdown answers. Math: $...$ inline, $$...$$ block (no \\(...\\)/\\[...\\]/\\bigl). ASCII punctuation, no filler.";
         body += "{\"role\":\"system\",\"content\":\"" + jsonEscape(sysPrompt) + "\"}";
 
         // Trim trailing assistant turns (prevents HTTP 400 assistant-prefill errors)
@@ -1549,8 +1592,17 @@ class QuickAnswerPlugin : public IPlugin {
                            bool hasImages,
                            bool hasBackups) {
         auto cancelFlag = race->cancel_flag;
-        const std::wstring thinkingLevel = race->thinking_level;
+        // For hedged backup models (idx > 0), when global thinking is Low/Off/Minimal, automatically use that model's
+        // fastest valid thinking level (e.g. "minimal" on gemini-helium, "none" on qwen3/nemotron-3) for instant TTFT!
+        std::wstring thinkingLevel = race->thinking_level;
         const bool showReasoning = race->show_reasoning;
+        if (v->idx > 0 && !showReasoning) {
+            std::wstring reqLow = AiModels::lowerCopy(thinkingLevel);
+            if (reqLow.empty() || reqLow == L"low" || reqLow == L"none" || reqLow == L"minimal") {
+                auto validLvls = AiModels::validThinkingLevels(target.provider, target.model);
+                if (!validLvls.empty()) thinkingLevel = validLvls.front();
+            }
+        }
         const bool hasFallbackBang = !AppConfig::trim(race->cfg_snapshot.ai_fallback_bang).empty();
 
         std::thread([this, race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups,
@@ -1661,7 +1713,7 @@ class QuickAnswerPlugin : public IPlugin {
                                         }
                                     }
                                     shouldPublish = true;
-                                } else if (v->idx == race->selected_idx && (lastUiTick == 0 || (now - lastUiTick) >= 45ULL)) {
+                                } else if (v->idx == race->selected_idx && (lastUiTick == 0 || (now - lastUiTick) >= 28ULL)) {
                                     shouldPublish = true;
                                 }
                             }
@@ -1907,25 +1959,26 @@ class QuickAnswerPlugin : public IPlugin {
 
             race->cv.notify_all();
 
-            if (shouldLogTxt) {
-                appendChatHistoryTxt(target.provider, target.model, race->stored_text,
-                                     race->saved_images.size(), finalAnswerUtf8);
-            }
-
             if (shouldSaveSession) {
-                {
-                    std::lock_guard<std::mutex> slk(session_mtx_);
-                    if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
-                        turns_ = saveTurns;
-                    }
+                std::lock_guard<std::mutex> slk(session_mtx_);
+                if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
+                    turns_ = saveTurns;
                 }
-                upsertSavedSession(race->chat_id, chosenModelForSave, saveTurns);
             }
 
+            // Paint final response to UI FIRST, then persist to disk so file I/O adds 0ms latency!
             if (checkAllFailed) {
                 finalizeAllFailedRace(race);
             } else if (!isCancelled()) {
                 publishRaceToUiIfActive(race);
+            }
+
+            if (shouldLogTxt) {
+                appendChatHistoryTxt(target.provider, target.model, race->stored_text,
+                                     race->saved_images.size(), finalAnswerUtf8);
+            }
+            if (shouldSaveSession) {
+                upsertSavedSession(race->chat_id, chosenModelForSave, saveTurns);
             }
         }).detach();
     }
@@ -2196,7 +2249,7 @@ class QuickAnswerPlugin : public IPlugin {
                 race->has_images = hasImages;
                 race->prepping = false;
             }
-            upsertSavedSession(chatId, initialModel, snapshot);
+            // Note: Do NOT block Model 0 launch on disk I/O — session saves after Model 0 is on the wire!
 
             std::unordered_map<std::wstring, std::string> imgB64Cache;
             if (hasImages) {
@@ -2244,7 +2297,6 @@ class QuickAnswerPlugin : public IPlugin {
             const int hedgeWaitSec = hasImages
                 ? std::clamp(cfgSnapshot.ai_image_timeout_sec, 2, 20)
                 : std::clamp(cfgSnapshot.ai_text_timeout_sec, 1, 15);
-            const int reasonGraceSec = std::max(hedgeWaitSec * 2, 6);
 
             std::vector<std::wstring> triedKeys;
             bool launchedAny = false;
@@ -2304,22 +2356,26 @@ class QuickAnswerPlugin : public IPlugin {
 
                 spawnHedgedWorker(race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups);
 
+                // Persist initial user turn AFTER Model 0 is already on the wire (0ms TTFT penalty!)
+                if (idx == 0) {
+                    upsertSavedSession(chatId, initialModel, snapshot);
+                }
+
                 // If this is the last candidate, no more hedges to launch — exit launch loop and wait cleanly
                 if (idx + 1 >= candidates.size()) break;
 
-                // Wait up to hedgeWaitSec (exact Text/Image Wait) for this worker (or any earlier bg worker) to answer
-                const auto baseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(hedgeWaitSec);
-                const auto reasonDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(reasonGraceSec);
+                // Strictly respect hedgeWaitSec (Text/Image Wait) for visible content — if a model is still
+                // silently reasoning or waiting past hedgeWaitSec, keep it alive in background & launch next model NOW!
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(hedgeWaitSec);
                 {
                     std::unique_lock<std::mutex> rlk(race->mtx);
                     while (!isCancelled() && !v->settled && !v->has_content && !race->has_any_content && !race->stop_launching) {
-                        auto targetDl = v->has_activity ? reasonDeadline : baseDeadline;
-                        if (std::chrono::steady_clock::now() >= targetDl) break;
-                        race->cv.wait_until(rlk, targetDl);
+                        if (std::chrono::steady_clock::now() >= deadline) break;
+                        race->cv.wait_until(rlk, deadline);
                     }
                     if (race->has_any_content || race->stop_launching) break;
                     if (!v->settled && !v->has_content) {
-                        // Timeout expired without response -> move this model to background (keep it alive!)
+                        // Timeout expired without visible answer -> move this model to background (keep it alive!)
                         v->in_background = true;
                         v->status_tag = L"In bg...";
                         v->status_note = L"Moved to background after " + std::to_wstring(hedgeWaitSec) + L"s \u00B7 still waiting...";

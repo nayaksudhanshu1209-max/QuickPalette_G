@@ -187,7 +187,7 @@ namespace HttpUtils {
             WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
 #endif
             // Keep HTTP/1.1 Keep-Alive connection pool enabled (synchronous WinHTTP HTTP/2 stalls SSE).
-            DWORD maxConns = 8;
+            DWORD maxConns = 12;
             WinHttpSetOption(s, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
             return s;
         }
@@ -286,11 +286,14 @@ namespace HttpUtils {
             if (forceFreshConn) {
                 DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
                 WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
+            } else {
+                WinHttpAddRequestHeaders(hReq, L"Connection: keep-alive\r\n", static_cast<DWORD>(-1L),
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
             }
 
-            int recvMs = (std::max)(8, timeoutSec) * 1000;
+            int recvMs = (std::max)(5, timeoutSec) * 1000;
             int sendMs = (std::max)(12000, recvMs);
-            WinHttpSetTimeouts(hReq, 6000, 6000, sendMs, recvMs);
+            WinHttpSetTimeouts(hReq, 4500, 4500, sendMs, recvMs);
 
 #ifdef WINHTTP_OPTION_DECOMPRESSION
             DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
@@ -391,7 +394,7 @@ namespace HttpUtils {
             ULONGLONG now = GetTickCount64();
             std::lock_guard<std::mutex> lk(s_mtx);
             auto it = s_lastTick.find(hk);
-            if (it != s_lastTick.end() && (now - it->second) < 25000ULL) return;
+            if (it != s_lastTick.end() && (now - it->second) < 45000ULL) return;
             s_lastTick[hk] = now;
         }
 
@@ -407,7 +410,7 @@ namespace HttpUtils {
             DWORD status = 0;
             std::wstring err;
             std::vector<std::string> hdrs = { "Authorization: Bearer " + keyUtf8 };
-            httpsRequest(L"GET", host, modelsPath, hdrs, "", 8, body, status, err);
+            httpsRequest(L"GET", host, modelsPath, hdrs, "", 5, body, status, err);
         }).detach();
     }
 
@@ -478,19 +481,18 @@ namespace HttpUtils {
             if (forceFreshConn) {
                 DWORD disableKeepAlive = WINHTTP_DISABLE_KEEP_ALIVE;
                 WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableKeepAlive, sizeof(disableKeepAlive));
+            } else {
+                WinHttpAddRequestHeaders(hReq, L"Connection: keep-alive\r\n", static_cast<DWORD>(-1L),
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
             }
 
             const int streamRecvMs = (std::max)(15, timeoutSec) * 1000;
             const bool useFirstByteWatch = (firstByteTimeoutSec > 0);
             const int firstMs = useFirstByteWatch ? ((std::max)(1, firstByteTimeoutSec) * 1000) : streamRecvMs;
-            // Phase 1 (DNS/TCP/TLS/Upload) gets its own separate transport cap so cold handshakes NEVER burn
-            // the user's server-response Text Wait (firstByteTimeoutSec) timer!
-            const int connectCapMs = useFirstByteWatch
-                ? ((body.size() > 32768u) ? (std::max)(10000, firstMs * 2) : 6000)
-                : 10000;
-            const int sendCapMs = useFirstByteWatch
-                ? ((body.size() > 32768u) ? (std::max)(12000, firstMs * 2) : 6000)
-                : 15000;
+            const bool isLargeBody = (body.size() > 32768u);
+            // Phase 1 (DNS/TCP/TLS/Upload): fast 4.5s cap on text so stalled TLS 1.3 immediately triggers TLS 1.2 recovery!
+            const int connectCapMs = isLargeBody ? 10000 : 4500;
+            const int sendCapMs = isLargeBody ? 15000 : 8000;
             // Once HTTP 200 OK SSE headers arrive, grant grace for the first data: chunk without killing live streams.
             const int firstChunkGraceMs = useFirstByteWatch ? (std::max)(firstMs * 2, 10000) : streamRecvMs;
 

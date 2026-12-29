@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
+#include <cwchar>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -444,7 +445,7 @@ public:
                     t.state = fields[2].empty() ? L'W' : fields[2][0];
                     t.active = (fields[3] == L"1");
                     if (fields.size() >= 5 && !fields[4].empty()) {
-                        t.color = static_cast<COLORREF>(_wcstoul(fields[4].c_str(), nullptr, 10));
+                        t.color = static_cast<COLORREF>(std::wcstoul(fields[4].c_str(), nullptr, 10));
                     }
                     if (t.active) outActiveIdx = t.idx;
                     outTabs.push_back(std::move(t));
@@ -790,6 +791,12 @@ public:
         if (role_ == WindowRole::Ai) {
             // Standalone AI window: starts as a clean compact text box (history opens on Up Arrow)
             active_chip = activeAiChip();
+            // Trigger non-blocking Keep-Alive TLS prewarm across configured AI providers while the user types!
+            if (plugins) {
+                for (auto& p : *plugins) {
+                    if (p) p->matchChip(L"?");
+                }
+            }
             bool resumeChat = preserved_chat_ && isAnswerOpen();
             preserved_chat_ = false;
             if (resumeChat) {
@@ -3014,7 +3021,10 @@ private:
             return;
         }
 
-        flushPendingQuery();
+        if (query_pending_) {
+            if (isChatMode()) updateQueryNoPresent();
+            else updateQuery();
+        }
 
         if (isQuickDockVisible() && input_text.empty() && results.empty()) {
             if (dock_selected_idx >= 0 && dock_selected_idx < (int)dock_actions.size()) {
