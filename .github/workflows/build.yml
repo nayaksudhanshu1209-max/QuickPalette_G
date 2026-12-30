@@ -7,6 +7,13 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  APP_VERSION: "2.0.0"
+  ORT_VERSION: "1.23.2"
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -15,16 +22,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Texify OCR files are updated in repo
+      - name: Verify required source and installer files
         shell: pwsh
         run: |
           $checks = @(
             @{ Path = "src\tools\texify_ocr_main.cpp";                   Needle = "" },
-            @{ Path = "src\core\texify_ocr.h";                           Needle = "" },
+            @{ Path = "src\core\texify_ocr.h";                           Needle = "BCryptCreateHash" },
             @{ Path = "src\core\config.h";                               Needle = "ai_use_texify_ocr" },
-            @{ Path = "src\plugins\quick_answer\quick_answer_plugin.h";  Needle = "TexifyOcr::" },
+            @{ Path = "src\core\http_utils.h";                           Needle = "namespace ApiErrors" },
+            @{ Path = "src\core\shell_utils.h";                          Needle = "launchSafeCustomCommand" },
+            @{ Path = "src\plugins\commands\commands_plugin.h";          Needle = "launchSafeCustomCommand" },
+            @{ Path = "src\plugins\quick_answer\quick_answer_plugin.h";  Needle = "ApiErrors::" },
             @{ Path = "src\core\ui_window.h";                            Needle = "TexifyOcr::" },
-            @{ Path = "src\plugins\settings_gui\settings_gui_plugin.h";  Needle = "OCR Images (Texify)" }
+            @{ Path = "src\plugins\settings_gui\settings_gui_plugin.h";  Needle = "ApiErrors::" },
+            @{ Path = "QuickPalette_Setup.iss";                          Needle = "Flags: unchecked" }
           )
           $missing = @()
           foreach ($c in $checks) {
@@ -38,11 +49,11 @@ jobs:
             }
           }
           if ($missing.Count -gt 0) {
-            Write-Host "Texify integration check failed:" -ForegroundColor Red
+            Write-Host "Source integrity check failed:" -ForegroundColor Red
             $missing | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
             exit 1
           }
-          Write-Host "All 6 Texify source files verified."
+          Write-Host "All required QuickPalette source and installer files verified."
 
       - name: Ensure resources/app.ico exists
         shell: powershell
@@ -106,44 +117,88 @@ jobs:
               $sz = $sizes[$i]
               $bytes = $pngList[$i]
               $dim = if ($sz -ge 256) { [byte]0 } else { [byte]$sz }
-              $bw.Write($dim)
-              $bw.Write($dim)
-              $bw.Write([byte]0)
-              $bw.Write([byte]0)
-              $bw.Write([UInt16]1)
-              $bw.Write([UInt16]32)
-              $bw.Write([UInt32]$bytes.Length)
-              $bw.Write($offset)
+              $bw.Write($dim); $bw.Write($dim); $bw.Write([byte]0); $bw.Write([byte]0)
+              $bw.Write([UInt16]1); $bw.Write([UInt16]32)
+              $bw.Write([UInt32]$bytes.Length); $bw.Write($offset)
               $offset += [UInt32]$bytes.Length
             }
-            for ($i = 0; $i -lt $sizes.Count; $i++) {
-              $bw.Write($pngList[$i])
-            }
+            for ($i = 0; $i -lt $sizes.Count; $i++) { $bw.Write($pngList[$i]) }
             $bw.Flush(); $bw.Close(); $fs.Close()
             Write-Host "Generated resources\app.ico ($($sizes.Count) sizes)"
           }
-          if (-not (Test-Path "resources\app.rc")) {
-            '101 ICON "app.ico"' | Out-File -FilePath "resources\app.rc" -Encoding ascii
-          }
 
-      - name: Download ONNX Runtime CPU SDK (Windows x64)
+      - name: Download & verify pinned ONNX Runtime CPU SDK (Windows x64)
         shell: pwsh
+        env:
+          ORT_EXPECTED_SHA256: ${{ vars.ORT_EXPECTED_SHA256 }}
         run: |
-          $ortVer = "1.23.2"
-          $zipUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$ortVer/onnxruntime-win-x64-$ortVer.zip"
+          $ErrorActionPreference = "Stop"
+          $ortVer = $env:ORT_VERSION
+          $assetName = "onnxruntime-win-x64-$ortVer.zip"
+          $zipUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$ortVer/$assetName"
           $zipPath = "$env:RUNNER_TEMP\onnxruntime.zip"
           $extractDir = "$env:RUNNER_TEMP\ort"
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-          if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 10MB) {
-            throw "Failed to download valid ONNX Runtime archive from $zipUrl"
+          Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+
+          # Query official GitHub release API for SHA-256 digest when available
+          $apiDigest = ""
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v$ortVer" -Headers @{ "User-Agent" = "QuickPalette-CI" }
+            $asset = $rel.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+            if ($asset -and $asset.digest -and $asset.digest.StartsWith("sha256:")) {
+              $apiDigest = $asset.digest.Substring(7).ToLowerInvariant()
+            }
+          } catch {
+            Write-Host "Note: GitHub API digest lookup skipped: $($_.Exception.Message)"
           }
-          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-          $ortRoot = (Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1).FullName
+
+          $downloaded = $false
+          try {
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+            if ((Test-Path $zipPath) -and (Get-Item $zipPath).Length -gt 10MB) {
+              $downloaded = $true
+            }
+          } catch {
+            Write-Host "GitHub release download failed ($($_.Exception.Message)); falling back to official NuGet package..."
+          }
+
+          if ($downloaded) {
+            $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "ONNX Runtime ZIP SHA-256: $actualSha"
+            if ($env:ORT_EXPECTED_SHA256 -and $actualSha -ne $env:ORT_EXPECTED_SHA256.Trim().ToLowerInvariant()) {
+              throw "ONNX Runtime SHA-256 mismatch vs ORT_EXPECTED_SHA256!"
+            }
+            if ($apiDigest -and $actualSha -ne $apiDigest) {
+              throw "ONNX Runtime SHA-256 mismatch vs GitHub release digest ($apiDigest)!"
+            }
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $ortRoot = (Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1).FullName
+          } else {
+            $nupkgUrl = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/$ortVer"
+            $nupkgPath = "$env:RUNNER_TEMP\onnxruntime.nupkg"
+            Invoke-WebRequest -Uri $nupkgUrl -OutFile $nupkgPath -UseBasicParsing
+            Write-Host "ONNX Runtime NuGet SHA-256: $((Get-FileHash -Path $nupkgPath -Algorithm SHA256).Hash.ToLowerInvariant())"
+            Expand-Archive -Path $nupkgPath -DestinationPath $extractDir -Force
+            $ortRoot = "$extractDir\sdk"
+            New-Item -ItemType Directory -Force -Path "$ortRoot\include", "$ortRoot\lib" | Out-Null
+            Copy-Item "$extractDir\build\native\include\*" "$ortRoot\include\" -Recurse -Force
+            Copy-Item "$extractDir\runtimes\win-x64\native\onnxruntime.lib" "$ortRoot\lib\" -Force
+            Copy-Item "$extractDir\runtimes\win-x64\native\onnxruntime.dll" "$ortRoot\lib\" -Force
+          }
+
           if (-not (Test-Path "$ortRoot\include\onnxruntime_cxx_api.h") -or -not (Test-Path "$ortRoot\lib\onnxruntime.dll")) {
             throw "ONNX Runtime SDK at $ortRoot is missing expected include/lib files"
           }
+
+          # Verify Microsoft's Authenticode signature on onnxruntime.dll
+          $sig = Get-AuthenticodeSignature -FilePath "$ortRoot\lib\onnxruntime.dll"
+          Write-Host "onnxruntime.dll signature: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne "Valid") {
+            throw "onnxruntime.dll failed Authenticode verification (Status: $($sig.Status))!"
+          }
+
           "ONNXRUNTIME_ROOT=$ortRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "ONNX Runtime SDK ready at: $ortRoot"
+          Write-Host "Verified ONNX Runtime SDK ready at: $ortRoot"
 
       - name: Configure CMake
         shell: pwsh
@@ -155,74 +210,132 @@ jobs:
         run: |
           cmake --build build --config Release --parallel
 
-      - name: Package Portable ZIP
+      - name: Sign executables (Authenticode SHA-256, optional via Secrets)
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX_BASE64: ${{ secrets.SIGNING_CERT_PFX_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          SIGNING_TIMESTAMP_URL: ${{ secrets.SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:SIGNING_CERT_PFX_BASE64 -or -not $env:SIGNING_CERT_PASSWORD) {
+            Write-Host "::warning::Authenticode signing skipped (SIGNING_CERT_PFX_BASE64 / SIGNING_CERT_PASSWORD not configured). Artifacts are UNSIGNED."
+            "IS_SIGNED=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in Windows SDK!" }
+          $tsa = if ($env:SIGNING_TIMESTAMP_URL) { $env:SIGNING_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
+          $pfxPath = "$env:RUNNER_TEMP\qp_codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_CERT_PFX_BASE64))
+            foreach ($bin in @("build\Release\QuickPalette.exe", "build\Release\qp_texify_ocr.exe")) {
+              & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr $tsa /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $bin" }
+              & $signtool verify /pa /v $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $bin" }
+            }
+            "IS_SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "Successfully signed and verified QuickPalette.exe and qp_texify_ocr.exe."
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Build Windows Installer (Canonical QuickPalette_Setup.iss)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) not found on runner!"
+          }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" "/DMyAppDir=build\Release" "/DOutDir=dist_installer" "QuickPalette_Setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed!" }
+
+      - name: Sign Windows Installer (Authenticode SHA-256, optional via Secrets)
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX_BASE64: ${{ secrets.SIGNING_CERT_PFX_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          SIGNING_TIMESTAMP_URL: ${{ secrets.SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:IS_SIGNED -ne "true") {
+            Write-Host "Installer remains UNSIGNED (no code-signing certificate configured)."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $tsa = if ($env:SIGNING_TIMESTAMP_URL) { $env:SIGNING_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
+          $installer = "dist_installer\QuickPalette-Setup-$env:APP_VERSION.exe"
+          $pfxPath = "$env:RUNNER_TEMP\qp_codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_CERT_PFX_BASE64))
+            & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr $tsa /td SHA256 $installer
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $installer" }
+            & $signtool verify /pa /v $installer
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $installer" }
+            Write-Host "Successfully signed and verified $installer."
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Package Portable ZIP & Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           $dist = "dist_portable"
           Remove-Item -Recurse -Force -Path $dist -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
           foreach ($req in @("QuickPalette.exe", "qp_texify_ocr.exe", "onnxruntime.dll")) {
             $src = "build\Release\$req"
-            if (-not (Test-Path $src)) {
-              throw "Build output missing required file: $src"
-            }
+            if (-not (Test-Path $src)) { throw "Build output missing required file: $src" }
             Copy-Item $src "$dist\" -Force
           }
-
           if (Test-Path "build\Release\onnxruntime_providers_shared.dll") {
             Copy-Item "build\Release\onnxruntime_providers_shared.dll" "$dist\" -Force
           }
-
           New-Item -ItemType File -Force -Path "$dist\portable.txt" | Out-Null
-          Write-Host "Portable package contents:"
-          Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
-          Compress-Archive -Path "$dist\*" -DestinationPath "QuickPalette-Portable-2.0.0.zip" -Force
 
-      - name: Build Windows Installer (Inno Setup)
+          $zipName = "QuickPalette-Portable-$env:APP_VERSION.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zipName -Force
+
+          # Verify PE VersionInfo metadata on built executables
+          foreach ($bin in @("build\Release\QuickPalette.exe", "build\Release\qp_texify_ocr.exe")) {
+            $vi = (Get-Item $bin).VersionInfo
+            Write-Host "PE Metadata [$bin]: Product=$($vi.ProductName), FileVersion=$($vi.FileVersion), Company=$($vi.CompanyName)"
+          }
+
+          $artifacts = @(
+            $zipName,
+            "dist_installer\QuickPalette-Setup-$env:APP_VERSION.exe"
+          )
+          $lines = foreach ($a in $artifacts) {
+            $h = (Get-FileHash -Path $a -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path $a -Leaf)"
+          }
+          $lines | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Run Windows Defender Security Scan on Release Artifacts
         shell: pwsh
         run: |
-          $iss = @"
-          [Setup]
-          AppName=QuickPalette
-          AppVersion=2.0.0
-          DefaultDirName={autopf}\QuickPalette
-          DefaultGroupName=QuickPalette
-          OutputDir=dist_installer
-          OutputBaseFilename=QuickPalette-Setup-2.0.0
-          Compression=lzma2/max
-          SolidCompression=yes
-          ArchitecturesAllowed=x64compatible
-          ArchitecturesInstallIn64BitMode=x64compatible
-          CloseApplications=yes
-          UninstallDisplayIcon={app}\QuickPalette.exe
-
-          [Files]
-          Source: "build\Release\QuickPalette.exe"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "build\Release\qp_texify_ocr.exe"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "build\Release\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
-
-          [Icons]
-          Name: "{group}\QuickPalette"; Filename: "{app}\QuickPalette.exe"
-          Name: "{autodesktop}\QuickPalette"; Filename: "{app}\QuickPalette.exe"; Tasks: desktopicon
-
-          [Tasks]
-          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-          Name: "startup"; Description: "Run silently at Windows startup"; GroupDescription: "Startup:"; Flags: checkedonce
-
-          [Registry]
-          Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "QuickPalette"; ValueData: """{app}\QuickPalette.exe"" --silent"; Flags: uninsdeletevalue; Tasks: startup
-
-          [Run]
-          Filename: "{app}\QuickPalette.exe"; Description: "Launch QuickPalette"; Flags: nowait postinstall skipifsilent
-          "@
-          $iss | Out-File -FilePath "QuickPalette_Auto.iss" -Encoding utf8
-          if (Get-Command iscc -ErrorAction SilentlyContinue) {
-            iscc QuickPalette_Auto.iss
-          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
-            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" QuickPalette_Auto.iss
-          } else {
-            Write-Host "Inno Setup not found; skipping installer build."
+          $mp = Join-Path $env:ProgramFiles "Windows Defender\MpCmdRun.exe"
+          if (-not (Test-Path $mp)) {
+            Write-Host "MpCmdRun.exe not present on runner; skipping local Defender scan."
+            exit 0
+          }
+          foreach ($target in @("build\Release\QuickPalette.exe", "build\Release\qp_texify_ocr.exe", "dist_installer\QuickPalette-Setup-$env:APP_VERSION.exe")) {
+            Write-Host "Scanning $target with Windows Defender..."
+            & $mp -Scan -ScanType 3 -File (Resolve-Path $target).Path -DisableRemediation
+            $rc = $LASTEXITCODE
+            Write-Host "Defender exit code for $target : $rc (0=clean, 2=threat detected)"
+            if ($rc -eq 2) {
+              Write-Host "::warning::Microsoft Defender flagged $target (exit code 2). Submit signed release binary to Microsoft Security Intelligence if false positive."
+            }
           }
 
       - name: Upload Artifacts
@@ -232,4 +345,5 @@ jobs:
           path: |
             QuickPalette-Portable-2.0.0.zip
             dist_installer\*.exe
+            SHA256SUMS.txt
           if-no-files-found: error
