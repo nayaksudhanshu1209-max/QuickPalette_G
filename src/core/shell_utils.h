@@ -523,22 +523,155 @@ namespace ShellUtils {
         return editable;
     }
 
+    inline bool isRunAtStartupEnabled() {
+        HKEY hKey = nullptr;
+        bool present = false;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+            DWORD type = 0, cb = 0;
+            if (RegQueryValueExW(hKey, L"QuickPalette", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+                type == REG_SZ && cb > sizeof(wchar_t)) {
+                present = true;
+            }
+            RegCloseKey(hKey);
+        }
+        return present;
+    }
+
     inline void setRunAtStartup(bool enable) {
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
             if (enable) {
                 wchar_t exe[MAX_PATH]{};
-                GetModuleFileNameW(nullptr, exe, MAX_PATH);
-                std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --silent";
-                RegSetValueExW(hKey, L"QuickPalette", 0, REG_SZ,
-                    reinterpret_cast<const BYTE*>(cmd.c_str()),
-                    (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+                DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                if (len > 0 && len < MAX_PATH) {
+                    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --silent";
+                    // Avoid redundant registry writes if already identical (prevents duplicate installer/app churn)
+                    wchar_t existing[MAX_PATH + 64]{};
+                    DWORD type = 0, cb = sizeof(existing);
+                    bool same = (RegQueryValueExW(hKey, L"QuickPalette", nullptr, &type,
+                        reinterpret_cast<BYTE*>(existing), &cb) == ERROR_SUCCESS &&
+                        type == REG_SZ && cmd == existing);
+                    if (!same) {
+                        RegSetValueExW(hKey, L"QuickPalette", 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+                    }
+                }
             } else {
                 RegDeleteValueW(hKey, L"QuickPalette");
             }
             RegCloseKey(hKey);
         }
+    }
+
+    // Safely launches a user-configured custom command directly (NO hidden cmd.exe /c start!)
+    // Validates paths/URIs, blocks shell metacharacter injection, and properly quotes arguments.
+    inline bool launchSafeCustomCommand(const std::wstring& raw) {
+        std::wstring cmd = AppConfig::trim(raw);
+        if (cmd.empty()) return false;
+
+        // Reject shell command-chaining / redirection characters to prevent command injection
+        if (cmd.find_first_of(L"&|;<>`^\r\n") != std::wstring::npos) {
+            return false;
+        }
+
+        std::wstring low = cmd;
+        for (auto& c : low) c = (wchar_t)towlower(c);
+
+        // Allow safe URI schemes & shell: folders directly via ShellExecuteExW
+        if (low.rfind(L"https://", 0) == 0 || low.rfind(L"http://", 0) == 0 ||
+            low.rfind(L"ms-settings:", 0) == 0 || low.rfind(L"ms-screenclip:", 0) == 0 ||
+            low.rfind(L"mailto:", 0) == 0) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"open";
+            sei.lpFile = cmd.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&sei) != FALSE;
+        }
+        if (low.rfind(L"shell:", 0) == 0) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"open";
+            sei.lpFile = L"explorer.exe";
+            sei.lpParameters = cmd.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&sei) != FALSE;
+        }
+
+        // If the entire string is an existing file or folder path, launch directly
+        if (isRealFilePath(cmd)) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"open";
+            sei.lpFile = cmd.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&sei) != FALSE;
+        }
+
+        // Parse executable target + optional arguments safely
+        std::wstring target, args;
+        if (cmd.front() == L'"') {
+            size_t endQ = cmd.find(L'"', 1);
+            if (endQ == std::wstring::npos) return false;
+            target = cmd.substr(1, endQ - 1);
+            args = AppConfig::trim(cmd.substr(endQ + 1));
+        } else {
+            size_t sp = cmd.find(L' ');
+            if (sp != std::wstring::npos) {
+                target = cmd.substr(0, sp);
+                args = AppConfig::trim(cmd.substr(sp + 1));
+            } else {
+                target = cmd;
+            }
+        }
+        if (target.empty()) return false;
+
+        // Resolve executable path (either explicit path or via SearchPathW on PATH for known binaries)
+        std::wstring resolvedExe;
+        if (isRealFilePath(target) && !isDirectoryPath(target)) {
+            resolvedExe = target;
+        } else if (target.find(L'\\') == std::wstring::npos && target.find(L'/') == std::wstring::npos) {
+            wchar_t foundBuf[MAX_PATH]{};
+            DWORD n = SearchPathW(nullptr, target.c_str(), L".exe", MAX_PATH, foundBuf, nullptr);
+            if (n > 0 && n < MAX_PATH) resolvedExe.assign(foundBuf, n);
+        }
+
+        // Launch .exe directly with CreateProcessW (no cmd.exe wrapper, properly quoted executable)
+        if (!resolvedExe.empty()) {
+            std::wstring extLow = resolvedExe;
+            for (auto& c : extLow) c = (wchar_t)towlower(c);
+            if (extLow.size() > 4 && extLow.substr(extLow.size() - 4) == L".exe") {
+                std::wstring fullCmd = L"\"" + resolvedExe + L"\"";
+                if (!args.empty()) {
+                    fullCmd.push_back(L' ');
+                    fullCmd += args;
+                }
+                std::vector<wchar_t> mutableCmd(fullCmd.begin(), fullCmd.end());
+                mutableCmd.push_back(L'\0');
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(resolvedExe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                                   0, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return true;
+                }
+            }
+        }
+
+        // Fallback to direct ShellExecuteExW only for existing files/folders (never invoking cmd.exe)
+        if (!isRealFilePath(target)) return false;
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.lpVerb = L"open";
+        sei.lpFile = target.c_str();
+        sei.lpParameters = args.empty() ? nullptr : args.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        return ShellExecuteExW(&sei) != FALSE;
     }
 
     inline void copyTextToClipboard(HWND hwnd, const std::wstring& text) {

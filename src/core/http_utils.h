@@ -28,24 +28,23 @@ namespace HttpUtils {
         bool secure = true;
     };
 
+    // Trims ONLY accidental leading/trailing whitespace without modifying or rewriting pasted key characters.
+    // Returns empty if the key contains CR/LF or non-printable control characters unsafe for HTTP headers.
     inline std::wstring sanitizeApiKey(const std::wstring& raw) {
-        std::wstring s;
-        s.reserve(raw.size());
-        for (wchar_t c : raw) {
-            if (c >= 0x21 && c <= 0x7E && c != L'"' && c != L'\'') {
-                s.push_back(c);
-            }
+        size_t a = 0;
+        while (a < raw.size() && (raw[a] == L' ' || raw[a] == L'\t' || raw[a] == L'\r' || raw[a] == L'\n')) ++a;
+        size_t b = raw.size();
+        while (b > a && (raw[b - 1] == L' ' || raw[b - 1] == L'\t' || raw[b - 1] == L'\r' || raw[b - 1] == L'\n')) --b;
+        if (a >= b) return {};
+        std::wstring trimmed = raw.substr(a, b - a);
+        for (wchar_t c : trimmed) {
+            if (c < 0x21 || c > 0x7E) return {};
         }
-        // Strip accidental "Bearer" prefix if pasted with auth header
-        if (s.size() > 6) {
-            std::wstring pfx = s.substr(0, 6);
-            for (auto& ch : pfx) ch = static_cast<wchar_t>(towlower(ch));
-            if (pfx == L"bearer") {
-                s.erase(0, 6);
-                while (!s.empty() && (s.front() == L':' || s.front() == L' ')) s.erase(0, 1);
-            }
-        }
-        return s;
+        return trimmed;
+    }
+
+    inline bool isValidApiKeyFormat(const std::wstring& raw) {
+        return !sanitizeApiKey(raw).empty();
     }
 
     inline bool parseHttpsUrl(const std::wstring& url, HttpsUrlParts& out) {
@@ -442,6 +441,7 @@ namespace HttpUtils {
                                            const std::string& body,
                                            int timeoutSec,
                                            int firstByteTimeoutSec,
+                                           int totalTimeoutSec,
                                            bool forceFreshConn,
                                            bool forceTls12,
                                            const std::function<bool(const char*, size_t)>& onChunk,
@@ -650,9 +650,19 @@ namespace HttpUtils {
             }
 
             // Phase 3: Direct WinHttpReadData returns immediately when chunked SSE bytes arrive (avoids QueryDataAvailable stalls).
+            // Distinguish per-chunk inactivity receive timeout (streamRecvMs) from total request duration cap (totalTimeoutSec).
+            const auto reqWallStart = std::chrono::steady_clock::now();
+            const int effTotalSec = (totalTimeoutSec > 0) ? (std::max)(timeoutSec, totalTimeoutSec) : 0;
             char buf[8192];
             bool receivedAny = false;
             while (!isCancelled()) {
+                if (effTotalSec > 0 &&
+                    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - reqWallStart).count() >= effTotalSec) {
+                    cleanup();
+                    outWinHttpErr = ERROR_WINHTTP_TIMEOUT;
+                    outErr = formatWinHttpError(L"TotalRequestTimeout", ERROR_WINHTTP_TIMEOUT, host);
+                    return receivedAny; // Preserve partial response if stream already produced content
+                }
                 DWORD read = 0;
                 if (!WinHttpReadData(hReq, buf, sizeof(buf), &read)) {
                     DWORD e = GetLastError();
@@ -697,7 +707,8 @@ namespace HttpUtils {
                                    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT,
                                    bool secure = true,
                                    int firstByteTimeoutSec = 0,
-                                   bool* outFailedBeforeSend = nullptr) {
+                                   bool* outFailedBeforeSend = nullptr,
+                                   int totalTimeoutSec = 0) {
         auto isCancelled = [&]() -> bool {
             return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
         };
@@ -708,7 +719,7 @@ namespace HttpUtils {
         bool receivedHeaders = false;
 
         if (Detail::httpsStreamRequestOnce(
-                method, host, path, headers, body, timeoutSec, firstByteTimeoutSec,
+                method, host, path, headers, body, timeoutSec, firstByteTimeoutSec, totalTimeoutSec,
                 false, useTls12, onChunk, outErrorBody, outStatus, outRetryAfterSec,
                 whErr, failedBeforeSend, receivedHeaders, outErr, cancelFlag, port, secure)) {
             if (outFailedBeforeSend) *outFailedBeforeSend = false;
@@ -731,7 +742,7 @@ namespace HttpUtils {
             bool retryTls12 = useTls12 || (whErr == ERROR_WINHTTP_SECURE_FAILURE) ||
                               (failedBeforeSend && whErr == ERROR_WINHTTP_TIMEOUT);
             if (Detail::httpsStreamRequestOnce(
-                    method, host, path, headers, body, timeoutSec, firstByteTimeoutSec,
+                    method, host, path, headers, body, timeoutSec, firstByteTimeoutSec, totalTimeoutSec,
                     true, retryTls12, onChunk, outErrorBody, outStatus, outRetryAfterSec,
                     whErr, failedBeforeSend, receivedHeaders, outErr, cancelFlag, port, secure)) {
                 if (retryTls12 && !useTls12) Detail::markHostTls12Only(host);
@@ -745,3 +756,167 @@ namespace HttpUtils {
     }
 
 } // namespace HttpUtils
+
+// ==================== UNIFIED SHARED API ERROR HANDLING ====================
+// Used by both QuickAnswerPlugin and SettingsGuiPlugin to classify HTTP/network failures,
+// parse OpenAI/Gemini/NVIDIA JSON error payloads safely, and redact any accidentally echoed secrets.
+namespace ApiErrors {
+
+    enum class Kind : uint8_t {
+        None = 0,
+        Network,
+        Timeout,
+        Auth,           // 401
+        Permission,     // 403 (model/project restriction — distinct from 401 invalid key!)
+        NotFound,       // 404 / 410
+        InvalidRequest, // 400 / 413 / 422
+        RateLimit,      // 429 / 498
+        ServerError,    // 500-599
+        EmptyResponse,
+        MalformedJson
+    };
+
+    struct Info {
+        Kind kind = Kind::None;
+        DWORD http_status = 0;
+        std::wstring title;
+        std::wstring message;
+    };
+
+    inline std::wstring redactSecrets(std::wstring text) {
+        auto redactPrefix = [&](const wchar_t* prefix) {
+            size_t pLen = wcslen(prefix);
+            size_t pos = 0;
+            while ((pos = text.find(prefix, pos)) != std::wstring::npos) {
+                size_t end = pos + pLen;
+                while (end < text.size() && text[end] > 0x20 && text[end] != L'"' && text[end] != L'\'' &&
+                       text[end] != L',' && text[end] != L'}' && text[end] != L']' && text[end] != L')') {
+                    ++end;
+                }
+                if (end > pos + pLen + 4) {
+                    text.replace(pos, end - pos, L"[REDACTED]");
+                    pos += 10;
+                } else {
+                    pos = end;
+                }
+            }
+        };
+        redactPrefix(L"gsk_");
+        redactPrefix(L"nvapi-");
+        redactPrefix(L"AIza");
+        redactPrefix(L"AQ.");
+        redactPrefix(L"Bearer ");
+        redactPrefix(L"bearer ");
+        return text;
+    }
+
+    inline std::string extractErrorMessageUtf8(const std::string& rawBody) {
+        if (rawBody.empty()) return {};
+        auto extractField = [&](const char* key) -> std::string {
+            std::string pat = std::string("\"") + key + "\"";
+            size_t pos = 0;
+            while ((pos = rawBody.find(pat, pos)) != std::string::npos) {
+                pos += pat.size();
+                while (pos < rawBody.size() && (rawBody[pos] == ' ' || rawBody[pos] == '\t' || rawBody[pos] == '\r' || rawBody[pos] == '\n')) ++pos;
+                if (pos >= rawBody.size() || rawBody[pos] != ':') continue;
+                ++pos;
+                while (pos < rawBody.size() && (rawBody[pos] == ' ' || rawBody[pos] == '\t' || rawBody[pos] == '\r' || rawBody[pos] == '\n')) ++pos;
+                if (pos >= rawBody.size() || rawBody[pos] != '"') continue;
+                ++pos;
+                std::string out;
+                while (pos < rawBody.size() && out.size() < 320) {
+                    char c = rawBody[pos++];
+                    if (c == '"') break;
+                    if (c == '\\' && pos < rawBody.size()) {
+                        char e = rawBody[pos++];
+                        if (e == 'n' || e == 'r' || e == 't') out.push_back(' ');
+                        else if (e == '"' || e == '\\' || e == '/') out.push_back(e);
+                    } else if (static_cast<unsigned char>(c) >= 0x20) {
+                        out.push_back(c);
+                    }
+                }
+                if (!out.empty()) return out;
+            }
+            return {};
+        };
+
+        std::string msg = extractField("message");
+        if (msg.empty()) msg = extractField("detail");
+        if (msg.empty()) msg = extractField("title");
+        if (msg.empty()) msg = extractField("error_description");
+        if (msg.empty()) {
+            // Handle flat {"error":"some string"}
+            msg = extractField("error");
+        }
+        return msg;
+    }
+
+    inline Info formatNetworkFailure(const std::wstring& providerName,
+                                     const std::wstring& modelShort,
+                                     const std::wstring& netErr) {
+        Info info;
+        bool isTimeout = (netErr.find(L"12002") != std::wstring::npos ||
+                          netErr.find(L"timed out") != std::wstring::npos ||
+                          netErr.find(L"Timeout") != std::wstring::npos);
+        std::wstring mTag = modelShort.empty() ? L"" : (L" [" + modelShort + L"]");
+        if (isTimeout) {
+            info.kind = Kind::Timeout;
+            info.title = providerName + L" Timeout";
+            info.message = providerName + mTag + L": Request timed out. Try again.";
+        } else {
+            info.kind = Kind::Network;
+            info.title = providerName + L" Network Error";
+            std::wstring detail = redactSecrets(netErr);
+            info.message = providerName + mTag + L": " + (detail.empty() ? L"Network connection failed." : detail);
+        }
+        return info;
+    }
+
+    inline Info formatHttpFailure(const std::wstring& providerName,
+                                  const std::wstring& modelShort,
+                                  DWORD status,
+                                  const std::string& rawBody) {
+        Info info;
+        info.http_status = status;
+        std::wstring mTag = modelShort.empty() ? L"" : (L" [" + modelShort + L"]");
+        std::wstring detail = redactSecrets(HttpUtils::utf8ToWide(extractErrorMessageUtf8(rawBody)));
+        if (detail.size() > 220) detail = detail.substr(0, 217) + L"...";
+        std::wstring suffix = detail.empty() ? L"" : (L" (" + detail + L")");
+
+        if (status == 401) {
+            info.kind = Kind::Auth;
+            info.title = providerName + L" Auth Error (401)";
+            info.message = providerName + L": Authentication failed (401). Check your API key." + suffix;
+        } else if (status == 403) {
+            info.kind = Kind::Permission;
+            info.title = providerName + L" Access Denied (403)";
+            info.message = providerName + mTag + L": Model or project access denied (403). Check permissions." + suffix;
+        } else if (status == 404 || status == 410) {
+            info.kind = Kind::NotFound;
+            info.title = providerName + L" Unavailable (" + std::to_wstring(status) + L")";
+            info.message = providerName + mTag + L": Requested model or endpoint unavailable (" + std::to_wstring(status) + L")." + suffix;
+        } else if (status == 429 || status == 498) {
+            info.kind = Kind::RateLimit;
+            info.title = providerName + L" Rate Limit (" + std::to_wstring(status) + L")";
+            info.message = providerName + mTag + L": Rate limit or quota exceeded (" + std::to_wstring(status) + L")." + suffix;
+        } else if (status == 400 || status == 413 || status == 422) {
+            info.kind = Kind::InvalidRequest;
+            info.title = providerName + L" Invalid Request (" + std::to_wstring(status) + L")";
+            info.message = providerName + mTag + L": Invalid request or unsupported parameter (" + std::to_wstring(status) + L")." + suffix;
+        } else if (status >= 500 && status <= 599) {
+            info.kind = Kind::ServerError;
+            info.title = providerName + L" Server Error (" + std::to_wstring(status) + L")";
+            info.message = providerName + mTag + L": Provider server error (" + std::to_wstring(status) + L"). Try again." + suffix;
+        } else if (status == 200) {
+            info.kind = Kind::EmptyResponse;
+            info.title = providerName + L" Empty Reply";
+            info.message = providerName + mTag + L": Returned an empty response.";
+        } else {
+            info.kind = Kind::ServerError;
+            info.title = providerName + L" HTTP " + std::to_wstring(status);
+            info.message = providerName + mTag + L": HTTP error " + std::to_wstring(status) + L"." + suffix;
+        }
+        return info;
+    }
+
+} // namespace ApiErrors

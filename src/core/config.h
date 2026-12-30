@@ -79,7 +79,7 @@ struct AppConfig {
     std::vector<std::wstring> groq_custom_models;
 
     std::wstring nvidia_api_key;
-    std::wstring nvidia_model = L"nvidia/nemotron-3-ultra-550b-a55b";
+    std::wstring nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
     std::vector<std::wstring> nvidia_fetched_models;
     std::vector<std::wstring> nvidia_custom_models;
 
@@ -200,10 +200,21 @@ struct AppConfig {
         return groq_api_key;
     }
 
+    static void wipeString(std::wstring& s) {
+        if (!s.empty()) {
+            SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+            s.clear();
+        }
+    }
+
     void setProviderApiKey(int p, const std::wstring& key) {
-        if (p == AI_PROVIDER_NVIDIA) nvidia_api_key = key;
-        else if (p == AI_PROVIDER_GEMINI) gemini_api_key = key;
-        else groq_api_key = key;
+        std::wstring& slot = (p == AI_PROVIDER_NVIDIA) ? nvidia_api_key
+                           : ((p == AI_PROVIDER_GEMINI) ? gemini_api_key : groq_api_key);
+        if (key.empty()) {
+            wipeString(slot);
+        } else {
+            slot = key;
+        }
     }
 
     const std::wstring& providerModel(int p) const {
@@ -431,7 +442,9 @@ struct AppConfig {
         std::string utf8 = toUtf8(plain);
         DATA_BLOB in{ (DWORD)utf8.size(), reinterpret_cast<BYTE*>(utf8.data()) };
         DATA_BLOB out{};
-        if (!CryptProtectData(&in, L"QuickPaletteAiKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        BOOL encOk = CryptProtectData(&in, L"QuickPaletteAiKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out);
+        if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
+        if (!encOk)
             return L"";
 
         static const wchar_t* hex = L"0123456789ABCDEF";
@@ -610,7 +623,7 @@ struct AppConfig {
         groq_custom_models.clear();
 
         nvidia_api_key.clear();
-        nvidia_model = L"nvidia/nemotron-3-ultra-550b-a55b";
+        nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
         nvidia_fetched_models.clear();
         nvidia_custom_models.clear();
 
@@ -1136,7 +1149,7 @@ namespace AiModels {
                 L"/v1beta/openai/models",
                 L"/v1beta/openai/chat/completions",
                 L"aistudio.google.com",
-                L"AIza...",
+                L"AIza... or AQ....",
                 RGB(96, 165, 250)
             }
         };
@@ -1158,19 +1171,22 @@ namespace AiModels {
         static const std::vector<std::wstring> kGroq = {
             L"openai/gpt-oss-120b",
             L"openai/gpt-oss-20b",
-            L"qwen/qwen3.8-27b"
+            L"qwen/qwen3.8-27b",
+            L"llama-3.3-70b-versatile",
+            L"llama-3.1-8b-instant"
         };
         static const std::vector<std::wstring> kNvidia = {
-            L"nvidia/nemotron-3.5-lightning-30b-a3b",
             L"nvidia/nemotron-3.5-super-vl-120b-a12b",
+            L"nvidia/nemotron-3.5-lightning-30b-a3b",
             L"nvidia/nemotron-3-ultra-550b-a55b",
             L"deepseek-ai/deepseek-v4.1-flash"
         };
         static const std::vector<std::wstring> kGemini = {
             L"gemini-helium",
-            L"gemini-4-hydrogen",
             L"gemini-3.8-flash",
-            L"gemini-3.5-flash-lite"
+            L"gemini-3.5-flash-lite",
+            L"gemini-4-hydrogen",
+            L"gemini-4-carbon"
         };
         if (provider == AI_PROVIDER_NVIDIA) return kNvidia;
         if (provider == AI_PROVIDER_GEMINI) return kGemini;
@@ -1255,16 +1271,27 @@ namespace AiModels {
                 low.find(L"reasoning") != std::wstring::npos);
     }
 
-    // Exact Dec 2026 valid reasoning_effort values per provider + model
+    // Exact Dec 2026 valid reasoning_effort / thinking levels per provider + model (verified against official docs)
     inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
         if (model.empty()) return {};
         std::wstring low = lowerCopy(model);
 
         if (provider == AI_PROVIDER_NVIDIA) {
-            // Nemotron 3 / 3.5 hosted NIMs support chat_template_kwargs.enable_thinking (binary off/on).
-            // Default global "low" clamps to "none" (enable_thinking:false) for dramatically faster first-token speed!
+            // Official NVIDIA NIM 2.0.13 docs for Nemotron 3.5 Super 120B A12B:
+            //   Instant (none) -> chat_template_kwargs: {"enable_thinking": false}
+            //   Active         -> reasoning_effort: "low" | "medium" | "high"
+            // UI Minimal maps to "low", UI XHigh maps to "high" (never collapsed to 2 levels, never sends unsupported values).
+            if (low.find(L"nemotron-3.5-super") != std::wstring::npos ||
+                low.find(L"nemotron-3.5-120b") != std::wstring::npos ||
+                low.find(L"nemotron-3.5-lightning") != std::wstring::npos) {
+                return { L"none", L"low", L"medium", L"high" };
+            }
+            // NVIDIA Nemotron 3 Ultra 550B: official API reference documents none, medium, high.
+            if (low.find(L"nemotron-3-ultra") != std::wstring::npos) {
+                return { L"none", L"medium", L"high" };
+            }
             if (low.find(L"nemotron-3") != std::wstring::npos) {
-                return { L"none", L"high" };
+                return { L"none", L"low", L"medium", L"high" };
             }
             return {};
         }
@@ -1276,13 +1303,17 @@ namespace AiModels {
             }
             if (low.find(L"gemini-4-hydrogen") != std::wstring::npos ||
                 low.find(L"gemini-4-neon") != std::wstring::npos) {
-                return { L"low", L"medium", L"high", L"xhigh" }; // rejects none & minimal!
+                return { L"low", L"medium", L"high", L"xhigh" }; // rejects none & minimal
             }
             if (low.find(L"gemini-4") != std::wstring::npos) {
-                return { L"low", L"medium", L"high" }; // carbon/argon reject none & minimal!
+                return { L"low", L"medium", L"high" }; // carbon rejects none, minimal & xhigh
+            }
+            if (low.find(L"gemini-3-pro") != std::wstring::npos ||
+                low.find(L"gemini-3.0-pro") != std::wstring::npos) {
+                return { L"low", L"high" }; // Gemini 3 Pro OpenAI-compat rejects medium & minimal
             }
             if (low.find(L"gemini-3") != std::wstring::npos) {
-                return { L"minimal", L"low", L"medium", L"high" }; // cannot disable
+                return { L"low", L"medium", L"high" }; // Gemini 3 / 3.8 Flash OpenAI-compat rejects minimal
             }
             if (low.find(L"gemini-2.5") != std::wstring::npos) {
                 return { L"none", L"low", L"medium", L"high" };
@@ -1290,12 +1321,12 @@ namespace AiModels {
             return {};
         }
 
-        // Groq
+        // Groq — strictly gate reasoning parameters to known reasoning models
         if (!isReasoningModel(provider, model)) return {};
         if (low.find(L"gpt-oss") != std::wstring::npos) {
             return { L"low", L"medium", L"high" };
         }
-        if (low.find(L"qwen3.8") != std::wstring::npos) {
+        if (low.find(L"qwen3.8") != std::wstring::npos || low.find(L"qwen3") != std::wstring::npos) {
             return { L"none", L"low", L"medium", L"high" };
         }
         if (low.find(L"muse-spark") != std::wstring::npos) {
@@ -1308,23 +1339,45 @@ namespace AiModels {
         auto valid = validThinkingLevels(provider, model);
         if (valid.empty()) return L"off";
         std::wstring req = lowerCopy(AppConfig::trim(requested));
-        if (req.empty()) req = valid.front();
+        if (req.empty()) req = L"low";
 
-        for (const auto& v : valid) {
-            if (v == req) return v;
-        }
-        if (req == L"none") {
-            for (const auto& v : valid) if (v == L"minimal") return v;
+        auto has = [&](const wchar_t* lvl) -> bool {
+            for (const auto& v : valid) if (v == lvl) return true;
+            return false;
+        };
+
+        if (has(req.c_str())) return req;
+
+        // Instant ("none"): prefer none -> minimal -> low -> first
+        if (req == L"none" || req == L"off") {
+            if (has(L"none")) return L"none";
+            if (has(L"minimal")) return L"minimal";
+            if (has(L"low")) return L"low";
             return valid.front();
         }
+        // Minimal: map to nearest ACTIVE reasoning level (never collapse active Minimal to "none"!)
         if (req == L"minimal") {
-            for (const auto& v : valid) if (v == L"none") return v;
+            if (has(L"low")) return L"low";
+            if (has(L"medium")) return L"medium";
             return valid.front();
         }
-        if (req == L"xhigh" || req == L"max" || req == L"high") return valid.back();
-        if (req == L"medium") {
-            for (const auto& v : valid) if (v == L"high") return v;
+        // Low: map to nearest ACTIVE reasoning level (e.g. medium on Nemotron 3 Ultra — never disable to "none"!)
+        if (req == L"low") {
+            if (has(L"minimal")) return L"minimal";
+            if (has(L"medium")) return L"medium";
+            if (has(L"high")) return L"high";
             return valid.front();
+        }
+        // Medium: prefer medium -> low -> high
+        if (req == L"medium") {
+            if (has(L"low")) return L"low";
+            if (has(L"high")) return L"high";
+            return valid.back();
+        }
+        // High / XHigh / Max: highest supported active level
+        if (req == L"xhigh" || req == L"max" || req == L"high") {
+            if (req == L"high" && has(L"high")) return L"high";
+            return valid.back();
         }
         return valid.front();
     }

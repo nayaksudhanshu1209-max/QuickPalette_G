@@ -687,7 +687,12 @@ private:
         p = AppConfig::clampProvider(p);
         const auto& pi = AiModels::providerInfo(p);
 
-        std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
+        std::wstring rawTyped = getEditText(GetDlgItem(h, IDC_API_KEY));
+        std::wstring typedKey = HttpUtils::sanitizeApiKey(rawTyped);
+        if (!AppConfig::trim(rawTyped).empty() && typedKey.empty()) {
+            SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), (std::wstring(pi.display_name) + L": API key contains invalid characters.").c_str());
+            return;
+        }
         std::wstring key = !typedKey.empty() ? typedKey : HttpUtils::sanitizeApiKey(draft_.providerApiKey(p));
         if (key.empty()) {
             SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), (L"Paste your " + std::wstring(pi.display_name) + L" API key first.").c_str());
@@ -708,18 +713,18 @@ private:
 
             std::wstring status;
             if (!ok) {
-                status = L"Network error: " + err;
-            } else if (sc == 401 || sc == 403) {
-                status = std::wstring(info.display_name) + L" rejected key (HTTP " + std::to_wstring(sc) + L")";
+                auto einfo = ApiErrors::formatNetworkFailure(info.display_name, L"", err);
+                status = einfo.message;
             } else if (sc != 200) {
-                status = std::wstring(info.display_name) + L" HTTP " + std::to_wstring(sc);
+                auto einfo = ApiErrors::formatHttpFailure(info.display_name, L"", sc, resp);
+                status = einfo.message;
             } else {
                 auto parsed = parseProviderModelsJson(p, resp);
                 if (!parsed.empty()) {
                     AiModels::Registry::instance().setModels(p, parsed);
                     status = L"Connected! " + std::to_wstring(parsed.size()) + L" live " + std::wstring(info.display_name) + L" models";
                 } else {
-                    status = L"Connected (using default catalog)";
+                    status = std::wstring(info.display_name) + L": Model discovery failed (empty or unexpected JSON response).";
                 }
             }
             {
@@ -1118,6 +1123,7 @@ private:
         InitCommonControlsEx(&icex);
 
         draft_ = *ctx_->config;
+        draft_.run_at_startup = ShellUtils::isRunAtStartupEnabled();
         ui_prov_tab_ = AppConfig::clampProvider(draft_.ai_provider);
         manage_models_view_ = false;
 
@@ -1370,7 +1376,7 @@ private:
         addDrop(2, thinkX, 184, thinkW,
             { L"Off / Instant", L"Minimal (Fast)", L"Low", L"Medium", L"High (Deep)", L"XHigh" },
             thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
-            L"Auto-clamped per provider & model (e.g. Gemini 4 uses Low..XHigh; Groq GPT-OSS uses Low..High).");
+            L"Auto-clamped per model: Nemotron 3.5 uses Off/Low/Med/High; Gemini 4 uses Low..XHigh; Groq GPT-OSS uses Low..High.");
 
         setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 224, 114, 22, IDC_AI_FAILOVER,
             L"Automatically switches across enabled models & configured providers on 429/498/503/timeout."), draft_.ai_auto_failover);

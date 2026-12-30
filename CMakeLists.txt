@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(QuickPalette LANGUAGES CXX)
+project(QuickPalette VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,10 +33,15 @@ if(MSVC)
         /EHsc
         /MP
         /W3
+        /GS
         $<$<CONFIG:Release>:/O2;/GL>
     )
     target_link_options(QuickPalette PRIVATE
         /SUBSYSTEM:WINDOWS
+        /DYNAMICBASE
+        /NXCOMPAT
+        /HIGHENTROPYVA
+        /CETCOMPAT
         $<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>
     )
 endif()
@@ -57,6 +62,7 @@ target_link_libraries(QuickPalette PRIVATE
     shlwapi
     advapi32
     crypt32
+    bcrypt
     winhttp
     powrprof
     uxtheme
@@ -64,7 +70,6 @@ target_link_libraries(QuickPalette PRIVATE
 )
 
 # ==================== 2. ON-DEMAND ONE-SHOT TEXIFY OCR HELPER (qp_texify_ocr.exe) ====================
-# Built automatically whenever -DONNXRUNTIME_ROOT=<path-to-onnxruntime-win-x64> is passed to CMake!
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Path to unpacked onnxruntime-win-x64 SDK (contains include/ and lib/)")
 
 if(ONNXRUNTIME_ROOT)
@@ -74,7 +79,7 @@ if(ONNXRUNTIME_ROOT)
     set(ORT_DLL "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll")
 
     if(NOT EXISTS "${TEXIFY_SRC}")
-        message(FATAL_ERROR "ONNXRUNTIME_ROOT is set, but missing ${TEXIFY_SRC}! Upload texify_ocr_main.cpp to src/tools/texify_ocr_main.cpp.")
+        message(FATAL_ERROR "ONNXRUNTIME_ROOT is set, but missing ${TEXIFY_SRC}!")
     endif()
     if(NOT EXISTS "${ORT_INC}/onnxruntime_cxx_api.h")
         message(FATAL_ERROR "Missing ${ORT_INC}/onnxruntime_cxx_api.h in ONNXRUNTIME_ROOT.")
@@ -86,8 +91,13 @@ if(ONNXRUNTIME_ROOT)
         message(FATAL_ERROR "Missing ${ORT_DLL} in ONNXRUNTIME_ROOT.")
     endif()
 
+    set(TEXIFY_SOURCES "${TEXIFY_SRC}")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ocr_helper.rc")
+        list(APPEND TEXIFY_SOURCES resources/ocr_helper.rc)
+    endif()
+
     message(STATUS "Building on-demand Texify OCR helper (qp_texify_ocr.exe) with ONNX Runtime: ${ONNXRUNTIME_ROOT}")
-    add_executable(qp_texify_ocr "${TEXIFY_SRC}")
+    add_executable(qp_texify_ocr ${TEXIFY_SOURCES})
 
     target_include_directories(qp_texify_ocr PRIVATE "${ORT_INC}")
     target_compile_definitions(qp_texify_ocr PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -98,10 +108,15 @@ if(ONNXRUNTIME_ROOT)
             /EHsc
             /MP
             /W3
+            /GS
             $<$<CONFIG:Release>:/O2;/GL>
         )
         target_link_options(qp_texify_ocr PRIVATE
             /SUBSYSTEM:CONSOLE
+            /DYNAMICBASE
+            /NXCOMPAT
+            /HIGHENTROPYVA
+            /CETCOMPAT
             $<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>
         )
     endif()

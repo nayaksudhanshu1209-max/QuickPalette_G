@@ -9,7 +9,9 @@
 #include "core/ui_window.h"
 #include "plugins/register_plugins.h"
 
-static constexpr int HOTKEY_ID = 1;
+static constexpr int HOTKEY_ID       = 1;
+static constexpr int HOTKEY_AI_ID    = 2;
+static constexpr int HOTKEY_FILES_ID = 3;
 static constexpr UINT WM_TRAYICON       = WM_APP + 1;
 static constexpr UINT WM_REBIND_HOTKEY  = WM_APP + 2;
 static constexpr UINT WM_TOGGLE_PALETTE = WM_APP + 3;
@@ -36,6 +38,8 @@ static bool g_winCRepeat = false;
 static bool g_suppressFUp = false;
 static bool g_winFRepeat = false;
 static bool g_topmostTimerOn = false;
+static bool g_regHotAi = false;
+static bool g_regHotFiles = false;
 
 static void sendWinChordMask() {
     INPUT mask[2]{};
@@ -105,6 +109,11 @@ static void reassertTopmostAll() {
     }
 }
 
+// Optional low-level keyboard hook used ONLY when:
+//   (a) User enables solo Windows-key tap in Settings (open_with_win_key == true), OR
+//   (b) Windows reserved Win+C / Win+F so RegisterHotKey() could not bind them.
+// Privacy guarantee: inspects only VK_LWIN, VK_RWIN, and fallback 'C'/'F' chords;
+// never records, buffers, logs, or transmits any keystroke data.
 static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
@@ -112,13 +121,8 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
             bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool isUp   = (wp == WM_KEYUP   || wp == WM_SYSKEYUP);
             DWORD vk = kb->vkCode;
-            bool ctrlDown  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool altDown   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            bool winHeld   = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
-                             ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
-            // 1. Suppress key-up for intercepted Win+C / Win+F chords
+            // 1. Suppress key-up for fallback-intercepted Win+C / Win+F chords
             if (isUp && vk == 'C' && g_suppressCUp) {
                 g_suppressCUp = false;
                 g_winCRepeat = false;
@@ -130,25 +134,32 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 return 1;
             }
 
-            // 2. Intercept Win+C (Standalone Groq AI) & Win+F (Direct File Search)
-            if (isDown && winHeld && !ctrlDown && !altDown && !shiftDown && (vk == 'C' || vk == 'F')) {
-                g_winOtherKey = true;
-                sendWinChordMask();
-                if (vk == 'C') {
-                    if (!g_winCRepeat && g_hostHwnd) {
-                        g_winCRepeat = true;
-                        g_suppressCUp = true;
-                        PostMessageW(g_hostHwnd, WM_TOGGLE_AI, 0, 0);
+            // 2. Fallback Win+C / Win+F interception ONLY if RegisterHotKey() was blocked by the OS
+            if (isDown && ((!g_regHotAi && vk == 'C') || (!g_regHotFiles && vk == 'F'))) {
+                bool ctrlDown  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool altDown   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool winHeld   = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                 ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+                if (winHeld && !ctrlDown && !altDown && !shiftDown) {
+                    g_winOtherKey = true;
+                    sendWinChordMask();
+                    if (vk == 'C' && !g_regHotAi) {
+                        if (!g_winCRepeat && g_hostHwnd) {
+                            g_winCRepeat = true;
+                            g_suppressCUp = true;
+                            PostMessageW(g_hostHwnd, WM_TOGGLE_AI, 0, 0);
+                        }
+                        return 1;
                     }
-                    return 1; // Suppress Windows Copilot
-                }
-                if (vk == 'F') {
-                    if (!g_winFRepeat && g_hostHwnd) {
-                        g_winFRepeat = true;
-                        g_suppressFUp = true;
-                        PostMessageW(g_hostHwnd, WM_TOGGLE_FILES, 0, 0);
+                    if (vk == 'F' && !g_regHotFiles) {
+                        if (!g_winFRepeat && g_hostHwnd) {
+                            g_winFRepeat = true;
+                            g_suppressFUp = true;
+                            PostMessageW(g_hostHwnd, WM_TOGGLE_FILES, 0, 0);
+                        }
+                        return 1;
                     }
-                    return 1; // Suppress Windows Feedback Hub
                 }
             }
 
@@ -183,21 +194,36 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 }
 
 static void syncHooks() {
-    if (!g_winHook) {
+    // Only install WH_KEYBOARD_LL when solo Windows-key tap is enabled or OS blocked RegisterHotKey for Win+C / Win+F
+    bool needHook = g_config.open_with_win_key || !g_regHotAi || !g_regHotFiles;
+    if (needHook && !g_winHook) {
         g_winDown = false;
         g_winOtherKey = false;
         g_winVk = 0;
         g_winHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+    } else if (!needHook && g_winHook) {
+        UnhookWindowsHookEx(g_winHook);
+        g_winHook = nullptr;
+        g_winDown = false;
+        g_winOtherKey = false;
+        g_winVk = 0;
+        g_suppressCUp = g_winCRepeat = g_suppressFUp = g_winFRepeat = false;
     }
     syncTopmostTimer();
 }
 
 static void registerConfiguredHotkey(HWND hostHwnd) {
     UnregisterHotKey(hostHwnd, HOTKEY_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_AI_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_FILES_ID);
+
     UINT mods = 0, vk = 0;
     if (g_config.parseHotkey(mods, vk)) {
         RegisterHotKey(hostHwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk);
     }
+    // Prefer standard RegisterHotKey() for Win+C and Win+F before falling back to WH_KEYBOARD_LL
+    g_regHotAi    = (RegisterHotKey(hostHwnd, HOTKEY_AI_ID,    MOD_WIN | MOD_NOREPEAT, 'C') != FALSE);
+    g_regHotFiles = (RegisterHotKey(hostHwnd, HOTKEY_FILES_ID, MOD_WIN | MOD_NOREPEAT, 'F') != FALSE);
     syncHooks();
 
     std::wstring modeTag = AppConfig::isInstalledMode() ? L"" : L" [Portable]";
@@ -300,7 +326,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         syncHooks();
         return 0;
     }
-    if (msg == WM_TOGGLE_AI) {
+    if ((msg == WM_HOTKEY && wp == HOTKEY_AI_ID) || msg == WM_TOGGLE_AI) {
         if (g_palette.is_visible) {
             g_palette.hide(false);
             if (!g_aiWin.is_visible) g_aiWin.show();
@@ -311,7 +337,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         syncHooks();
         return 0;
     }
-    if (msg == WM_TOGGLE_FILES) {
+    if ((msg == WM_HOTKEY && wp == HOTKEY_FILES_ID) || msg == WM_TOGGLE_FILES) {
         if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen());
         g_palette.toggleDirectChip(L"f");
         syncHooks();
@@ -377,6 +403,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
 
     g_config.load();
+    g_config.run_at_startup = ShellUtils::isRunAtStartupEnabled();
     registerAllPlugins(g_plugins);
 
     WNDCLASSW wc{};
@@ -426,6 +453,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     }
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     UnregisterHotKey(hostHwnd, HOTKEY_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_AI_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_FILES_ID);
     Gdiplus::GdiplusShutdown(gdiToken);
     OleUninitialize();
     CloseHandle(hMutex);

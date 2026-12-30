@@ -554,9 +554,11 @@ class QuickAnswerPlugin : public IPlugin {
         return "";
     }
 
-    static void extractOpenAiDelta(const std::string& json, std::string& outContent, std::string& outReasoning) {
+    static void extractOpenAiDelta(const std::string& json, std::string& outContent, std::string& outReasoning,
+                                   std::string* outFinishReason = nullptr) {
         outContent.clear();
         outReasoning.clear();
+        if (outFinishReason) outFinishReason->clear();
 
         size_t choicesVal = 0;
         if (!findTopLevelFieldPos(json, "choices", choicesVal) || choicesVal >= json.size() || json[choicesVal] != '[') {
@@ -569,6 +571,10 @@ class QuickAnswerPlugin : public IPlugin {
         size_t choiceStart = pos;
         skipJsonValue(json, pos);
         std::string choiceObj = json.substr(choiceStart, pos - choiceStart);
+
+        if (outFinishReason) {
+            *outFinishReason = extractTopLevelString(choiceObj, "finish_reason");
+        }
 
         size_t deltaVal = 0;
         if (!findTopLevelFieldPos(choiceObj, "delta", deltaVal)) {
@@ -587,14 +593,48 @@ class QuickAnswerPlugin : public IPlugin {
         }
     }
 
-    static std::string stripThinkTags(const std::string& raw) {
+    // Prevents U+FFFD corruption when a TCP chunk splits a multi-byte UTF-8 codepoint mid-character.
+    static std::string trimIncompleteUtf8Tail(const std::string& s) {
+        if (s.empty()) return s;
+        size_t n = s.size();
+        size_t cont = 0;
+        while (cont < 3 && cont < n && (static_cast<unsigned char>(s[n - 1 - cont]) & 0xC0) == 0x80) {
+            ++cont;
+        }
+        if (cont == n) return s; // Stray continuation bytes only — leave intact
+        unsigned char lead = static_cast<unsigned char>(s[n - 1 - cont]);
+        size_t expected = 1;
+        if ((lead & 0x80) == 0x00) expected = 1;
+        else if ((lead & 0xE0) == 0xC0) expected = 2;
+        else if ((lead & 0xF0) == 0xE0) expected = 3;
+        else if ((lead & 0xF8) == 0xF0) expected = 4;
+        else return s;
+        if (cont + 1 < expected) {
+            return s.substr(0, n - 1 - cont);
+        }
+        return s;
+    }
+
+    static std::string stripThinkTags(const std::string& raw, bool isStreaming = false) {
         std::string out;
         out.reserve(raw.size());
         size_t pos = 0;
         while (pos < raw.size()) {
             size_t open = raw.find("<think>", pos);
             if (open == std::string::npos) {
-                out.append(raw, pos, std::string::npos);
+                std::string tail = raw.substr(pos);
+                // While streaming, hold back a trailing partial "<think>" prefix so raw tag fragments never flash.
+                if (isStreaming && !tail.empty()) {
+                    static constexpr const char kOpenTag[] = "<think>";
+                    size_t maxCheck = std::min<size_t>(tail.size(), 6);
+                    for (size_t k = maxCheck; k >= 1; --k) {
+                        if (tail.compare(tail.size() - k, k, kOpenTag, k) == 0) {
+                            tail.resize(tail.size() - k);
+                            break;
+                        }
+                    }
+                }
+                out.append(tail);
                 break;
             }
             out.append(raw, pos, open - pos);
@@ -606,23 +646,56 @@ class QuickAnswerPlugin : public IPlugin {
         return out;
     }
 
-    static std::string composeDisplayUtf8(const std::string& reasoning, const std::string& content,
-                                          bool showReasoning, bool fallbackReasoningIfEmpty = false) {
-        std::string cleanContent = showReasoning ? content : stripThinkTags(content);
-        if (!showReasoning) {
-            if (!cleanContent.empty() || !fallbackReasoningIfEmpty || reasoning.empty()) {
-                return cleanContent;
+    static void splitInlineThinkTags(const std::string& raw, std::string& outThink, std::string& outVisible) {
+        outThink.clear();
+        outVisible.clear();
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t open = raw.find("<think>", pos);
+            if (open == std::string::npos) {
+                outVisible.append(raw, pos, std::string::npos);
+                break;
             }
-            return "> *Thinking:*\n\n" + reasoning;
+            outVisible.append(raw, pos, open - pos);
+            size_t close = raw.find("</think>", open + 7);
+            if (close == std::string::npos) {
+                if (!outThink.empty()) outThink.push_back('\n');
+                outThink.append(raw, open + 7, std::string::npos);
+                break;
+            }
+            if (!outThink.empty()) outThink.push_back('\n');
+            outThink.append(raw, open + 7, close - (open + 7));
+            pos = close + 8;
+            while (pos < raw.size() && (raw[pos] == '\n' || raw[pos] == '\r')) pos++;
         }
-        if (reasoning.empty()) return cleanContent;
+    }
+
+    static std::string composeDisplayUtf8(const std::string& reasoning, const std::string& content,
+                                          bool showReasoning, bool isFinal = false) {
+        std::string safeReason = isFinal ? reasoning : trimIncompleteUtf8Tail(reasoning);
+        std::string safeContent = isFinal ? content : trimIncompleteUtf8Tail(content);
+
+        if (!showReasoning) {
+            // Never display reasoning tokens as ordinary response text!
+            return stripThinkTags(safeContent, !isFinal);
+        }
+
+        std::string inlineThink, visible;
+        splitInlineThinkTags(safeContent, inlineThink, visible);
+        std::string combinedThink = safeReason;
+        if (!inlineThink.empty()) {
+            if (!combinedThink.empty()) combinedThink += "\n";
+            combinedThink += inlineThink;
+        }
+        if (combinedThink.empty()) return visible;
+
         std::string out = "> *Thinking:* ";
-        for (char c : reasoning) {
+        for (char c : combinedThink) {
             if (c == '\r') continue;
             if (c == '\n') out += "\n> ";
             else out.push_back(c);
         }
-        if (!cleanContent.empty()) out += "\n\n" + cleanContent;
+        if (!visible.empty()) out += "\n\n" + visible;
         return out;
     }
 
@@ -1283,14 +1356,14 @@ class QuickAnswerPlugin : public IPlugin {
         body += "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                 "\",\"stream\":" + (useStream ? "true" : "false");
 
-        // Exact provider-specific reasoning fields (NO max_tokens / max_completion_tokens anywhere!)
-        if (!minimalPayload) {
-            if (provider == AI_PROVIDER_GROQ && effThink != L"off") {
+        // Exact provider-specific reasoning parameters verified against official NVIDIA NIM, Groq & Gemini docs.
+        // Never sends unsupported reasoning fields to ordinary non-reasoning models (effThink == "off").
+        if (!minimalPayload && effThink != L"off") {
+            if (provider == AI_PROVIDER_GROQ) {
                 // Groq: include_reasoning and reasoning_format are mutually exclusive!
                 if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
                     lowModel.find(L"muse-spark") != std::wstring::npos) {
                     body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    // Keep reasoning streaming as live SSE heartbeats (UI hides them when showReasoning==false)
                     body += ",\"include_reasoning\":true";
                 } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
                     if (effThink == L"none") {
@@ -1300,18 +1373,19 @@ class QuickAnswerPlugin : public IPlugin {
                         body += ",\"reasoning_format\":\"parsed\"";
                     }
                 }
-            } else if (provider == AI_PROVIDER_GEMINI && effThink != L"off") {
-                // Google Gemini OpenAI compat (Dec 2026): ONLY reasoning_effort (no include_reasoning / reasoning_format!)
+            } else if (provider == AI_PROVIDER_GEMINI) {
+                // Google Gemini OpenAI-compatible endpoint: ONLY reasoning_effort with Authorization: Bearer.
                 body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
             } else if (provider == AI_PROVIDER_NVIDIA) {
-                // Official NVIDIA Nemotron 3 / 3.5 optimization: disable hidden thinking tokens for much faster TTFT
-                // unless user explicitly selected High thinking or enabled Show Thinking.
-                // (useMinimalRetry strips this automatically if any custom NIM endpoint rejects chat_template_kwargs.)
                 if (lowModel.find(L"nemotron-3") != std::wstring::npos) {
-                    bool enableThink = showReasoning || (effThink == L"high");
-                    body += enableThink
-                        ? ",\"chat_template_kwargs\":{\"enable_thinking\":true}"
-                        : ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                    if (effThink == L"none") {
+                        // Instant mode: explicitly disable reasoning (never accidentally activated by showReasoning!).
+                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                    } else {
+                        // Official NVIDIA NIM 2.0.13 Nemotron 3.5 Super / Ultra / Lightning effort parameter:
+                        // passes exact clamped effort ("low" | "medium" | "high") without collapsing into 2 levels.
+                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
+                    }
                 }
             }
         }
@@ -1537,26 +1611,11 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring errMsg = L"No AI model responded.";
         if (lastErrVar) {
             const auto& lpi = AiModels::providerInfo(lastErrVar->provider);
-            if (!lastErrVar->last_net_ok) {
-                errTitle = L"Connection Error";
-                errMsg = lastErrVar->last_net_err.empty() ? L"Request timed out." : lastErrVar->last_net_err;
-            } else if (lastErrVar->last_status == 401 || lastErrVar->last_status == 403) {
-                errTitle = L"Auth Error";
-                errMsg = (lastErrVar->provider == AI_PROVIDER_NVIDIA && lastErrVar->last_status == 403)
-                    ? L"NVIDIA NIM returned HTTP 403 (check Public API Endpoints permission at build.nvidia.com or try another provider)."
-                    : (std::wstring(lpi.display_name) + L" rejected your API key (HTTP " + std::to_wstring(lastErrVar->last_status) + L"). Update it in Settings -> AI Providers.");
-            } else if (lastErrVar->last_status != 200) {
-                std::string err = extractJsonStringField(lastErrVar->last_err_body, "message");
-                if (err.empty()) err = extractJsonStringField(lastErrVar->last_err_body, "detail");
-                errTitle = std::wstring(lpi.display_name) + L" API Error";
-                errMsg = err.empty()
-                    ? (L"HTTP Error " + std::to_wstring(lastErrVar->last_status))
-                    : (L"HTTP " + std::to_wstring(lastErrVar->last_status) + L": " + AppConfig::fromUtf8(err));
-                if (!lastErrVar->short_name.empty()) errMsg = lastErrVar->short_name + L" - " + errMsg;
-            } else {
-                errTitle = L"Empty Reply";
-                errMsg = std::wstring(lpi.display_name) + L" returned an empty response.";
-            }
+            ApiErrors::Info einfo = !lastErrVar->last_net_ok
+                ? ApiErrors::formatNetworkFailure(lpi.display_name, AiModels::shortModelName(lastErrVar->model), lastErrVar->last_net_err)
+                : ApiErrors::formatHttpFailure(lpi.display_name, AiModels::shortModelName(lastErrVar->model), lastErrVar->last_status, lastErrVar->last_err_body);
+            errTitle = std::move(einfo.title);
+            errMsg = std::move(einfo.message);
         }
         (void)lastProv;
         (void)lastModelShort;
@@ -1592,17 +1651,10 @@ class QuickAnswerPlugin : public IPlugin {
                            bool hasImages,
                            bool hasBackups) {
         auto cancelFlag = race->cancel_flag;
-        // For hedged backup models (idx > 0), when global thinking is Low/Off/Minimal, automatically use that model's
-        // fastest valid thinking level (e.g. "minimal" on gemini-helium, "none" on qwen3/nemotron-3) for instant TTFT!
-        std::wstring thinkingLevel = race->thinking_level;
+        // Preserve the user's chosen thinking level faithfully across all providers & models
+        // (each model clamps only unsupported values via AiModels::clampThinkingLevel, never silently overwriting!).
+        const std::wstring thinkingLevel = race->thinking_level;
         const bool showReasoning = race->show_reasoning;
-        if (v->idx > 0 && !showReasoning) {
-            std::wstring reqLow = AiModels::lowerCopy(thinkingLevel);
-            if (reqLow.empty() || reqLow == L"low" || reqLow == L"none" || reqLow == L"minimal") {
-                auto validLvls = AiModels::validThinkingLevels(target.provider, target.model);
-                if (!validLvls.empty()) thinkingLevel = validLvls.front();
-            }
-        }
         const bool hasFallbackBang = !AppConfig::trim(race->cfg_snapshot.ai_fallback_bang).empty();
 
         std::thread([this, race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups,
@@ -1612,8 +1664,11 @@ class QuickAnswerPlugin : public IPlugin {
             };
 
             const auto& pi = AiModels::providerInfo(target.provider);
-            const bool isReasoner = AiModels::isReasoningModel(target.provider, target.model);
-            const int streamTimeoutSec = (hasImages || isReasoner || target.provider == AI_PROVIDER_NVIDIA) ? 60 : 45;
+            const std::wstring effThink = AiModels::clampThinkingLevel(target.provider, target.model, thinkingLevel);
+            const bool activeReasoning = (effThink != L"off" && effThink != L"none");
+            // Distinguish per-chunk inactivity timeout vs total wall-clock timeout per provider & reasoning mode
+            const int streamTimeoutSec = (activeReasoning || hasImages || target.provider == AI_PROVIDER_NVIDIA) ? 75 : 45;
+            const int totalTimeoutSec  = (activeReasoning || hasImages || target.provider == AI_PROVIDER_NVIDIA) ? 240 : 120;
             const int maxTries = 2;
 
             bool useMinimalRetry = false;
@@ -1652,21 +1707,27 @@ class QuickAnswerPlugin : public IPlugin {
 
                 std::string sseBuf;
                 std::string rawRespAccum;
+                std::string finishReason;
+                bool seenDone = false;
+                bool inInlineThink = false;
                 const ULONGLONG reqStartTick = GetTickCount64();
                 bool ttftRecorded = false;
                 ULONGLONG lastUiTick = 0;
                 ULONGLONG lastThinkTick = 0;
 
                 auto processSseLine = [&](const std::string& rawLine) {
-                    if (isCancelled()) return;
+                    if (isCancelled() || seenDone) return;
                     std::string line = rawLine;
                     if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty() || line[0] == ':') return; // SSE keep-alive comment / blank separator
                     if (line.rfind("data:", 0) != 0) return;
 
                     size_t start = 5;
                     while (start < line.size() && line[start] == ' ') start++;
                     std::string payload = line.substr(start);
-                    if (payload.empty() || payload == "[DONE]") return;
+                    if (payload.empty()) return;
+                    if (payload == "[DONE]") { seenDone = true; return; }
+                    if (payload.front() != '{') return; // Ignore malformed/non-JSON frame safely
 
                     if (hasTopLevelErrorObject(payload) && repContent.empty()) {
                         sseEmbeddedError = true;
@@ -1676,10 +1737,22 @@ class QuickAnswerPlugin : public IPlugin {
 
                     bool changed = false;
                     bool reasonArrived = false;
-                    std::string dc, dr;
-                    extractOpenAiDelta(payload, dc, dr);
+                    std::string dc, dr, fr;
+                    extractOpenAiDelta(payload, dc, dr, &fr);
+                    if (!fr.empty()) finishReason = fr;
                     if (!dr.empty()) { repReasoning += dr; reasonArrived = true; if (showReasoning) changed = true; }
-                    if (!dc.empty()) { repContent += dc; changed = true; }
+                    if (!dc.empty()) {
+                        repContent += dc;
+                        // Detect inline <think>...</think> blocks emitted inside content by some NIM/Qwen endpoints
+                        if (!showReasoning) {
+                            if (dc.find("<think>") != std::string::npos) inInlineThink = true;
+                            if (dc.find("</think>") != std::string::npos) inInlineThink = false;
+                            if (inInlineThink) reasonArrived = true;
+                            else changed = true;
+                        } else {
+                            changed = true;
+                        }
+                    }
 
                     if ((changed || reasonArrived) && !ttftRecorded) {
                         ttftRecorded = true;
@@ -1777,7 +1850,7 @@ class QuickAnswerPlugin : public IPlugin {
                             return !isCancelled();
                         },
                         lastErrorBody, lastStatus, retryAfterSec, lastNetErr, cancelFlag.get(),
-                        INTERNET_DEFAULT_HTTPS_PORT, true, 0, &failedBeforeSend
+                        INTERNET_DEFAULT_HTTPS_PORT, true, 0, &failedBeforeSend, totalTimeoutSec
                     );
                 }
                 if (isCancelled()) break;
@@ -1802,6 +1875,17 @@ class QuickAnswerPlugin : public IPlugin {
                     }
                     if (sseEmbeddedError) {
                         lastStatus = extractEmbeddedErrorStatus(lastErrorBody);
+                    } else if (!repReasoning.empty() && repContent.empty()) {
+                        // Model spent its tokens on reasoning without emitting final answer text (e.g. length cutoff).
+                        if (attempt + 1 < maxTries) {
+                            useMinimalRetry = true;
+                            useNonStreamFallback = true;
+                            continue;
+                        }
+                        lastErrorBody = "{\"error\":{\"message\":\"Model ended after reasoning without final answer text (finish_reason=" +
+                                        (finishReason.empty() ? "unknown" : finishReason) + "). Try a lower Thinking Level.\"}}";
+                        lastStatus = 200;
+                        break;
                     } else if (attempt + 1 < maxTries) {
                         useMinimalRetry = true;
                         useNonStreamFallback = true;
@@ -1815,14 +1899,9 @@ class QuickAnswerPlugin : public IPlugin {
                     race->failed_auth_providers[target.provider] = true;
                     break;
                 }
-                // HTTP 403
+                // HTTP 403: Per-model or project access restriction — NEVER mark entire provider key invalid!
                 if (lastNetOk && lastStatus == 403) {
-                    if (target.provider == AI_PROVIDER_NVIDIA && hasBackups) {
-                        markModelCooldownMs(target.provider, target.model, 3600000ULL);
-                        break;
-                    }
-                    std::lock_guard<std::mutex> rlk(race->mtx);
-                    race->failed_auth_providers[target.provider] = true;
+                    markModelCooldownMs(target.provider, target.model, 3600000ULL);
                     break;
                 }
                 // HTTP 413: compact history & retry once
@@ -1929,23 +2008,11 @@ class QuickAnswerPlugin : public IPlugin {
                 } else {
                     v->state = RaceVariant::State::Error;
                     v->status_tag = L"Failed";
-                    if (!lastNetOk) {
-                        v->err_title = L"Connection Error";
-                        v->err_msg = lastNetErr.empty() ? L"Network error" : lastNetErr;
-                    } else if (lastStatus == 401 || lastStatus == 403) {
-                        v->err_title = L"Auth Error";
-                        v->err_msg = std::wstring(pi.display_name) + L" HTTP " + std::to_wstring(lastStatus);
-                    } else if (lastStatus != 200) {
-                        std::string err = extractJsonStringField(lastErrorBody, "message");
-                        if (err.empty()) err = extractJsonStringField(lastErrorBody, "detail");
-                        v->err_title = std::wstring(pi.display_name) + L" API Error";
-                        v->err_msg = err.empty()
-                            ? (L"HTTP Error " + std::to_wstring(lastStatus))
-                            : (L"HTTP " + std::to_wstring(lastStatus) + L": " + AppConfig::fromUtf8(err));
-                    } else {
-                        v->err_title = L"Empty Reply";
-                        v->err_msg = std::wstring(pi.display_name) + L" returned an empty response.";
-                    }
+                    ApiErrors::Info einfo = !lastNetOk
+                        ? ApiErrors::formatNetworkFailure(pi.display_name, AiModels::shortModelName(target.model), lastNetErr)
+                        : ApiErrors::formatHttpFailure(pi.display_name, AiModels::shortModelName(target.model), lastStatus, lastErrorBody);
+                    v->err_title = std::move(einfo.title);
+                    v->err_msg = std::move(einfo.message);
                 }
 
                 race->last_tried_prov = target.provider;
@@ -2364,14 +2431,16 @@ class QuickAnswerPlugin : public IPlugin {
                 // If this is the last candidate, no more hedges to launch — exit launch loop and wait cleanly
                 if (idx + 1 >= candidates.size()) break;
 
-                // Strictly respect hedgeWaitSec (Text/Image Wait) for visible content — if a model is still
-                // silently reasoning or waiting past hedgeWaitSec, keep it alive in background & launch next model NOW!
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(hedgeWaitSec);
+                // Wait hedgeWaitSec for first response; if a reasoning model is actively streaming thoughts,
+                // allow up to max(hedgeWaitSec * 2, 10s) before sending it to background & hedging the next model.
+                const auto baseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(hedgeWaitSec);
+                const auto activeReasonDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(hedgeWaitSec * 2, 10));
                 {
                     std::unique_lock<std::mutex> rlk(race->mtx);
                     while (!isCancelled() && !v->settled && !v->has_content && !race->has_any_content && !race->stop_launching) {
-                        if (std::chrono::steady_clock::now() >= deadline) break;
-                        race->cv.wait_until(rlk, deadline);
+                        auto dl = v->has_activity ? activeReasonDeadline : baseDeadline;
+                        if (std::chrono::steady_clock::now() >= dl) break;
+                        race->cv.wait_until(rlk, dl);
                     }
                     if (race->has_any_content || race->stop_launching) break;
                     if (!v->settled && !v->has_content) {

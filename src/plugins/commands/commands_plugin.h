@@ -4,6 +4,7 @@
 #include <vector>
 #include "../../core/plugin_api.h"
 #include "../../core/config.h"
+#include "../../core/shell_utils.h"
 
 class CommandsPlugin : public IPlugin {
     AppContext* ctx_ = nullptr;
@@ -50,9 +51,7 @@ public:
                 []() { LockWorkStation(); }},
             {L"cmd:sleep",     L"Sleep PC",           L"Put computer to sleep (S3 / Modern Standby)", L"sleep suspend standby", L"internal:sleep",
                 []() {
-                    if (!invokePowerSuspend(false)) {
-                        ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
-                    }
+                    invokePowerSuspend(false);
                 }},
             {L"cmd:hibernate", L"Hibernate PC",       L"Save session to disk and power off Windows",  L"hibernate hiber s4 deep sleep", L"internal:hibernate",
                 []() {
@@ -113,7 +112,7 @@ public:
                 r.accent = RGB(251, 146, 60);
                 std::wstring cmd = uc.command;
                 r.on_execute = [cmd]() {
-                    ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c start \"\" " + cmd).c_str(), nullptr, SW_HIDE);
+                    ShellUtils::launchSafeCustomCommand(cmd);
                 };
                 out.push_back(std::move(r));
             }
