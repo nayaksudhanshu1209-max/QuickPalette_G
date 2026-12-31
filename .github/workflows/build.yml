@@ -224,7 +224,7 @@ jobs:
           $manifestPath = "build\Release\texify_checksums.sha256"
 
           # Query Hugging Face immutable commit tree recursively to resolve the exact quantized ONNX files & LFS SHA-256 digests
-          $allEntries = @(Invoke-RestMethod -Uri "https://huggingface.co/api/models/Xenova/texify/tree/$rev?recursive=true" -Headers @{ "User-Agent" = "QuickPalette-CI" })
+          $allEntries = @(Invoke-RestMethod -Uri "https://huggingface.co/api/models/Xenova/texify/tree/${rev}?recursive=true" -Headers @{ "User-Agent" = "QuickPalette-CI" })
           $onnxFiles = $allEntries | Where-Object { $_.path -like "onnx/*.onnx" } | ForEach-Object { $_.path }
           Write-Host "Available ONNX files at commit $rev :"
           $onnxFiles | ForEach-Object { Write-Host "  - $_" }
@@ -233,8 +233,8 @@ jobs:
             @{ Local = "config.json";               Candidates = @("config.json") },
             @{ Local = "preprocessor_config.json";  Candidates = @("preprocessor_config.json") },
             @{ Local = "tokenizer.json";            Candidates = @("tokenizer.json") },
-            @{ Local = "encoder_model.onnx";        Candidates = @("onnx/encoder_model_quantized.onnx", "onnx/encoder_model_uint8.onnx", "onnx/encoder_model_int8.onnx", "onnx/encoder_model.onnx") },
-            @{ Local = "decoder_model_merged.onnx"; Candidates = @("onnx/decoder_model_merged_quantized.onnx", "onnx/decoder_model_merged_uint8.onnx", "onnx/decoder_model_merged_int8.onnx", "onnx/decoder_model_merged.onnx") }
+            @{ Local = "encoder_model.onnx";        Candidates = @("onnx/encoder_model_quantized.onnx", "onnx/encoder_model_uint8.onnx", "onnx/encoder_model_int8.onnx", "onnx/encoder_model_q8.onnx", "onnx/encoder_model.onnx") },
+            @{ Local = "decoder_model_merged.onnx"; Candidates = @("onnx/decoder_model_merged_quantized.onnx", "onnx/decoder_model_merged_uint8.onnx", "onnx/decoder_model_merged_int8.onnx", "onnx/decoder_model_merged_q8.onnx", "onnx/decoder_model_merged.onnx") }
           )
 
           $lines = @("# Xenova/texify pinned commit: $rev")
@@ -260,7 +260,7 @@ jobs:
             }
             if ($sha -notmatch '^[0-9a-f]{64}$') {
               $tmp = "$env:RUNNER_TEMP\texify_$($s.Local)"
-              $url = "https://huggingface.co/Xenova/texify/resolve/$rev/$chosenRepo"
+              $url = "https://huggingface.co/Xenova/texify/resolve/${rev}/${chosenRepo}"
               Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
               $sha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
               Remove-Item -Force $tmp -ErrorAction SilentlyContinue
