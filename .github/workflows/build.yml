@@ -19,7 +19,6 @@ permissions:
 env:
   APP_VERSION: "2.0.0"
   ORT_VERSION: "1.23.2"
-  TEXIFY_COMMIT: "98b3e3d88921ae91525d116d8d79a8402e5b5e4e"
 
 jobs:
   build-windows:
@@ -34,7 +33,7 @@ jobs:
         run: |
           $checks = @(
             @{ Path = "src\tools\texify_ocr_main.cpp";                   Needle = "allow_spinning" },
-            @{ Path = "src\core\texify_ocr.h";                           Needle = "98b3e3d88921ae91525d116d8d79a8402e5b5e4e" },
+            @{ Path = "src\core\texify_ocr.h";                           Needle = "downloadModelFiles" },
             @{ Path = "src\core\plugin_api.h";                           Needle = "virtual void shutdown()" },
             @{ Path = "src\core\config.h";                               Needle = "ReplaceFileW" },
             @{ Path = "src\core\http_utils.h";                           Needle = "shutdownSharedSessions" },
@@ -216,66 +215,6 @@ jobs:
         run: |
           cmake --build build --config Release --parallel
 
-      - name: Generate & verify pinned Texify SHA-256 manifest
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $rev = $env:TEXIFY_COMMIT
-          $manifestPath = "build\Release\texify_checksums.sha256"
-
-          # Query Hugging Face immutable commit tree recursively to resolve the exact quantized ONNX files & LFS SHA-256 digests
-          $allEntries = @(Invoke-RestMethod -Uri "https://huggingface.co/api/models/Xenova/texify/tree/${rev}?recursive=true" -Headers @{ "User-Agent" = "QuickPalette-CI" })
-          $onnxFiles = $allEntries | Where-Object { $_.path -like "onnx/*.onnx" } | ForEach-Object { $_.path }
-          Write-Host "Available ONNX files at commit $rev :"
-          $onnxFiles | ForEach-Object { Write-Host "  - $_" }
-
-          $specs = @(
-            @{ Local = "config.json";               Candidates = @("config.json") },
-            @{ Local = "preprocessor_config.json";  Candidates = @("preprocessor_config.json") },
-            @{ Local = "tokenizer.json";            Candidates = @("tokenizer.json") },
-            @{ Local = "encoder_model.onnx";        Candidates = @("onnx/encoder_model_quantized.onnx", "onnx/encoder_model_uint8.onnx", "onnx/encoder_model_int8.onnx", "onnx/encoder_model_q8.onnx", "onnx/encoder_model.onnx") },
-            @{ Local = "decoder_model_merged.onnx"; Candidates = @("onnx/decoder_model_merged_quantized.onnx", "onnx/decoder_model_merged_uint8.onnx", "onnx/decoder_model_merged_int8.onnx", "onnx/decoder_model_merged_q8.onnx", "onnx/decoder_model_merged.onnx") }
-          )
-
-          $lines = @("# Xenova/texify pinned commit: $rev")
-          foreach ($s in $specs) {
-            $chosenRepo = ""
-            $entry = $null
-            foreach ($cand in $s.Candidates) {
-              $hit = $allEntries | Where-Object { $_.path -eq $cand } | Select-Object -First 1
-              if ($hit) {
-                $chosenRepo = $cand
-                $entry = $hit
-                break
-              }
-            }
-            if (-not $entry) {
-              throw "None of [$($s.Candidates -join ', ')] found in Xenova/texify at commit $rev"
-            }
-
-            $sha = ""
-            if ($entry.lfs -and $entry.lfs.oid) {
-              $sha = $entry.lfs.oid.Trim().ToLowerInvariant()
-              if ($sha.StartsWith("sha256:")) { $sha = $sha.Substring(7) }
-            }
-            if ($sha -notmatch '^[0-9a-f]{64}$') {
-              $tmp = "$env:RUNNER_TEMP\texify_$($s.Local)"
-              $url = "https://huggingface.co/Xenova/texify/resolve/${rev}/${chosenRepo}"
-              Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
-              $sha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
-              Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-            }
-            if ($sha -notmatch '^[0-9a-f]{64}$') {
-              throw "Failed to obtain verified 64-hex SHA-256 for $chosenRepo at commit $rev"
-            }
-            # 3-column manifest: <sha256>  <local_filename>  <pinned_repo_rel_path>
-            $lines += "$sha  $($s.Local)  $chosenRepo"
-          }
-
-          $lines | Out-File -FilePath $manifestPath -Encoding ascii
-          Write-Host "Generated verified pinned Texify checksum manifest:"
-          Get-Content $manifestPath
-
       - name: Sign executables (Authenticode SHA-256, optional via Secrets)
         shell: pwsh
         env:
@@ -356,7 +295,7 @@ jobs:
           Remove-Item -Recurse -Force -Path $dist -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-          foreach ($req in @("QuickPalette.exe", "qp_texify_ocr.exe", "onnxruntime.dll", "texify_checksums.sha256")) {
+          foreach ($req in @("QuickPalette.exe", "qp_texify_ocr.exe", "onnxruntime.dll")) {
             $src = "build\Release\$req"
             if (-not (Test-Path $src)) { throw "Build output missing required file: $src" }
             Copy-Item $src "$dist\" -Force
