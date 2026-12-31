@@ -15,6 +15,8 @@
 #include <set>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <atomic>
 #include <memory>
 #include <algorithm>
@@ -59,8 +61,40 @@ class SettingsGuiPlugin : public IPlugin {
     bool manage_models_view_ = false;
     std::vector<std::wstring> manage_model_items_;
     std::vector<std::wstring> fallback_bang_triggers_;
+    std::vector<std::wstring> thinking_level_values_;
     std::wstring status_msg_;
     AppConfig draft_;
+
+    // Lightweight worker-lifecycle tracking (prevents background callbacks touching destroyed plugin/UI on shutdown)
+    std::shared_ptr<std::atomic<bool>> plugin_alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::mutex worker_mtx_;
+    std::condition_variable worker_cv_;
+    int active_workers_ = 0;
+
+    struct WorkerSlot {
+        SettingsGuiPlugin* owner = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive;
+        bool active = false;
+        WorkerSlot(SettingsGuiPlugin* o, std::shared_ptr<std::atomic<bool>> tok) : owner(o), alive(std::move(tok)) {
+            if (owner && alive && alive->load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(owner->worker_mtx_);
+                if (alive->load(std::memory_order_acquire)) {
+                    ++owner->active_workers_;
+                    active = true;
+                }
+            }
+        }
+        WorkerSlot(const WorkerSlot&) = delete;
+        WorkerSlot& operator=(const WorkerSlot&) = delete;
+        ~WorkerSlot() {
+            if (active && owner) {
+                std::lock_guard<std::mutex> lk(owner->worker_mtx_);
+                if (owner->active_workers_ > 0) --owner->active_workers_;
+                if (owner->active_workers_ == 0) owner->worker_cv_.notify_all();
+            }
+        }
+        bool isAlive() const { return active && alive && alive->load(std::memory_order_acquire); }
+    };
 
     // Live NVIDIA NIM /v1/models fetch state
     std::shared_ptr<std::atomic<bool>> dlg_alive_;
@@ -212,6 +246,22 @@ class SettingsGuiPlugin : public IPlugin {
     RECT nav_rects_[NUM_TABS]{};
 
 public:
+    ~SettingsGuiPlugin() override { shutdown(); }
+
+    void shutdown() override {
+        if (plugin_alive_) plugin_alive_->store(false, std::memory_order_release);
+        if (dlg_alive_) dlg_alive_->store(false, std::memory_order_release);
+        if (texify_cancel_) texify_cancel_->store(true, std::memory_order_relaxed);
+        if (dlg_ && IsWindow(dlg_)) {
+            DestroyWindow(dlg_);
+            dlg_ = nullptr;
+        }
+        std::unique_lock<std::mutex> wlk(worker_mtx_);
+        worker_cv_.wait_for(wlk, std::chrono::milliseconds(2000), [this]() {
+            return active_workers_ == 0;
+        });
+    }
+
     std::wstring name() const override { return L"Settings GUI"; }
     void init(AppContext& ctx) override { ctx_ = &ctx; }
 
@@ -411,27 +461,30 @@ private:
         return out;
     }
 
-    static std::wstring thinkingLevelFromIndex(int idx) {
-        switch (idx) {
-        case 0: return L"none";
-        case 1: return L"minimal";
-        case 2: return L"low";
-        case 3: return L"medium";
-        case 4: return L"high";
-        case 5: return L"xhigh";
-        default: return L"low";
-        }
-    }
+    void syncThinkingComboForModel(HWND h, const std::wstring& model) {
+        HWND cb = GetDlgItem(h, IDC_AI_THINKING);
+        if (!cb) return;
+        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+        thinking_level_values_.clear();
 
-    static int thinkingIndexFromLevel(const std::wstring& lvl) {
-        std::wstring low = AiModels::lowerCopy(AppConfig::trim(lvl));
-        if (low == L"none") return 0;
-        if (low == L"minimal") return 1;
-        if (low == L"low") return 2;
-        if (low == L"medium") return 3;
-        if (low == L"high") return 4;
-        if (low == L"xhigh") return 5;
-        return 2;
+        auto valid = AiModels::validThinkingLevels(AI_PROVIDER_NVIDIA, model);
+        if (valid.empty()) {
+            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Not Supported");
+            SendMessageW(cb, CB_SETCURSEL, 0, 0);
+            EnableWindow(cb, FALSE);
+            return;
+        }
+
+        EnableWindow(cb, TRUE);
+        std::wstring clamped = AiModels::clampThinkingLevel(AI_PROVIDER_NVIDIA, model, draft_.ai_thinking_level);
+        int selIdx = 0;
+        for (int i = 0; i < (int)valid.size(); ++i) {
+            std::wstring lbl = AiModels::friendlyThinkingLabel(valid[i]);
+            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
+            thinking_level_values_.push_back(valid[i]);
+            if (valid[i] == clamped) selIdx = i;
+        }
+        SendMessageW(cb, CB_SETCURSEL, (WPARAM)selIdx, 0);
     }
 
     void refreshManageModelsList(HWND h, bool rebuildItems = true) {
@@ -610,27 +663,34 @@ private:
         }
         updateTexifyControls(h);
 
+        auto slot = std::make_shared<WorkerSlot>(this, plugin_alive_);
+        if (!slot->isAlive()) {
+            texify_downloading_.store(false, std::memory_order_relaxed);
+            return;
+        }
         auto alive  = dlg_alive_;
         auto cancel = texify_cancel_;
-        std::thread([this, h, alive, cancel]() {
+        std::thread([this, slot, h, alive, cancel]() {
             std::wstring err;
             bool ok = TexifyOcr::downloadModelFiles(
-                [this, h, alive](const std::wstring& msg) {
+                [this, slot, h, alive](const std::wstring& msg) {
+                    if (!slot->isAlive()) return;
                     {
                         std::lock_guard<std::mutex> lock(texify_mtx_);
                         texify_status_msg_ = msg;
                     }
-                    if (alive && alive->load()) PostMessageW(h, WM_TEXIFY_STATUS, 0, 0);
+                    if (alive && alive->load() && IsWindow(h)) PostMessageW(h, WM_TEXIFY_STATUS, 0, 0);
                 },
                 cancel.get(),
                 err
             );
+            if (!slot->isAlive()) return;
             {
                 std::lock_guard<std::mutex> lock(texify_mtx_);
                 texify_status_msg_ = ok ? L"" : (err.empty() ? L"Download failed" : err);
             }
             texify_downloading_.store(false, std::memory_order_relaxed);
-            if (alive && alive->load()) PostMessageW(h, WM_TEXIFY_STATUS, ok ? 1 : 2, 0);
+            if (alive && alive->load() && IsWindow(h)) PostMessageW(h, WM_TEXIFY_STATUS, ok ? 1 : 2, 0);
         }).detach();
     }
 
@@ -672,6 +732,7 @@ private:
                 SendMessageW(mCombo, CB_SETCURSEL, (WPARAM)matchIdx, 0);
             }
         }
+        syncThinkingComboForModel(h, draft_.providerModel(p));
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
         if (HWND hSh = GetDlgItem(h, IDC_AI_SAVE_HISTORY)) SendMessageW(hSh, BM_SETCHECK, draft_.ai_save_history ? BST_CHECKED : BST_UNCHECKED, 0);
         if (HWND hMh = GetDlgItem(h, IDC_AI_MAX_HISTORY)) EnableWindow(hMh, draft_.ai_save_history ? TRUE : FALSE);
@@ -699,17 +760,21 @@ private:
             return;
         }
 
+        auto slot = std::make_shared<WorkerSlot>(this, plugin_alive_);
+        if (!slot->isAlive()) return;
+
         models_loading_ = true;
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), (L"Testing " + std::wstring(pi.display_name) + L" key & fetching models...").c_str());
         auto alive = dlg_alive_;
 
-        std::thread([this, h, p, key, alive]() {
+        std::thread([this, slot, h, p, key, alive]() {
             const auto& info = AiModels::providerInfo(p);
             std::string resp;
             DWORD sc = 0;
             std::wstring err;
             std::vector<std::string> headers = { "Authorization: Bearer " + AppConfig::toUtf8(key) };
             bool ok = HttpUtils::httpsRequest(L"GET", info.host, info.models_path, headers, "", 16, resp, sc, err);
+            if (!slot->isAlive()) return;
 
             std::wstring status;
             if (!ok) {
@@ -731,7 +796,7 @@ private:
                 std::lock_guard<std::mutex> lock(models_mtx_);
                 fetched_model_status_ = std::move(status);
             }
-            if (alive && alive->load()) PostMessageW(h, WM_MODELS_LOADED, 0, 0);
+            if (alive && alive->load() && IsWindow(h)) PostMessageW(h, WM_MODELS_LOADED, 0, 0);
         }).detach();
     }
 
@@ -1367,10 +1432,8 @@ private:
 
         int thinkX = ix + modelW + 10;
         addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 132, thinkW, 16, IDC_AI_THINK_LABEL);
-        addDrop(2, thinkX, 150, thinkW,
-            { L"Off / Instant", L"Minimal (Fast)", L"Low", L"Medium", L"High (Deep)", L"XHigh" },
-            thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
-            L"Auto-clamped per NVIDIA model (Nemotron 3.5 Super uses Off/Low/Med/High; Ultra uses Off/Med/High).");
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, thinkX, 150, thinkW, 180, IDC_AI_THINKING,
+            L"Shows only documented reasoning_effort modes for the active NVIDIA model (e.g. Off / Low / High for Nemotron 3.5 Super).");
 
         setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 190, 114, 22, IDC_AI_FAILOVER,
             L"Automatically hedges/switches across enabled NVIDIA NIM models on 429/503/timeout."), draft_.ai_auto_failover);
@@ -1445,7 +1508,7 @@ private:
         addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix + iw - 230, 455, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
         addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + iw - 108, 455, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
 
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+Tab Switch", 0, ix, 498, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Ctrl+N New  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", 0, ix, 498, iw, 18, 0);
         addCtrl(2, L"STATIC", L"Paste screenshots (Ctrl+V) in Win+C or web bangs (ai / g) to auto-extract LaTeX & text with Texify.", 0, ix, 526, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
@@ -1597,7 +1660,9 @@ private:
             }
         }
         int thinkSel = (int)SendMessageW(GetDlgItem(h, IDC_AI_THINKING), CB_GETCURSEL, 0, 0);
-        if (thinkSel >= 0) draft_.ai_thinking_level = thinkingLevelFromIndex(thinkSel);
+        if (thinkSel >= 0 && thinkSel < (int)thinking_level_values_.size()) {
+            draft_.ai_thinking_level = thinking_level_values_[thinkSel];
+        }
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1669,8 +1734,12 @@ private:
         draft_.url_habits = cfg->url_habits;
         draft_.frecency   = cfg->frecency;
 
+        std::wstring saveErr;
+        if (!draft_.save(&saveErr)) {
+            setStatus(h, saveErr.empty() ? L"Failed to save config.ini. Previous settings preserved." : saveErr);
+            return;
+        }
         *cfg = draft_;
-        cfg->save();
         initThemeResources();
 
         BOOL dark = cfg->isLightTheme() ? FALSE : TRUE;
@@ -2214,6 +2283,7 @@ private:
                             std::wstring cand = AppConfig::trim(buf);
                             if (!cand.empty() && cand.front() != L'(') {
                                 self->draft_.setProviderModel(p, cand);
+                                self->syncThinkingComboForModel(h, cand);
                             }
                         }
                     }
@@ -2228,10 +2298,16 @@ private:
                 self->draft_.providerFetched(p).clear();
                 SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
                 AiModels::Registry::instance().clearProvider(p);
-                self->ctx_->config->setProviderApiKey(p, L"");
-                self->ctx_->config->providerFetched(p).clear();
-                AiModels::ensureActiveSelectionValid(*self->ctx_->config);
-                self->ctx_->config->save();
+                AppConfig tmpCfg = *self->ctx_->config;
+                tmpCfg.setProviderApiKey(p, L"");
+                tmpCfg.providerFetched(p).clear();
+                AiModels::ensureActiveSelectionValid(tmpCfg);
+                std::wstring clearErr;
+                if (!tmpCfg.save(&clearErr)) {
+                    self->setStatus(h, clearErr.empty() ? L"Failed to update config.ini." : clearErr);
+                    break;
+                }
+                *self->ctx_->config = std::move(tmpCfg);
                 self->models_loaded_once_ = false;
                 self->syncAiControls(h);
                 self->setStatus(h, L"Cleared saved " + std::wstring(pi.display_name) + L" API key.");

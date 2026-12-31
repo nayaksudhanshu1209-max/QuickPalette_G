@@ -566,19 +566,110 @@ namespace ShellUtils {
         }
     }
 
-    // Safely launches a user-configured custom command directly (NO hidden cmd.exe /c start!)
-    // Validates paths/URIs, blocks shell metacharacter injection, and properly quotes arguments.
-    inline bool launchSafeCustomCommand(const std::wstring& raw) {
-        std::wstring cmd = AppConfig::trim(raw);
-        if (cmd.empty()) return false;
+    inline std::wstring expandSafeEnvVars(const std::wstring& s) {
+        if (s.find(L'%') == std::wstring::npos) return s;
+        DWORD needed = ExpandEnvironmentStringsW(s.c_str(), nullptr, 0);
+        if (needed == 0 || needed > 4096) return s;
+        std::wstring out(needed, L'\0');
+        DWORD written = ExpandEnvironmentStringsW(s.c_str(), out.data(), needed);
+        if (written == 0 || written > needed) return s;
+        while (!out.empty() && out.back() == L'\0') out.pop_back();
+        return out;
+    }
 
-        // Reject shell command-chaining / redirection characters to prevent command injection
-        if (cmd.find_first_of(L"&|;<>`^\r\n") != std::wstring::npos) {
+    inline std::wstring quoteExePathArg(const std::wstring& arg) {
+        std::wstring out;
+        out.push_back(L'"');
+        size_t bs = 0;
+        for (wchar_t c : arg) {
+            if (c == L'\\') {
+                ++bs;
+            } else if (c == L'"') {
+                out.append(bs * 2 + 1, L'\\');
+                out.push_back(L'"');
+                bs = 0;
+            } else {
+                out.append(bs, L'\\');
+                bs = 0;
+                out.push_back(c);
+            }
+        }
+        out.append(bs * 2, L'\\');
+        out.push_back(L'"');
+        return out;
+    }
+
+    // Resolves a bare executable name ONLY inside trusted Windows directories & App Paths (never arbitrary CWD/Downloads!)
+    inline std::wstring resolveTrustedBareExecutable(const std::wstring& bareName) {
+        if (bareName.empty() || bareName.find_first_of(L"\\/:\"<>|") != std::wstring::npos) return {};
+        std::wstring exeName = bareName;
+        std::wstring low = AppConfig::lowerCopyW(exeName);
+        if (low.size() <= 4 || low.substr(low.size() - 4) != L".exe") exeName += L".exe";
+
+        auto checkDir = [&](const std::wstring& dir) -> std::wstring {
+            if (dir.empty()) return {};
+            std::filesystem::path p = std::filesystem::path(dir) / exeName;
+            if (isRealFilePath(p.wstring()) && !isDirectoryPath(p.wstring())) return p.wstring();
+            return {};
+        };
+
+        wchar_t buf[MAX_PATH]{};
+        if (GetSystemDirectoryW(buf, MAX_PATH) > 0) {
+            auto r = checkDir(buf);
+            if (!r.empty()) return r;
+        }
+        if (GetWindowsDirectoryW(buf, MAX_PATH) > 0) {
+            auto r = checkDir(buf);
+            if (!r.empty()) return r;
+        }
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) > 0) {
+            auto r = checkDir(std::wstring(buf) + L"\\Microsoft\\WindowsApps");
+            if (!r.empty()) return r;
+        }
+
+        // Check standard Windows App Paths registry (HKCU & HKLM) for registered desktop apps
+        const HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+        std::wstring sub = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + exeName;
+        for (HKEY root : roots) {
+            HKEY hKey = nullptr;
+            if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+                wchar_t val[MAX_PATH * 2]{};
+                DWORD type = 0, cb = sizeof(val);
+                if (RegQueryValueExW(hKey, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(val), &cb) == ERROR_SUCCESS &&
+                    (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                    std::wstring cand = expandSafeEnvVars(AppConfig::trim(val));
+                    if (cand.size() >= 2 && cand.front() == L'"' && cand.back() == L'"') {
+                        cand = cand.substr(1, cand.size() - 2);
+                    }
+                    if (isRealFilePath(cand) && !isDirectoryPath(cand)) {
+                        RegCloseKey(hKey);
+                        return cand;
+                    }
+                }
+                RegCloseKey(hKey);
+            }
+        }
+        return {};
+    }
+
+    // Safely launches a user-configured custom command directly (NO hidden cmd.exe /c start!).
+    // Supports explicit paths (including paths with spaces), environment variables, safe URI schemes,
+    // and trusted bare executables; blocks shell injection metacharacters and reports launch errors.
+    inline bool launchSafeCustomCommand(const std::wstring& raw, std::wstring* outErr = nullptr) {
+        if (outErr) outErr->clear();
+        std::wstring cmd = AppConfig::trim(raw);
+        if (cmd.empty()) {
+            if (outErr) *outErr = L"Command is empty.";
             return false;
         }
 
-        std::wstring low = cmd;
-        for (auto& c : low) c = (wchar_t)towlower(c);
+        // Reject shell command-chaining / redirection characters to prevent command injection
+        if (cmd.find_first_of(L"&|;<>`^\r\n") != std::wstring::npos) {
+            if (outErr) *outErr = L"Blocked unsafe shell metacharacters (& | ; < > ` ^) in custom command.";
+            return false;
+        }
+
+        std::wstring low = AppConfig::lowerCopyW(cmd);
 
         // Allow safe URI schemes & shell: folders directly via ShellExecuteExW
         if (low.rfind(L"https://", 0) == 0 || low.rfind(L"http://", 0) == 0 ||
@@ -589,7 +680,11 @@ namespace ShellUtils {
             sei.lpVerb = L"open";
             sei.lpFile = cmd.c_str();
             sei.nShow = SW_SHOWNORMAL;
-            return ShellExecuteExW(&sei) != FALSE;
+            if (!ShellExecuteExW(&sei)) {
+                if (outErr) *outErr = L"Failed to open URI (Win32 error " + std::to_wstring(GetLastError()) + L").";
+                return false;
+            }
+            return true;
         }
         if (low.rfind(L"shell:", 0) == 0) {
             SHELLEXECUTEINFOW sei{};
@@ -598,53 +693,79 @@ namespace ShellUtils {
             sei.lpFile = L"explorer.exe";
             sei.lpParameters = cmd.c_str();
             sei.nShow = SW_SHOWNORMAL;
-            return ShellExecuteExW(&sei) != FALSE;
+            if (!ShellExecuteExW(&sei)) {
+                if (outErr) *outErr = L"Failed to open shell folder (Win32 error " + std::to_wstring(GetLastError()) + L").";
+                return false;
+            }
+            return true;
         }
 
-        // If the entire string is an existing file or folder path, launch directly
-        if (isRealFilePath(cmd)) {
-            SHELLEXECUTEINFOW sei{};
-            sei.cbSize = sizeof(sei);
-            sei.lpVerb = L"open";
-            sei.lpFile = cmd.c_str();
-            sei.nShow = SW_SHOWNORMAL;
-            return ShellExecuteExW(&sei) != FALSE;
-        }
-
-        // Parse executable target + optional arguments safely
+        // Parse executable target + optional arguments safely (supporting quoted paths AND unquoted paths with spaces)
         std::wstring target, args;
-        if (cmd.front() == L'"') {
+        std::wstring expandedFull = expandSafeEnvVars(cmd);
+        if (isRealFilePath(expandedFull)) {
+            target = expandedFull;
+        } else if (cmd.front() == L'"') {
             size_t endQ = cmd.find(L'"', 1);
-            if (endQ == std::wstring::npos) return false;
-            target = cmd.substr(1, endQ - 1);
+            if (endQ == std::wstring::npos) {
+                if (outErr) *outErr = L"Unclosed quote in custom command.";
+                return false;
+            }
+            target = expandSafeEnvVars(AppConfig::trim(cmd.substr(1, endQ - 1)));
             args = AppConfig::trim(cmd.substr(endQ + 1));
         } else {
-            size_t sp = cmd.find(L' ');
-            if (sp != std::wstring::npos) {
-                target = cmd.substr(0, sp);
-                args = AppConfig::trim(cmd.substr(sp + 1));
-            } else {
-                target = cmd;
+            // Try matching longest existing path prefix first (handles unquoted "C:\Program Files\App\app.exe --flag")
+            bool matchedPrefix = false;
+            size_t sp = 0;
+            while ((sp = expandedFull.find(L' ', sp)) != std::wstring::npos) {
+                std::wstring cand = expandedFull.substr(0, sp);
+                if (isRealFilePath(cand) && !isDirectoryPath(cand)) {
+                    target = cand;
+                    args = AppConfig::trim(expandedFull.substr(sp + 1));
+                    matchedPrefix = true;
+                    break;
+                }
+                ++sp;
+            }
+            if (!matchedPrefix) {
+                size_t firstSp = cmd.find(L' ');
+                if (firstSp != std::wstring::npos) {
+                    target = expandSafeEnvVars(cmd.substr(0, firstSp));
+                    args = AppConfig::trim(cmd.substr(firstSp + 1));
+                } else {
+                    target = expandedFull;
+                }
             }
         }
-        if (target.empty()) return false;
 
-        // Resolve executable path (either explicit path or via SearchPathW on PATH for known binaries)
-        std::wstring resolvedExe;
-        if (isRealFilePath(target) && !isDirectoryPath(target)) {
-            resolvedExe = target;
-        } else if (target.find(L'\\') == std::wstring::npos && target.find(L'/') == std::wstring::npos) {
-            wchar_t foundBuf[MAX_PATH]{};
-            DWORD n = SearchPathW(nullptr, target.c_str(), L".exe", MAX_PATH, foundBuf, nullptr);
-            if (n > 0 && n < MAX_PATH) resolvedExe.assign(foundBuf, n);
+        if (target.empty()) {
+            if (outErr) *outErr = L"Missing executable target in custom command.";
+            return false;
         }
 
-        // Launch .exe directly with CreateProcessW (no cmd.exe wrapper, properly quoted executable)
+        // Prefer explicitly configured path; otherwise resolve bare name ONLY in trusted system/App Paths directories
+        std::wstring resolvedExe;
+        bool hasPathSep = (target.find(L'\\') != std::wstring::npos || target.find(L'/') != std::wstring::npos);
+        if (hasPathSep) {
+            if (isRealFilePath(target) && !isDirectoryPath(target)) {
+                resolvedExe = target;
+            } else if (!isRealFilePath(target)) {
+                if (outErr) *outErr = L"Executable or file not found: " + target;
+                return false;
+            }
+        } else {
+            resolvedExe = resolveTrustedBareExecutable(target);
+            if (resolvedExe.empty()) {
+                if (outErr) *outErr = L"Executable not found in trusted system or App Paths: " + target + L". Use a full path in Settings -> Search & Rules.";
+                return false;
+            }
+        }
+
+        // Launch .exe directly with CreateProcessW (separate lpApplicationName and properly quoted lpCommandLine)
         if (!resolvedExe.empty()) {
-            std::wstring extLow = resolvedExe;
-            for (auto& c : extLow) c = (wchar_t)towlower(c);
+            std::wstring extLow = AppConfig::lowerCopyW(resolvedExe);
             if (extLow.size() > 4 && extLow.substr(extLow.size() - 4) == L".exe") {
-                std::wstring fullCmd = L"\"" + resolvedExe + L"\"";
+                std::wstring fullCmd = quoteExePathArg(resolvedExe);
                 if (!args.empty()) {
                     fullCmd.push_back(L' ');
                     fullCmd += args;
@@ -660,18 +781,28 @@ namespace ShellUtils {
                     CloseHandle(pi.hProcess);
                     return true;
                 }
+                DWORD err = GetLastError();
+                if (outErr) *outErr = L"Failed to launch " + resolvedExe + L" (Win32 error " + std::to_wstring(err) + L").";
+                return false;
             }
         }
 
-        // Fallback to direct ShellExecuteExW only for existing files/folders (never invoking cmd.exe)
-        if (!isRealFilePath(target)) return false;
+        // Direct ShellExecuteExW for existing non-exe files or folders (e.g. .lnk, documents, directories)
+        if (!isRealFilePath(target)) {
+            if (outErr) *outErr = L"Target path does not exist: " + target;
+            return false;
+        }
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.lpVerb = L"open";
         sei.lpFile = target.c_str();
         sei.lpParameters = args.empty() ? nullptr : args.c_str();
         sei.nShow = SW_SHOWNORMAL;
-        return ShellExecuteExW(&sei) != FALSE;
+        if (!ShellExecuteExW(&sei)) {
+            if (outErr) *outErr = L"Failed to open " + target + L" (Win32 error " + std::to_wstring(GetLastError()) + L").";
+            return false;
+        }
+        return true;
     }
 
     inline void copyTextToClipboard(HWND hwnd, const std::wstring& text) {

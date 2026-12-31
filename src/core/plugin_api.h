@@ -59,6 +59,7 @@ public:
     virtual void init(AppContext& ctx) {}
     virtual void onConfigReload(AppContext& ctx) {}
     virtual void onPaletteHide() {}
+    virtual void shutdown() {}
     virtual void onClipboardUpdate(HWND hwnd) {}
     virtual bool isGeneratingActiveChat() const { return false; }
     virtual void stopActiveGeneration() {}

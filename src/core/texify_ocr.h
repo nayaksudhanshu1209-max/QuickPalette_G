@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -18,12 +19,21 @@
 
 namespace TexifyOcr {
 
+    // Pinned immutable Hugging Face revision for Xenova/texify (never downloads from moving "main" branch!)
+    static constexpr const wchar_t* kPinnedRevision = L"98b3e3d88921ae91525d116d8d79a8402e5b5e4e";
+    static constexpr const wchar_t* kPinnedRepoHost = L"huggingface.co";
+    static constexpr const wchar_t* kPinnedPathPrefix = L"/Xenova/texify/resolve/98b3e3d88921ae91525d116d8d79a8402e5b5e4e/";
+
     inline std::filesystem::path getModelDir() {
         return std::filesystem::path(AppConfig::getDataDir()) / L"models" / L"texify";
     }
 
     inline std::filesystem::path getHelperExePath() {
         return std::filesystem::path(AppConfig::getExeDir()) / L"qp_texify_ocr.exe";
+    }
+
+    inline std::filesystem::path getChecksumManifestPath() {
+        return std::filesystem::path(AppConfig::getExeDir()) / L"texify_checksums.sha256";
     }
 
     inline bool isHelperAvailable() {
@@ -37,26 +47,49 @@ namespace TexifyOcr {
     inline bool isFileNonExecutableData(const std::filesystem::path& p) {
         std::ifstream f(p, std::ios::binary);
         if (!f.is_open()) return false;
-        unsigned char magic[2]{ 0, 0 };
-        f.read(reinterpret_cast<char*>(magic), 2);
+        unsigned char magic[4]{ 0, 0, 0, 0 };
+        f.read(reinterpret_cast<char*>(magic), 4);
         if (f.gcount() < 2) return false;
-        // Reject Windows PE executables ("MZ") disguised as model/config data
-        return !(magic[0] == 'M' && magic[1] == 'Z');
+        // Reject Windows PE ("MZ") and ELF ("\x7FELF") executables disguised as model/config data
+        if (magic[0] == 'M' && magic[1] == 'Z') return false;
+        if (f.gcount() >= 4 && magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') return false;
+        return true;
+    }
+
+    inline bool isExpectedFileType(const std::filesystem::path& p, bool expectJson) {
+        if (!isFileNonExecutableData(p)) return false;
+        if (!expectJson) return true;
+        std::ifstream f(p, std::ios::binary);
+        if (!f.is_open()) return false;
+        char buf[64]{};
+        f.read(buf, sizeof(buf));
+        std::streamsize n = f.gcount();
+        for (std::streamsize i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(buf[i]);
+            if (i == 0 && n >= 3 && c == 0xEF && static_cast<unsigned char>(buf[1]) == 0xBB && static_cast<unsigned char>(buf[2]) == 0xBF) {
+                i = 2;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            return (c == '{' || c == '[');
+        }
+        return false;
     }
 
     inline bool isModelInstalled() {
         std::error_code ec;
         auto dir = getModelDir();
-        auto hasValidData = [&](const wchar_t* name, uintmax_t minBytes) {
+        auto hasValidData = [&](const wchar_t* name, uintmax_t minBytes, uintmax_t maxBytes, bool expectJson) {
             auto p = dir / name;
-            return std::filesystem::is_regular_file(p, ec) && !ec &&
-                   std::filesystem::file_size(p, ec) >= minBytes && !ec &&
-                   isFileNonExecutableData(p);
+            if (!std::filesystem::is_regular_file(p, ec) || ec) return false;
+            auto sz = std::filesystem::file_size(p, ec);
+            if (ec || sz < minBytes || sz > maxBytes) return false;
+            return isExpectedFileType(p, expectJson);
         };
-        return hasValidData(L"encoder_model.onnx", 1024u * 1024u) &&
-               hasValidData(L"decoder_model_merged.onnx", 1024u * 1024u) &&
-               hasValidData(L"tokenizer.json", 1024u) &&
-               hasValidData(L"config.json", 64u);
+        return hasValidData(L"encoder_model.onnx", 1024u * 1024u, 512u * 1024u * 1024u, false) &&
+               hasValidData(L"decoder_model_merged.onnx", 1024u * 1024u, 512u * 1024u * 1024u, false) &&
+               hasValidData(L"tokenizer.json", 1024u, 32u * 1024u * 1024u, true) &&
+               hasValidData(L"config.json", 64u, 1024u * 1024u, true);
     }
 
     inline bool isReady() {
@@ -97,13 +130,44 @@ namespace TexifyOcr {
         return s;
     }
 
-    inline std::wstring queryHeaderString(HINTERNET hReq, const wchar_t* headerName) {
-        wchar_t buf[256]{};
-        DWORD sz = sizeof(buf);
-        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, headerName, buf, &sz, WINHTTP_NO_HEADER_INDEX)) {
-            return std::wstring(buf, sz / sizeof(wchar_t));
+    // Loads independently maintained SHA-256 checksums bundled in texify_checksums.sha256 next to QuickPalette.exe.
+    // Format per line: "<64-hex-sha256>  <local_filename>" (or repo relative path)
+    inline std::unordered_map<std::wstring, std::wstring> loadChecksumManifest() {
+        std::unordered_map<std::wstring, std::wstring> out;
+        std::ifstream f(getChecksumManifestPath());
+        if (!f.is_open()) return out;
+        std::string line;
+        while (std::getline(f, line)) {
+            std::wstring w = AppConfig::trim(AppConfig::fromUtf8(line));
+            if (w.empty() || w.front() == L'#') continue;
+            size_t sp = w.find_first_of(L" \t");
+            if (sp == std::wstring::npos) continue;
+            std::wstring hash = extractSha256HexFromHeader(w.substr(0, sp));
+            std::wstring fname = AppConfig::trim(w.substr(sp));
+            if (!fname.empty() && fname.front() == L'*') fname.erase(0, 1);
+            if (!hash.empty() && !fname.empty()) {
+                out[AppConfig::lowerCopyW(fname)] = hash;
+            }
         }
-        return {};
+        return out;
+    }
+
+    inline bool isAllowedHuggingFaceHost(const std::wstring& host) {
+        std::wstring h = AppConfig::lowerCopyW(host);
+        if (h == L"huggingface.co" || h == L"hf.co") return true;
+        static const wchar_t* kSuffixes[] = { L".huggingface.co", L".hf.co" };
+        for (const wchar_t* suf : kSuffixes) {
+            size_t sLen = wcslen(suf);
+            if (h.size() > sLen && h.compare(h.size() - sLen, sLen, suf) == 0) return true;
+        }
+        return false;
+    }
+
+    inline bool isAllowedPinnedDownloadUrl(const std::wstring& fullUrl) {
+        HttpUtils::HttpsUrlParts parts;
+        if (!HttpUtils::parseHttpsUrl(fullUrl, parts) || !parts.secure) return false;
+        if (AppConfig::lowerCopyW(parts.host) != kPinnedRepoHost) return false;
+        return parts.base_path.rfind(kPinnedPathPrefix, 0) == 0;
     }
 
     // Streaming CNG SHA-256 verifier (zero external dependencies)
@@ -150,7 +214,6 @@ namespace TexifyOcr {
         }
     };
 
-    // Quotes a Windows command-line argument safely (prevents embedded quotes/trailing backslash injection)
     inline std::wstring quoteWin32Arg(const std::wstring& arg) {
         std::wstring out;
         out.push_back(L'"');
@@ -183,16 +246,18 @@ namespace TexifyOcr {
                 ext == L".bmp" || ext == L".webp" || ext == L".gif" || ext == L".tif" || ext == L".tiff");
     }
 
-    // Streaming HTTPS-only file download with CNG SHA-256 verification (verifies Hugging Face X-Linked-Etag
-    // / optional pinned SHA-256, Content-Length completeness, non-PE data check, and atomic .part cleanup).
+    // Streaming HTTPS-only pinned download with independent SHA-256 verification, size bounds,
+    // file-type validation, non-PE check, and atomic MoveFileExW replacement.
     inline bool downloadUrlToFile(const std::wstring& fullUrl,
                                   const std::filesystem::path& dstPath,
                                   const std::function<void(uint64_t bytesDone, uint64_t bytesTotal)>& onProgress,
                                   const std::atomic<bool>* cancelFlag,
                                   std::wstring& outErr,
                                   DWORD& outStatus,
-                                  bool requireSha256Header = false,
-                                  const wchar_t* pinnedSha256Hex = nullptr) {
+                                  const std::wstring& expectedPinnedSha256,
+                                  uint64_t minBytes,
+                                  uint64_t maxBytes,
+                                  bool expectJson) {
         outErr.clear();
         outStatus = 0;
 
@@ -201,11 +266,12 @@ namespace TexifyOcr {
         };
         if (isCancelled()) { outErr = L"Cancelled"; return false; }
 
-        HttpUtils::HttpsUrlParts parts;
-        if (!HttpUtils::parseHttpsUrl(fullUrl, parts) || !parts.secure) {
-            outErr = L"Download URL must use HTTPS";
+        if (!isAllowedPinnedDownloadUrl(fullUrl)) {
+            outErr = L"Download URL blocked (must use pinned HTTPS Xenova/texify revision)";
             return false;
         }
+        HttpUtils::HttpsUrlParts parts;
+        HttpUtils::parseHttpsUrl(fullUrl, parts);
 
         HINTERNET hSess = HttpUtils::getSharedSession();
         if (!hSess) {
@@ -240,6 +306,20 @@ namespace TexifyOcr {
             return false;
         }
 
+        // Verify final redirected URL remained HTTPS on an allowlisted Hugging Face CDN host
+        wchar_t finalUrlBuf[2048]{};
+        DWORD finalUrlSz = sizeof(finalUrlBuf);
+        if (WinHttpQueryOption(hReq, WINHTTP_OPTION_URL, finalUrlBuf, &finalUrlSz)) {
+            HttpUtils::HttpsUrlParts finalParts;
+            if (!HttpUtils::parseHttpsUrl(finalUrlBuf, finalParts) || !finalParts.secure ||
+                !isAllowedHuggingFaceHost(finalParts.host)) {
+                outErr = L"Blocked redirect to unexpected host during model download";
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
+        }
+
         DWORD statusSz = sizeof(outStatus);
         WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &statusSz, WINHTTP_NO_HEADER_INDEX);
@@ -256,21 +336,18 @@ namespace TexifyOcr {
         if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
                 clBuf, &clSz, WINHTTP_NO_HEADER_INDEX)) {
             contentLen = static_cast<uint64_t>(_wcstoui64(clBuf, nullptr, 10));
+            if (contentLen > maxBytes || (contentLen > 0 && contentLen < minBytes)) {
+                outErr = L"Unexpected file size (" + std::to_wstring(contentLen) + L" bytes) for " + dstPath.filename().wstring();
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                return false;
+            }
         }
 
-        // Extract expected SHA-256 from pinned hash or Hugging Face X-Linked-Etag / ETag LFS SHA-256 header
-        std::wstring expectedSha;
-        if (pinnedSha256Hex && pinnedSha256Hex[0] != L'\0') {
-            expectedSha = extractSha256HexFromHeader(pinnedSha256Hex);
-        }
+        // Require independently maintained SHA-256 from texify_checksums.sha256 (never trust ETag alone!)
+        std::wstring expectedSha = extractSha256HexFromHeader(expectedPinnedSha256);
         if (expectedSha.empty()) {
-            expectedSha = extractSha256HexFromHeader(queryHeaderString(hReq, L"X-Linked-Etag"));
-        }
-        if (expectedSha.empty()) {
-            expectedSha = extractSha256HexFromHeader(queryHeaderString(hReq, L"ETag"));
-        }
-        if (requireSha256Header && expectedSha.empty()) {
-            outErr = L"Missing SHA-256 integrity header for ONNX model";
+            outErr = L"Missing independently pinned SHA-256 checksum in texify_checksums.sha256 for " + dstPath.filename().wstring();
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
             return false;
@@ -291,6 +368,15 @@ namespace TexifyOcr {
         }
 
         StreamingSha256 sha;
+        if (!sha.valid()) {
+            out.close();
+            std::filesystem::remove(tmpPath, ec);
+            outErr = L"Windows CNG SHA-256 initialization failed";
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            return false;
+        }
+
         std::vector<char> buf(65536);
         uint64_t done = 0;
         ULONGLONG lastCbTick = 0;
@@ -318,12 +404,17 @@ namespace TexifyOcr {
             }
             if (read == 0) break;
 
-            if (sha.valid()) sha.update(buf.data(), read);
+            done += read;
+            if (done > maxBytes) {
+                return failAndClean(L"Downloaded file exceeded maximum allowed size");
+            }
+            if (!sha.update(buf.data(), read)) {
+                return failAndClean(L"SHA-256 hashing error");
+            }
             out.write(buf.data(), read);
             if (!out.good()) {
                 return failAndClean(L"Disk write error");
             }
-            done += read;
 
             if (onProgress) {
                 ULONGLONG now = GetTickCount64();
@@ -334,6 +425,7 @@ namespace TexifyOcr {
             }
         }
 
+        out.flush();
         out.close();
         WinHttpCloseHandle(hReq);
         WinHttpCloseHandle(hConn);
@@ -343,37 +435,31 @@ namespace TexifyOcr {
             outErr = L"Download cancelled";
             return false;
         }
-        if (done == 0 || (contentLen > 0 && done != contentLen)) {
+        if (done < minBytes || done > maxBytes || (contentLen > 0 && done != contentLen)) {
             std::filesystem::remove(tmpPath, ec);
-            outErr = L"Incomplete download (received " + std::to_wstring(done) +
+            outErr = L"Incomplete or invalid file size (" + std::to_wstring(done) +
                      L" of " + std::to_wstring(contentLen) + L" bytes)";
             return false;
         }
-        if (!isFileNonExecutableData(tmpPath)) {
+        if (!isExpectedFileType(tmpPath, expectJson)) {
             std::filesystem::remove(tmpPath, ec);
-            outErr = L"Rejected unexpected executable payload in model download";
+            outErr = L"Rejected invalid or executable file content for " + dstPath.filename().wstring();
             return false;
         }
-        if (!expectedSha.empty()) {
-            std::wstring actualSha = sha.finalizeHex();
-            if (actualSha.empty() || actualSha != expectedSha) {
-                std::filesystem::remove(tmpPath, ec);
-                outErr = L"SHA-256 verification failed for " + dstPath.filename().wstring();
-                return false;
-            }
+
+        std::wstring actualSha = sha.finalizeHex();
+        if (actualSha.empty() || actualSha != expectedSha) {
+            std::filesystem::remove(tmpPath, ec);
+            outErr = L"SHA-256 checksum mismatch for " + dstPath.filename().wstring();
+            return false;
         }
 
         if (onProgress) onProgress(done, contentLen > 0 ? contentLen : done);
 
-        std::filesystem::remove(dstPath, ec);
-        std::filesystem::rename(tmpPath, dstPath, ec);
-        if (ec) {
-            std::filesystem::copy_file(tmpPath, dstPath, std::filesystem::copy_options::overwrite_existing, ec);
+        if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             std::filesystem::remove(tmpPath, ec);
-            if (ec) {
-                outErr = L"Failed to finalize model file";
-                return false;
-            }
+            outErr = L"Failed to move verified model file into place (Win32 error " + std::to_wstring(GetLastError()) + L")";
+            return false;
         }
         return true;
     }
@@ -382,49 +468,27 @@ namespace TexifyOcr {
                                    const std::atomic<bool>* cancelFlag,
                                    std::wstring& outErr) {
         outErr.clear();
+
+        auto manifest = loadChecksumManifest();
+        if (manifest.empty()) {
+            outErr = L"Missing texify_checksums.sha256 next to QuickPalette.exe (required to verify pinned model integrity)";
+            return false;
+        }
+
         struct FileSpec {
             const wchar_t* local_name;
-            const wchar_t* primary_url;
-            const wchar_t* fallback_url;
+            const wchar_t* repo_rel_path;
             const wchar_t* label;
-            bool is_onnx_lfs;
+            uint64_t min_bytes;
+            uint64_t max_bytes;
+            bool expect_json;
         };
         static const FileSpec kFiles[] = {
-            {
-                L"config.json",
-                L"https://huggingface.co/Xenova/texify/resolve/main/config.json",
-                nullptr,
-                L"config.json",
-                false
-            },
-            {
-                L"preprocessor_config.json",
-                L"https://huggingface.co/Xenova/texify/resolve/main/preprocessor_config.json",
-                nullptr,
-                L"preprocessor_config.json",
-                false
-            },
-            {
-                L"tokenizer.json",
-                L"https://huggingface.co/Xenova/texify/resolve/main/tokenizer.json",
-                nullptr,
-                L"tokenizer.json",
-                false
-            },
-            {
-                L"encoder_model.onnx",
-                L"https://huggingface.co/Xenova/texify/resolve/main/onnx/encoder_model_int8.onnx",
-                L"https://huggingface.co/Xenova/texify/resolve/main/onnx/encoder_model_quantized.onnx",
-                L"Texify encoder (int8)",
-                true
-            },
-            {
-                L"decoder_model_merged.onnx",
-                L"https://huggingface.co/Xenova/texify/resolve/main/onnx/decoder_model_merged_int8.onnx",
-                L"https://huggingface.co/Xenova/texify/resolve/main/onnx/decoder_model_merged_quantized.onnx",
-                L"Texify decoder (int8)",
-                true
-            }
+            { L"config.json",               L"config.json",                         L"config.json",            64u,            1024u * 1024u,          true  },
+            { L"preprocessor_config.json",  L"preprocessor_config.json",            L"preprocessor_config.json", 32u,          1024u * 1024u,          true  },
+            { L"tokenizer.json",            L"tokenizer.json",                      L"tokenizer.json",         1024u,          32u * 1024u * 1024u,    true  },
+            { L"encoder_model.onnx",        L"onnx/encoder_model_int8.onnx",        L"Texify encoder (int8)",  1024u * 1024u,  512u * 1024u * 1024u,   false },
+            { L"decoder_model_merged.onnx", L"onnx/decoder_model_merged_int8.onnx", L"Texify decoder (int8)",  1024u * 1024u,  512u * 1024u * 1024u,   false }
         };
 
         auto dir = getModelDir();
@@ -438,7 +502,9 @@ namespace TexifyOcr {
             }
         }
 
+        const std::wstring baseUrl = std::wstring(L"https://") + kPinnedRepoHost + kPinnedPathPrefix;
         constexpr int totalFiles = static_cast<int>(sizeof(kFiles) / sizeof(kFiles[0]));
+
         for (int i = 0; i < totalFiles; ++i) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
                 outErr = L"Download cancelled";
@@ -446,6 +512,18 @@ namespace TexifyOcr {
             }
             const auto& spec = kFiles[i];
             auto dst = dir / spec.local_name;
+
+            std::wstring expectedSha;
+            auto itLocal = manifest.find(AppConfig::lowerCopyW(spec.local_name));
+            if (itLocal != manifest.end()) expectedSha = itLocal->second;
+            else {
+                auto itRepo = manifest.find(AppConfig::lowerCopyW(spec.repo_rel_path));
+                if (itRepo != manifest.end()) expectedSha = itRepo->second;
+            }
+            if (expectedSha.empty()) {
+                outErr = L"Missing checksum entry for " + std::wstring(spec.local_name) + L" in texify_checksums.sha256";
+                return false;
+            }
 
             auto progCb = [&](uint64_t done, uint64_t tot) {
                 if (!onStatus) return;
@@ -467,11 +545,11 @@ namespace TexifyOcr {
             }
 
             DWORD sc = 0;
-            bool ok = downloadUrlToFile(spec.primary_url, dst, progCb, cancelFlag, outErr, sc, spec.is_onnx_lfs);
-            if (!ok && spec.fallback_url && (sc == 404 || sc == 403)) {
-                ok = downloadUrlToFile(spec.fallback_url, dst, progCb, cancelFlag, outErr, sc, spec.is_onnx_lfs);
+            std::wstring url = baseUrl + spec.repo_rel_path;
+            if (!downloadUrlToFile(url, dst, progCb, cancelFlag, outErr, sc,
+                                   expectedSha, spec.min_bytes, spec.max_bytes, spec.expect_json)) {
+                return false;
             }
-            if (!ok) return false;
         }
         return isModelInstalled();
     }
@@ -482,7 +560,7 @@ namespace TexifyOcr {
                            std::wstring& outText,
                            std::wstring& outErr,
                            const std::atomic<bool>* cancelFlag = nullptr,
-                           int timeoutMs = 45000) {
+                           int timeoutMs = 30000) {
         outText.clear();
         outErr.clear();
 
@@ -522,7 +600,7 @@ namespace TexifyOcr {
         std::wstring helperExe = getHelperExePath().wstring();
         std::wstring modelDir  = getModelDir().wstring();
         std::wstring cmdLine = quoteWin32Arg(helperExe) + L" --model-dir " + quoteWin32Arg(modelDir) +
-                               L" --image " + quoteWin32Arg(imagePath) + L" --max-tokens 384";
+                               L" --image " + quoteWin32Arg(imagePath) + L" --max-tokens 256";
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
 
@@ -569,7 +647,6 @@ namespace TexifyOcr {
 
             DWORD waitRes = WaitForSingleObject(pi.hProcess, 25);
             if (waitRes == WAIT_OBJECT_0) {
-                // Drain any remaining bytes from stdout after process exit
                 while (PeekNamedPipe(hOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
                     DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
                     DWORD got = 0;
@@ -604,7 +681,6 @@ namespace TexifyOcr {
         return !outText.empty();
     }
 
-    // Runs OCR sequentially across 1..3 attached images (each helper exits immediately -> 0 MB idle!)
     inline bool runOcrBatchSync(const std::vector<std::wstring>& imagePaths,
                                 std::wstring& outCombinedText,
                                 std::wstring& outErr,

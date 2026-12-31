@@ -129,6 +129,41 @@ class QuickAnswerPlugin : public IPlugin {
     std::atomic<bool> bg_fetching_models_{ false };
     std::vector<SavedSession> saved_sessions_;
 
+    // Lightweight worker-lifecycle tracking (prevents use-after-free during application shutdown)
+    std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    std::mutex worker_mtx_;
+    std::condition_variable worker_cv_;
+    int active_bg_workers_ = 0;
+
+    struct WorkerSlot {
+        QuickAnswerPlugin* owner = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive;
+        bool active = false;
+        WorkerSlot(QuickAnswerPlugin* o, std::shared_ptr<std::atomic<bool>> tok) : owner(o), alive(std::move(tok)) {
+            if (owner && alive && alive->load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(owner->worker_mtx_);
+                if (alive->load(std::memory_order_acquire)) {
+                    ++owner->active_bg_workers_;
+                    active = true;
+                }
+            }
+        }
+        WorkerSlot(const WorkerSlot&) = delete;
+        WorkerSlot& operator=(const WorkerSlot&) = delete;
+        WorkerSlot(WorkerSlot&& other) noexcept : owner(other.owner), alive(std::move(other.alive)), active(other.active) {
+            other.owner = nullptr;
+            other.active = false;
+        }
+        ~WorkerSlot() {
+            if (active && owner) {
+                std::lock_guard<std::mutex> lk(owner->worker_mtx_);
+                if (owner->active_bg_workers_ > 0) --owner->active_bg_workers_;
+                if (owner->active_bg_workers_ == 0) owner->worker_cv_.notify_all();
+            }
+        }
+        bool isAlive() const { return active && alive && alive->load(std::memory_order_acquire); }
+    };
+
     // Per-"provider|model" cooldown & EMA TTFT (ms) for fast cross-provider failover
     std::unordered_map<std::wstring, ULONGLONG> model_cooldown_until_;
     std::unordered_map<std::wstring, double> model_ttft_ema_ms_;
@@ -711,7 +746,7 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
     static bool isFailoverStatus(DWORD status) {
-        return status == 429 || status == 498 || status == 500 || status == 502 ||
+        return status == 408 || status == 429 || status == 498 || status == 500 || status == 502 ||
                status == 503 || status == 504 || status == 404 || status == 410;
     }
 
@@ -836,22 +871,31 @@ class QuickAnswerPlugin : public IPlugin {
         bool expected = false;
         if (!bg_fetching_models_.compare_exchange_strong(expected, true)) return;
 
-        std::thread([this, keys]() {
+        auto slot = std::make_shared<WorkerSlot>(this, alive_token_);
+        if (!slot->isAlive()) {
+            bg_fetching_models_.store(false, std::memory_order_relaxed);
+            return;
+        }
+        std::thread([this, keys, slot]() {
             bool anyUpdated = false;
             for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
+                if (!slot->isAlive()) break;
                 if (keys[p].empty()) continue;
                 auto list = fetchProviderModelsSync(p, keys[p]);
+                if (!slot->isAlive()) break;
                 if (!list.empty()) {
                     AiModels::Registry::instance().setModels(p, list);
                     anyUpdated = true;
                 }
             }
-            if (anyUpdated && ctx_ && ctx_->config) {
+            if (anyUpdated && slot->isAlive() && ctx_ && ctx_->config) {
                 AiModels::Registry::instance().syncToConfig(*ctx_->config);
                 AiModels::ensureActiveSelectionValid(*ctx_->config);
                 ctx_->config->save();
             }
-            bg_fetching_models_.store(false, std::memory_order_relaxed);
+            if (slot->isAlive()) {
+                bg_fetching_models_.store(false, std::memory_order_relaxed);
+            }
         }).detach();
     }
 
@@ -1051,6 +1095,7 @@ class QuickAnswerPlugin : public IPlugin {
             pruneSavedSessionsLocked(0);
             std::error_code ec;
             std::filesystem::remove(p, ec);
+            std::filesystem::remove(getHistoryTxtPath(), ec);
             return;
         }
         pruneSavedSessionsLocked(maxKeep);
@@ -1207,8 +1252,11 @@ class QuickAnswerPlugin : public IPlugin {
         f << "[" << timeBuf << "] " << AppConfig::toUtf8(pi.display_name) << " Model: " << AppConfig::toUtf8(model) << "\r\n";
         if (userImgCount > 0) f << "Attached Images: " << userImgCount << "\r\n";
         if (!quote.empty())   f << "Quoted: " << AppConfig::toUtf8(quote) << "\r\n";
-        f << "Q: " << AppConfig::toUtf8(question) << "\r\n";
-        f << "A: " << answerUtf8 << "\r\n\r\n";
+        // Redact any accidentally pasted API keys or Authorization Bearer tokens before writing history
+        std::wstring safeQ = ApiErrors::redactSecrets(question);
+        std::wstring safeA = ApiErrors::redactSecrets(AppConfig::fromUtf8(answerUtf8));
+        f << "Q: " << AppConfig::toUtf8(safeQ) << "\r\n";
+        f << "A: " << AppConfig::toUtf8(safeA) << "\r\n\r\n";
     }
 
     void openSavedSession(uint64_t chatId) {
@@ -1326,24 +1374,13 @@ class QuickAnswerPlugin : public IPlugin {
         body += "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                 "\",\"stream\":" + (useStream ? "true" : "false");
 
-        // Official NVIDIA NIM reasoning parameters verified against build.nvidia.com API reference (Dec 2026).
-        // Never sends unsupported reasoning fields to non-reasoning models (effThink == "off").
+        // Official NVIDIA NIM reasoning_effort mapping verified against build.nvidia.com API reference (Dec 2026):
+        //   - nvidia/nemotron-3.5-super-vl-120b-a12b: strictly "none", "low", or "high" (never "medium" / "xhigh").
+        //   - nvidia/nemotron-3-ultra-550b-a55b:      strictly "none", "medium", or "high".
+        //   - Never sends contradictory chat_template_kwargs alongside reasoning_effort.
+        //   - Never sends reasoning fields to non-reasoning models (effThink == "off").
         if (!minimalPayload && effThink != L"off") {
-            if (lowModel.find(L"nemotron-3.5-super") != std::wstring::npos ||
-                lowModel.find(L"nemotron-3.5-120b") != std::wstring::npos ||
-                lowModel.find(L"nemotron-3-ultra") != std::wstring::npos) {
-                // Per official NVIDIA build.nvidia.com docs: prefer top-level reasoning_effort for none, low, medium, high.
-                body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-            } else if (lowModel.find(L"nemotron-3") != std::wstring::npos) {
-                if (effThink == L"none") {
-                    body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
-                } else {
-                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                }
-            } else {
-                // Generic NVIDIA-hosted reasoning models (e.g. DeepSeek V4 / Qwen3 / Kimi)
-                body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-            }
+            body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
         }
 
         body += ",\"messages\":[";
@@ -1456,7 +1493,7 @@ class QuickAnswerPlugin : public IPlugin {
     // Whichever model replies first takes the stage; all other responding/background models remain
     // available in the top switcher bar without interrupting what is currently showing.
     void publishRaceToUiIfActive(const std::shared_ptr<RaceSession>& race) {
-        if (!race || !ctx_ || !ctx_->show_answer_card) return;
+        if (!race || !alive_token_ || !alive_token_->load(std::memory_order_acquire) || !ctx_ || !ctx_->show_answer_card) return;
         std::wstring title, body;
         {
             std::lock_guard<std::mutex> rlk(race->mtx);
@@ -1613,10 +1650,18 @@ class QuickAnswerPlugin : public IPlugin {
         const bool showReasoning = race->show_reasoning;
         const bool hasFallbackBang = !AppConfig::trim(race->cfg_snapshot.ai_fallback_bang).empty();
 
-        std::thread([this, race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups,
+        auto slot = std::make_shared<WorkerSlot>(this, alive_token_);
+        if (!slot->isAlive()) {
+            std::lock_guard<std::mutex> rlk(race->mtx);
+            v->settled = true;
+            if (race->active_workers > 0) race->active_workers--;
+            race->cv.notify_all();
+            return;
+        }
+        std::thread([this, slot, race, v, target, apiSnapshot, imgB64Cache, hasImages, hasBackups,
                      cancelFlag, thinkingLevel, showReasoning, hasFallbackBang]() {
             auto isCancelled = [&]() -> bool {
-                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+                return !slot->isAlive() || (cancelFlag && cancelFlag->load(std::memory_order_relaxed));
             };
 
             const auto& pi = AiModels::providerInfo(target.provider);
@@ -2152,12 +2197,14 @@ class QuickAnswerPlugin : public IPlugin {
             formatTranscript(snapshot, startStatus)
         );
 
-        std::thread([this, race, rawImages, retryExistingLastTurn, initialModel, initialLabel,
+        auto slot = std::make_shared<WorkerSlot>(this, alive_token_);
+        if (!slot->isAlive()) return;
+        std::thread([this, slot, race, rawImages, retryExistingLastTurn, initialModel, initialLabel,
                      cfgSnapshot, autoFailover, thinkingLevel,
                      willRunTexifyOcr, hasImages, chatId, myReqId, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
-                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+                return !slot->isAlive() || (cancelFlag && cancelFlag->load(std::memory_order_relaxed));
             };
 
             // 1. Off-UI-thread compact image prep (1024px -> 768px -> 512px)
@@ -2474,6 +2521,24 @@ class QuickAnswerPlugin : public IPlugin {
     }
 
 public:
+    ~QuickAnswerPlugin() override { shutdown(); }
+
+    void shutdown() override {
+        if (alive_token_) alive_token_->store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(session_mtx_);
+            for (auto& [cid, race] : active_races_) {
+                if (race && race->cancel_flag) race->cancel_flag->store(true, std::memory_order_relaxed);
+                if (race) race->cv.notify_all();
+            }
+            active_races_.clear();
+        }
+        std::unique_lock<std::mutex> wlk(worker_mtx_);
+        worker_cv_.wait_for(wlk, std::chrono::milliseconds(2500), [this]() {
+            return active_bg_workers_ == 0;
+        });
+    }
+
     std::wstring name() const override { return L"AI Chat"; }
 
     void init(AppContext& ctx) override {

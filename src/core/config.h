@@ -72,6 +72,7 @@ struct AppConfig {
     // [AI] — NVIDIA NIM provider (DPAPI encrypted, NO max token limit)
     int ai_provider = AI_PROVIDER_NVIDIA;
     std::wstring nvidia_api_key;
+    std::wstring nvidia_api_key_enc_preserved_; // Preserved on disk if DPAPI decrypt fails on load
     std::wstring nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
     std::vector<std::wstring> nvidia_fetched_models;
     std::vector<std::wstring> nvidia_custom_models;
@@ -194,6 +195,7 @@ struct AppConfig {
     }
 
     void setProviderApiKey(int, const std::wstring& key) {
+        nvidia_api_key_enc_preserved_.clear();
         if (key.empty()) {
             wipeString(nvidia_api_key);
         } else {
@@ -408,29 +410,46 @@ struct AppConfig {
         return (val == L"1" || val == L"true" || val == L"True" || val == L"yes");
     }
 
-    static std::wstring encryptSecret(const std::wstring& plain) {
-        if (plain.empty()) return L"";
+    static bool encryptSecret(const std::wstring& plain, std::wstring& outHex, DWORD* outErr = nullptr) {
+        outHex.clear();
+        if (outErr) *outErr = ERROR_SUCCESS;
+        if (plain.empty()) {
+            if (outErr) *outErr = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         std::string utf8 = toUtf8(plain);
-        DATA_BLOB in{ (DWORD)utf8.size(), reinterpret_cast<BYTE*>(utf8.data()) };
+        if (utf8.empty()) {
+            if (outErr) *outErr = ERROR_INVALID_DATA;
+            return false;
+        }
+        DATA_BLOB in{ static_cast<DWORD>(utf8.size()), reinterpret_cast<BYTE*>(utf8.data()) };
         DATA_BLOB out{};
         BOOL encOk = CryptProtectData(&in, L"QuickPaletteAiKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out);
-        if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
-        if (!encOk)
-            return L"";
+        DWORD lastErr = encOk ? ERROR_SUCCESS : GetLastError();
+        SecureZeroMemory(utf8.data(), utf8.size());
+        if (!encOk || !out.pbData || out.cbData == 0) {
+            if (out.pbData) LocalFree(out.pbData);
+            if (outErr) *outErr = lastErr ? lastErr : ERROR_ENCRYPTION_FAILED;
+            return false;
+        }
 
         static const wchar_t* hex = L"0123456789ABCDEF";
-        std::wstring res;
-        res.reserve(out.cbData * 2);
+        outHex.reserve(static_cast<size_t>(out.cbData) * 2u);
         for (DWORD i = 0; i < out.cbData; ++i) {
-            res.push_back(hex[out.pbData[i] >> 4]);
-            res.push_back(hex[out.pbData[i] & 0x0F]);
+            outHex.push_back(hex[out.pbData[i] >> 4]);
+            outHex.push_back(hex[out.pbData[i] & 0x0F]);
         }
         LocalFree(out.pbData);
-        return res;
+        return !outHex.empty();
     }
 
-    static std::wstring decryptSecret(const std::wstring& hexStr) {
-        if (hexStr.size() < 2 || (hexStr.size() % 2) != 0) return L"";
+    static bool decryptSecret(const std::wstring& hexStr, std::wstring& outPlain, DWORD* outErr = nullptr) {
+        outPlain.clear();
+        if (outErr) *outErr = ERROR_SUCCESS;
+        if (hexStr.size() < 2 || (hexStr.size() % 2) != 0) {
+            if (outErr) *outErr = ERROR_INVALID_DATA;
+            return false;
+        }
         std::vector<BYTE> bytes;
         bytes.reserve(hexStr.size() / 2);
         auto hexVal = [](wchar_t c) -> int {
@@ -442,18 +461,48 @@ struct AppConfig {
         for (size_t i = 0; i < hexStr.size(); i += 2) {
             int hi = hexVal(hexStr[i]);
             int lo = hexVal(hexStr[i + 1]);
-            if (hi < 0 || lo < 0) return L"";
-            bytes.push_back((BYTE)((hi << 4) | lo));
+            if (hi < 0 || lo < 0) {
+                if (outErr) *outErr = ERROR_INVALID_DATA;
+                return false;
+            }
+            bytes.push_back(static_cast<BYTE>((hi << 4) | lo));
         }
 
-        DATA_BLOB in{ (DWORD)bytes.size(), bytes.data() };
+        DATA_BLOB in{ static_cast<DWORD>(bytes.size()), bytes.data() };
         DATA_BLOB out{};
-        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
-            return L"";
+        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+            if (outErr) *outErr = GetLastError();
+            return false;
+        }
+        if (!out.pbData || out.cbData == 0) {
+            if (out.pbData) LocalFree(out.pbData);
+            if (outErr) *outErr = ERROR_INVALID_DATA;
+            return false;
+        }
 
         std::string utf8(reinterpret_cast<char*>(out.pbData), out.cbData);
+        SecureZeroMemory(out.pbData, out.cbData);
         LocalFree(out.pbData);
-        return fromUtf8(utf8);
+
+        outPlain = fromUtf8(utf8);
+        SecureZeroMemory(utf8.data(), utf8.size());
+        if (outPlain.empty()) {
+            if (outErr) *outErr = ERROR_INVALID_DATA;
+            return false;
+        }
+        return true;
+    }
+
+    static void cleanupAbandonedTempConfigs(const std::filesystem::path& dir) {
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec)) return;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring fn = lowerCopyW(entry.path().filename().wstring());
+            if (fn.rfind(L"config.ini.tmp.", 0) == 0) {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
     }
 
     const BangDef* findBangByTrigger(const std::wstring& trig) const {
@@ -589,6 +638,7 @@ struct AppConfig {
 
         ai_provider = AI_PROVIDER_NVIDIA;
         wipeString(nvidia_api_key);
+        nvidia_api_key_enc_preserved_.clear();
         nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
         nvidia_fetched_models.clear();
         nvidia_custom_models.clear();
@@ -686,7 +736,9 @@ struct AppConfig {
     }
 
     void load() {
-        std::filesystem::path iniPath = std::filesystem::path(getDataDir()) / L"config.ini";
+        std::filesystem::path dataDir = std::filesystem::path(getDataDir());
+        cleanupAbandonedTempConfigs(dataDir);
+        std::filesystem::path iniPath = dataDir / L"config.ini";
         ini_path = iniPath.wstring();
         std::ifstream f(iniPath);
         if (!f.is_open()) {
@@ -723,9 +775,15 @@ struct AppConfig {
             std::wstring secLow = lowerCopyW(section);
 
             auto loadProviderKV = [&](int p) {
-                if (key == L"api_key_enc") {
-                    std::wstring dec = decryptSecret(val);
-                    if (!dec.empty()) setProviderApiKey(p, dec);
+                if (key == L"api_key_enc" && !val.empty()) {
+                    std::wstring dec;
+                    DWORD decErr = 0;
+                    if (decryptSecret(val, dec, &decErr)) {
+                        setProviderApiKey(p, dec);
+                    } else {
+                        // Preserve existing encrypted blob so an unrelated Settings save never destroys it.
+                        nvidia_api_key_enc_preserved_ = val;
+                    }
                 } else if (key == L"model" || key == L"active_model") {
                     if (!val.empty()) setProviderModel(p, val);
                 } else if (key.rfind(L"fetched", 0) == 0 && !val.empty()) {
@@ -860,15 +918,40 @@ struct AppConfig {
         if (!hasProviderKey(AI_PROVIDER_NVIDIA)) nvidia_fetched_models.clear();
     }
 
-    void save() const {
-        std::filesystem::path p(ini_path);
-        if (p.has_parent_path()) {
-            std::error_code ec;
-            std::filesystem::create_directories(p.parent_path(), ec);
-        }
-        std::ofstream f(p, std::ios::trunc);
-        if (!f.is_open()) return;
+    bool save(std::wstring* outError = nullptr) const {
+        if (outError) outError->clear();
 
+        // 1. Encrypt all secrets BEFORE opening or modifying any configuration file!
+        std::wstring encryptedNvidiaKey;
+        if (!nvidia_api_key.empty()) {
+            DWORD encErr = 0;
+            if (!encryptSecret(nvidia_api_key, encryptedNvidiaKey, &encErr)) {
+                if (outError) {
+                    *outError = L"DPAPI encryption failed (Win32 error " + std::to_wstring(encErr) +
+                                L"). Previous config.ini was preserved unchanged.";
+                }
+                return false;
+            }
+        } else if (!nvidia_api_key_enc_preserved_.empty()) {
+            encryptedNvidiaKey = nvidia_api_key_enc_preserved_;
+        }
+
+        std::filesystem::path targetPath(ini_path);
+        if (targetPath.empty()) {
+            targetPath = std::filesystem::path(getDataDir()) / L"config.ini";
+        }
+        std::filesystem::path parentDir = targetPath.parent_path();
+        if (!parentDir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(parentDir, ec);
+            if (ec) {
+                if (outError) *outError = L"Failed to create configuration directory.";
+                return false;
+            }
+        }
+
+        // 2. Serialize complete configuration into memory first
+        std::ostringstream f;
         auto bStr = [](bool v) { return v ? "true" : "false"; };
 
         f << "[General]\n";
@@ -903,9 +986,9 @@ struct AppConfig {
         f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n\n";
 
         f << "[Nvidia]\n";
-        if (!nvidia_api_key.empty()) f << "api_key_enc=" << toUtf8(encryptSecret(nvidia_api_key)) << "\n";
+        if (!encryptedNvidiaKey.empty()) f << "api_key_enc=" << toUtf8(encryptedNvidiaKey) << "\n";
         f << "model=" << toUtf8(nvidia_model) << "\n";
-        if (!nvidia_api_key.empty()) {
+        if (!encryptedNvidiaKey.empty()) {
             for (size_t i = 0; i < nvidia_fetched_models.size(); ++i)
                 f << "fetched" << i << "=" << toUtf8(nvidia_fetched_models[i]) << "\n";
         }
@@ -1002,6 +1085,89 @@ struct AppConfig {
         f << "[Frecency]\n";
         for (const auto& [k, e] : frecency)
             f << toUtf8(k) << "=" << e.count << "," << e.last_used << "\n";
+
+        const std::string payload = f.str();
+
+        // 3. Write to a unique temporary file in the same directory, flush to disk, and close cleanly
+        std::wstring tmpName = targetPath.filename().wstring() + L".tmp." +
+            std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+        std::filesystem::path tmpPath = parentDir.empty() ? std::filesystem::path(tmpName) : (parentDir / tmpName);
+
+        HANDLE hFile = CreateFileW(
+            tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (outError) *outError = L"Failed to create temporary config file (Win32 error " + std::to_wstring(err) + L").";
+            return false;
+        }
+
+        size_t totalWritten = 0;
+        bool writeOk = true;
+        DWORD ioErr = ERROR_SUCCESS;
+        while (totalWritten < payload.size()) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(payload.size() - totalWritten, 65536u));
+            DWORD written = 0;
+            if (!WriteFile(hFile, payload.data() + totalWritten, chunk, &written, nullptr) || written == 0) {
+                writeOk = false;
+                ioErr = GetLastError();
+                break;
+            }
+            totalWritten += written;
+        }
+
+        if (writeOk && !FlushFileBuffers(hFile)) {
+            writeOk = false;
+            ioErr = GetLastError();
+        }
+        BOOL closeOk = CloseHandle(hFile);
+        if (writeOk && !closeOk) {
+            writeOk = false;
+            ioErr = GetLastError();
+        }
+
+        if (!writeOk) {
+            DeleteFileW(tmpPath.c_str());
+            if (outError) *outError = L"Failed to write temporary config file (Win32 error " + std::to_wstring(ioErr) + L").";
+            return false;
+        }
+
+        // 4. Atomically replace config.ini (preserves existing config if replacement fails)
+        bool replaced = false;
+        DWORD repErr = ERROR_SUCCESS;
+        DWORD attrs = GetFileAttributesW(targetPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if (ReplaceFileW(targetPath.c_str(), tmpPath.c_str(), nullptr,
+                             REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+                replaced = true;
+            } else {
+                repErr = GetLastError();
+                if (MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    replaced = true;
+                } else {
+                    repErr = GetLastError();
+                }
+            }
+        } else {
+            if (MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                replaced = true;
+            } else {
+                repErr = GetLastError();
+            }
+        }
+
+        if (!replaced) {
+            DeleteFileW(tmpPath.c_str());
+            if (outError) {
+                *outError = L"Failed to atomically replace config.ini (Win32 error " +
+                            std::to_wstring(repErr) + L"). Previous configuration preserved.";
+            }
+            return false;
+        }
+        return true;
     }
 
     bool parseHotkey(UINT& mods, UINT& vk) const {
@@ -1127,23 +1293,24 @@ namespace AiModels {
         if (model.empty()) return {};
         std::wstring low = lowerCopy(model);
 
-        // Nemotron 3.5 Super VL 120B A12B / Lightning / Bolt:
-        //   none (Instant), low, medium, high (UI Minimal -> low, UI XHigh -> high).
+        // Official build.nvidia.com API Reference for nvidia/nemotron-3.5-super-vl-120b-a12b:
+        //   "Prefer reasoning_effort for the none, low, and high reasoning modes."
+        // Never emit unsupported "medium" or "xhigh" for this hosted model!
         if (low.find(L"nemotron-3.5-super") != std::wstring::npos ||
             low.find(L"nemotron-3.5-120b") != std::wstring::npos ||
             low.find(L"nemotron-3.5-lightning") != std::wstring::npos ||
             low.find(L"nemotron-3.5-bolt") != std::wstring::npos) {
-            return { L"none", L"low", L"medium", L"high" };
+            return { L"none", L"low", L"high" };
         }
-        // Nemotron 3 Ultra 550B: official API reference documents none, medium, high.
+        // NVIDIA Nemotron 3 Ultra 550B: official API reference documents none, medium, high.
         if (low.find(L"nemotron-3-ultra") != std::wstring::npos) {
             return { L"none", L"medium", L"high" };
         }
         if (low.find(L"nemotron-3") != std::wstring::npos) {
-            return { L"none", L"low", L"medium", L"high" };
+            return { L"none", L"low", L"high" };
         }
         if (isReasoningModel(AI_PROVIDER_NVIDIA, model)) {
-            return { L"none", L"low", L"medium", L"high" };
+            return { L"none", L"low", L"high" };
         }
         return {};
     }

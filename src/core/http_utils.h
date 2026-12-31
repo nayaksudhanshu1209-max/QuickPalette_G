@@ -193,17 +193,49 @@ namespace HttpUtils {
         }
     } // namespace Detail
 
-    inline HINTERNET getSharedSession(bool tls12Only = false) {
-        static std::mutex s_mtx;
-        static HINTERNET s_default = nullptr;
-        static HINTERNET s_tls12 = nullptr;
-        std::lock_guard<std::mutex> lock(s_mtx);
-        if (tls12Only) {
-            if (!s_tls12) s_tls12 = Detail::createSessionInternal(true);
-            return s_tls12;
+    namespace Detail {
+        inline std::atomic<bool>& shuttingDownFlag() {
+            static std::atomic<bool> f{ false };
+            return f;
         }
-        if (!s_default) s_default = Detail::createSessionInternal(false);
-        return s_default;
+        inline std::mutex& sharedSessionMtx() {
+            static std::mutex m;
+            return m;
+        }
+        inline HINTERNET& sharedSessionDefault() {
+            static HINTERNET h = nullptr;
+            return h;
+        }
+        inline HINTERNET& sharedSessionTls12() {
+            static HINTERNET h = nullptr;
+            return h;
+        }
+    } // namespace Detail
+
+    inline HINTERNET getSharedSession(bool tls12Only = false) {
+        if (Detail::shuttingDownFlag().load(std::memory_order_acquire)) return nullptr;
+        std::lock_guard<std::mutex> lock(Detail::sharedSessionMtx());
+        if (Detail::shuttingDownFlag().load(std::memory_order_acquire)) return nullptr;
+        if (tls12Only) {
+            if (!Detail::sharedSessionTls12()) Detail::sharedSessionTls12() = Detail::createSessionInternal(true);
+            return Detail::sharedSessionTls12();
+        }
+        if (!Detail::sharedSessionDefault()) Detail::sharedSessionDefault() = Detail::createSessionInternal(false);
+        return Detail::sharedSessionDefault();
+    }
+
+    // Call during application shutdown AFTER all worker threads have stopped to release WinHTTP handles cleanly.
+    inline void shutdownSharedSessions() {
+        Detail::shuttingDownFlag().store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(Detail::sharedSessionMtx());
+        if (Detail::sharedSessionDefault()) {
+            WinHttpCloseHandle(Detail::sharedSessionDefault());
+            Detail::sharedSessionDefault() = nullptr;
+        }
+        if (Detail::sharedSessionTls12()) {
+            WinHttpCloseHandle(Detail::sharedSessionTls12());
+            Detail::sharedSessionTls12() = nullptr;
+        }
     }
 
     inline void applyHeaders(HINTERNET hReq, const std::vector<std::string>& headers) {
@@ -384,6 +416,7 @@ namespace HttpUtils {
 
     // Lightweight async HTTP/1.1 Keep-Alive TLS prewarm using the real authenticated /models path (throttled 25s/host).
     inline void prewarmProvider(const std::wstring& host, const std::wstring& modelsPath, const std::wstring& rawApiKey) {
+        if (Detail::shuttingDownFlag().load(std::memory_order_acquire)) return;
         std::wstring key = sanitizeApiKey(rawApiKey);
         if (host.empty() || modelsPath.empty() || key.empty()) return;
 
@@ -892,6 +925,10 @@ namespace ApiErrors {
             info.kind = Kind::NotFound;
             info.title = providerName + L" Unavailable (" + std::to_wstring(status) + L")";
             info.message = providerName + mTag + L": Requested model or endpoint unavailable (" + std::to_wstring(status) + L")." + suffix;
+        } else if (status == 408) {
+            info.kind = Kind::Timeout;
+            info.title = providerName + L" Timeout (408)";
+            info.message = providerName + mTag + L": Request timed out (408). Try again." + suffix;
         } else if (status == 429 || status == 498) {
             info.kind = Kind::RateLimit;
             info.title = providerName + L" Rate Limit (" + std::to_wstring(status) + L")";

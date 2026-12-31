@@ -61,6 +61,7 @@ Name: "startup"; Description: "Start {#MyAppName} silently when Windows starts (
 Source: "{#MyAppDir}\QuickPalette.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppDir}\qp_texify_ocr.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppDir}\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyAppDir}\texify_checksums.sha256"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

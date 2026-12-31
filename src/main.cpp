@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include "core/config.h"
+#include "core/http_utils.h"
 #include "core/ui_window.h"
 #include "plugins/register_plugins.h"
 
@@ -437,10 +438,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     bool silent = (cmdLine && wcsstr(cmdLine, L"--silent") != nullptr);
     if (!silent) g_palette.show();
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    MSG msg{};
+    BOOL msgResult = 0;
+    while ((msgResult = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (msgResult == -1) {
+        const DWORD err = GetLastError();
+        wchar_t errBuf[128]{};
+        swprintf_s(errBuf, L"QuickPalette: GetMessageW failed (Win32 error %lu)\n", err);
+        OutputDebugStringW(errBuf);
     }
 
     if (g_topmostTimerOn) {
@@ -455,8 +463,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     UnregisterHotKey(hostHwnd, HOTKEY_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_AI_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_FILES_ID);
+
+    // 1. Destroy UI windows first so timers & UI OCR workers stop cleanly
+    if (g_aiWin.hwnd && IsWindow(g_aiWin.hwnd)) DestroyWindow(g_aiWin.hwnd);
+    if (g_palette.hwnd && IsWindow(g_palette.hwnd)) DestroyWindow(g_palette.hwnd);
+    if (hostHwnd && IsWindow(hostHwnd)) DestroyWindow(hostHwnd);
+
+    // 2. Cancel & wait for all plugin background workers BEFORE destroying plugins/config/WinHTTP
+    for (auto& p : g_plugins) {
+        if (p) p->shutdown();
+    }
+    g_plugins.clear();
+
+    // 3. Release shared WinHTTP sessions cleanly after all workers have exited
+    HttpUtils::shutdownSharedSessions();
+
     Gdiplus::GdiplusShutdown(gdiToken);
     OleUninitialize();
     CloseHandle(hMutex);
-    return 0;
+    return (msgResult == -1) ? 1 : 0;
 }

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <thread>
 #include <atomic>
 #include <functional>
@@ -167,6 +169,9 @@ public:
     std::shared_ptr<std::atomic<bool>> win_alive_;
     std::mutex ocr_done_mtx_;
     std::vector<OcrResultEvent> ocr_done_queue_;
+    std::mutex bg_worker_mtx_;
+    std::condition_variable bg_worker_cv_;
+    int active_bg_workers_ = 0;
     std::vector<RECT> attach_item_rcs_;
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
@@ -1410,7 +1415,19 @@ public:
             updateQuery();
 
             // Start Texify OCR immediately on upload -> one-shot helper exits right after -> 0 MB idle RAM!
+            {
+                std::lock_guard<std::mutex> wlk(bg_worker_mtx_);
+                ++active_bg_workers_;
+            }
             std::thread([this, itemId, path, cancel, alive, targetHwnd]() {
+                struct BgDone {
+                    PaletteWindow* w;
+                    ~BgDone() {
+                        std::lock_guard<std::mutex> lk(w->bg_worker_mtx_);
+                        if (w->active_bg_workers_ > 0) --w->active_bg_workers_;
+                        if (w->active_bg_workers_ == 0) w->bg_worker_cv_.notify_all();
+                    }
+                } doneGuard{ this };
                 std::wstring ocrText, ocrErr;
                 bool ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
                 if (cancel && cancel->load(std::memory_order_relaxed)) return;
@@ -1705,6 +1722,52 @@ private:
 
     bool isListBottomUp() const {
         return isInputAtBottom();
+    }
+
+    void startNewAiChat() {
+        if (!isChatMode()) return;
+        if (isAiGenerating()) stopAiGeneration();
+        cancelPendingQuery();
+        menu_open = false;
+        ai_picker_menu_ = false;
+        preserved_chat_ = false;
+        ai_history_open_ = false;
+        closeOcrPreview();
+        copied_code_snippet.clear();
+        clearChatSelection();
+        quoted_ref_text_.clear();
+        clearAttachments(true);
+        input_text.clear();
+        caret_pos = 0;
+        sel_anchor = 0;
+        input_scroll_line_ = 0;
+        input_scroll_x_ = 0.0f;
+        results.clear();
+        selected_idx = 0;
+        list_scroll_top_ = 0;
+        sel_pill_init = false;
+        md_layout.invalidate();
+        chat_cache.invalidate();
+        {
+            std::lock_guard<std::mutex> lock(answer_mtx);
+            answer_open = false;
+            response_tabs_.clear();
+            active_response_tab_idx_ = -1;
+            answer_scroll = 0.0f;
+            target_scroll = 0.0f;
+            answer_max_scroll = 0.0f;
+            answer_auto_scroll = true;
+            user_scrolled_chat_ = false;
+        }
+        // Resets active chat session in QuickAnswerPlugin without deleting saved history
+        if (plugins) {
+            for (auto& p : *plugins) {
+                if (p) p->onPaletteHide();
+            }
+        }
+        recalcTargetHeight();
+        presentLayered();
+        SetFocus(hwnd);
     }
 
     void returnToRecentChats() {
@@ -4433,7 +4496,7 @@ private:
                                         : (nonExtractedImagePaths().empty() ? L"Add instructions for extracted text or press Enter..."
                                                                            : L"Ask about image(s) or press Enter..."))
                                     : (isAns ? L"Ask a follow-up..."
-                                             : (canAttachImages() ? L"Ask AI anything... (Up history, Ctrl+V image, Ctrl+P preview)" : L"Ask AI anything... (Up for history)")));
+                                             : (canAttachImages() ? L"Ask AI anything... (Up history, Ctrl+N new, Ctrl+V image)" : L"Ask AI anything... (Up for history)")));
                             drawGdiTextBox(win_buf_dc, gdi_fonts_.input, mutCol, ph,
                                 cursorX + 2.0f, textY, availW, lineH, 0, false, true);
                         }
@@ -4989,8 +5052,14 @@ private:
             return 1;
 
         case WM_DESTROY:
-            if (self->win_alive_) self->win_alive_->store(false, std::memory_order_relaxed);
+            if (self->win_alive_) self->win_alive_->store(false, std::memory_order_release);
             self->clearAttachments(true);
+            {
+                std::unique_lock<std::mutex> wlk(self->bg_worker_mtx_);
+                self->bg_worker_cv_.wait_for(wlk, std::chrono::milliseconds(1500), [self]() {
+                    return self->active_bg_workers_ == 0;
+                });
+            }
             self->stopAnimTimer();
             self->cancelPendingQuery();
             KillTimer(h, TIMER_CARET);
@@ -5148,6 +5217,10 @@ private:
             }
             if (ctrl && wp == 'P' && (self->isChatMode() || self->isWebBangChip())) {
                 self->toggleQueryPreview();
+                return 0;
+            }
+            if (ctrl && wp == 'N' && self->isChatMode()) {
+                self->startNewAiChat();
                 return 0;
             }
             if (ctrl && wp == 'M' && self->isChatMode()) {

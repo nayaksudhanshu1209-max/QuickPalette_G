@@ -111,8 +111,12 @@ public:
                 r.score = sc + 160;
                 r.accent = RGB(251, 146, 60);
                 std::wstring cmd = uc.command;
-                r.on_execute = [cmd]() {
-                    ShellUtils::launchSafeCustomCommand(cmd);
+                std::wstring cmdName = uc.name;
+                r.on_execute = [cmd, cmdName]() {
+                    std::wstring err;
+                    if (!ShellUtils::launchSafeCustomCommand(cmd, &err) && !err.empty()) {
+                        MessageBoxW(nullptr, err.c_str(), (L"QuickPalette - " + cmdName).c_str(), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                    }
                 };
                 out.push_back(std::move(r));
             }

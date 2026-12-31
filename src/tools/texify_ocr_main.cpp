@@ -482,15 +482,53 @@ bool preprocessImage(const std::wstring& imgPath, const TexifyConfig& cfg, std::
     for (int y = 0; y < sh; y += stepY) { samplePx(0, y); samplePx(sw - 1, y); }
     bool invertDarkMode = (borderSamples > 0 && (borderLumaSum / borderSamples) < 110.0);
 
+    // Fast tight-crop of uniform outer margins so equations fill the 420x420 budget cleanly
+    int cropL = 0, cropT = 0, cropR = sw, cropB = sh;
+    if (sw > 48 && sh > 48) {
+        Gdiplus::Color refC;
+        src->GetPixel(0, 0, &refC);
+        int rLuma = static_cast<int>((refC.GetR() * 299 + refC.GetG() * 587 + refC.GetB() * 114) / 1000);
+        int minX = sw, maxX = -1, minY = sh, maxY = -1;
+        int sStep = std::max(1, std::min(sw, sh) / 96);
+        for (int y = 0; y < sh; y += sStep) {
+            for (int x = 0; x < sw; x += sStep) {
+                Gdiplus::Color c;
+                if (src->GetPixel(x, y, &c) == Gdiplus::Ok) {
+                    int l = static_cast<int>((c.GetR() * 299 + c.GetG() * 587 + c.GetB() * 114) / 1000);
+                    if (std::abs(l - rLuma) > 22) {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+        }
+        if (maxX > minX + 12 && maxY > minY + 12) {
+            int pad = std::max(8, sStep * 2);
+            cropL = std::max(0, minX - pad);
+            cropT = std::max(0, minY - pad);
+            cropR = std::min(sw, maxX + pad);
+            cropB = std::min(sh, maxY + pad);
+        }
+    }
+    int cw = std::max(1, cropR - cropL);
+    int ch = std::max(1, cropB - cropT);
+    double cropScale = std::min(static_cast<double>(tw) / static_cast<double>(cw),
+                                static_cast<double>(th) / static_cast<double>(ch));
+    int crw = std::max(1, static_cast<int>(std::round(cw * cropScale)));
+    int crh = std::max(1, static_cast<int>(std::round(ch * cropScale)));
+    int cox = (tw - crw) / 2;
+    int coy = (th - crh) / 2;
+    (void)ox; (void)oy; (void)rw; (void)rh;
+
     Gdiplus::Bitmap canvas(tw, th, PixelFormat32bppARGB);
     if (canvas.GetLastStatus() != Gdiplus::Ok) return false;
     {
         Gdiplus::Graphics g(&canvas);
         g.Clear(invertDarkMode ? Gdiplus::Color(255, 18, 18, 22) : Gdiplus::Color(255, 255, 255, 255));
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.DrawImage(src.get(), Gdiplus::Rect(ox, oy, rw, rh));
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        g.DrawImage(src.get(), Gdiplus::Rect(cox, coy, crw, crh), cropL, cropT, cw, ch, Gdiplus::UnitPixel);
     }
 
     Gdiplus::Rect lockRc(0, 0, tw, th);
@@ -564,42 +602,55 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
 
     Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "qp_texify_ocr");
     Ort::SessionOptions opts;
-    unsigned int hwThreads = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
-    opts.SetIntraOpNumThreads(static_cast<int>(hwThreads));
+    // Leave half of logical cores free for Windows DWM/UI and disable ORT thread-pool busy-spinning
+    // so the desktop never lags or freezes while OCR runs.
+    unsigned int totalCores = std::thread::hardware_concurrency();
+    unsigned int intraThreads = (totalCores <= 2u) ? 1u : std::min(4u, std::max(2u, totalCores / 2u));
+    opts.SetIntraOpNumThreads(static_cast<int>(intraThreads));
     opts.SetInterOpNumThreads(1);
-    opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    // ORT_ENABLE_BASIC skips multi-second graph rewrites on every one-shot launch while keeping fast int8 kernels!
+    opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+    opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
 
-    Ort::Session encSess(env, encPath.c_str(), opts);
-    Ort::Session decSess(env, decPath.c_str(), opts);
     Ort::AllocatorWithDefaultOptions alloc;
     Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-    // 1. Run Vision Encoder
-    auto encInNameAlloc  = encSess.GetInputNameAllocated(0, alloc);
-    auto encOutNameAlloc = encSess.GetOutputNameAllocated(0, alloc);
-    const char* encInNames[]  = { encInNameAlloc.get() };
-    const char* encOutNames[] = { encOutNameAlloc.get() };
+    // 1. Run Vision Encoder in a tight scope and DESTROY encSess BEFORE loading decSess!
+    //    This cuts peak memory usage almost in half and prevents Windows pagefile thrashing.
+    std::vector<int64_t> encOutShape;
+    std::vector<float> encHiddenBuf;
+    {
+        Ort::Session encSess(env, encPath.c_str(), opts);
+        auto encInNameAlloc  = encSess.GetInputNameAllocated(0, alloc);
+        auto encOutNameAlloc = encSess.GetOutputNameAllocated(0, alloc);
+        const char* encInNames[]  = { encInNameAlloc.get() };
+        const char* encOutNames[] = { encOutNameAlloc.get() };
 
-    std::array<int64_t, 4> encInShape = { 1, 3, cfg.img_h, cfg.img_w };
-    Ort::Value encInTensor = Ort::Value::CreateTensor<float>(
-        memInfo, pixelValues.data(), pixelValues.size(), encInShape.data(), encInShape.size()
-    );
+        std::array<int64_t, 4> encInShape = { 1, 3, cfg.img_h, cfg.img_w };
+        Ort::Value encInTensor = Ort::Value::CreateTensor<float>(
+            memInfo, pixelValues.data(), pixelValues.size(), encInShape.data(), encInShape.size()
+        );
 
-    auto encOuts = encSess.Run(Ort::RunOptions{ nullptr }, encInNames, &encInTensor, 1, encOutNames, 1);
-    if (encOuts.empty()) {
-        outErr = "Encoder returned empty output";
-        return false;
+        auto encOuts = encSess.Run(Ort::RunOptions{ nullptr }, encInNames, &encInTensor, 1, encOutNames, 1);
+        if (encOuts.empty()) {
+            outErr = "Encoder returned empty output";
+            return false;
+        }
+
+        auto encOutInfo = encOuts[0].GetTensorTypeAndShapeInfo();
+        encOutShape = encOutInfo.GetShape();
+        size_t encOutCount = encOutInfo.GetElementCount();
+        const float* encOutPtr = encOuts[0].GetTensorData<float>();
+        encHiddenBuf.assign(encOutPtr, encOutPtr + encOutCount);
     }
+    // Free pixelValues immediately once encoder completes
+    std::vector<float>().swap(pixelValues);
 
-    // Copy encoder hidden states into stable host buffer for reuse across decoder steps
-    auto encOutInfo = encOuts[0].GetTensorTypeAndShapeInfo();
-    std::vector<int64_t> encOutShape = encOutInfo.GetShape();
-    size_t encOutCount = encOutInfo.GetElementCount();
-    const float* encOutPtr = encOuts[0].GetTensorData<float>();
-    std::vector<float> encHiddenBuf(encOutPtr, encOutPtr + encOutCount);
-    encOuts.clear(); // Release encoder ORT buffers immediately
+    // 2. Load Merged Decoder AFTER encoder memory is fully released
+    Ort::Session decSess(env, decPath.c_str(), opts);
 
-    // 2. Inspect Merged Decoder I/O dynamically
     size_t decInCount = decSess.GetInputCount();
     size_t decOutCount = decSess.GetOutputCount();
 
@@ -640,17 +691,17 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         }
     }
 
-    // Persistent KV-cache buffers owned on CPU
-    struct KvBuf {
-        std::vector<float> data;
-        std::vector<int64_t> shape;
-        bool initialized = false;
-    };
-    std::vector<KvBuf> kvCache(decInCount);
+    // Zero-copy Ort::Value KV-cache ownership (eliminates 24+ std::vector<float> copies per token!)
+    std::vector<Ort::Value> kvValues;
+    kvValues.reserve(decInCount);
+    std::vector<bool> kvReady(decInCount, false);
+    float dummyZero = 0.0f;
 
-    // Initialize step-0 empty [1, heads, 0, head_dim] past tensors
     for (size_t i = 0; i < decInCount; ++i) {
-        if (pastToPresentOut[i] < 0) continue;
+        if (pastToPresentOut[i] < 0) {
+            kvValues.emplace_back(nullptr);
+            continue;
+        }
         std::vector<int64_t> sh = decInShapes[i];
         if (sh.size() == 4) {
             sh[0] = 1;
@@ -660,61 +711,69 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         } else {
             sh = { 1, 16, 0, 64 };
         }
-        kvCache[i].shape = std::move(sh);
-        kvCache[i].data.clear();
-        kvCache[i].initialized = false;
+        kvValues.push_back(Ort::Value::CreateTensor<float>(memInfo, &dummyZero, 0, sh.data(), sh.size()));
     }
 
-    // 3. Greedy autoregressive decode loop with repetition guard
+    // Pre-create static encoder_hidden_states view once (reused across all steps)
+    Ort::Value encHiddenTensor = Ort::Value::CreateTensor<float>(
+        memInfo, encHiddenBuf.data(), encHiddenBuf.size(), encOutShape.data(), encOutShape.size()
+    );
+    int64_t dummyMaskOne = 1;
+    std::array<int64_t, 2> maskShape = { 1, 1 };
+    Ort::Value dummyMaskTensor = Ort::Value::CreateTensor<int64_t>(
+        memInfo, &dummyMaskOne, 1, maskShape.data(), maskShape.size()
+    );
+
+    // 3. Greedy autoregressive decode loop with zero-copy KV-cache & tight repetition guard
     std::vector<int64_t> generated;
     generated.reserve(static_cast<size_t>(cfg.max_tokens) + 2u);
     int64_t curToken = cfg.decoder_start_id;
     generated.push_back(curToken);
 
-    float dummyZero = 0.0f;
+    std::array<int64_t, 2> idsShape = { 1, 1 };
+    std::array<int64_t, 1> boolShape = { 1 };
+    Ort::RunOptions runOpts;
+
+    std::vector<const OrtValue*> decInputPtrs(decInCount, nullptr);
 
     for (int step = 0; step < cfg.max_tokens; ++step) {
         bool useCacheVal = (step > 0);
-        std::vector<int64_t> stepInputIds = { curToken };
-        std::array<int64_t, 2> idsShape = { 1, 1 };
-        std::array<int64_t, 1> boolShape = { 1 };
+        int64_t stepTokenVal = curToken;
 
-        std::vector<Ort::Value> decInputs;
-        decInputs.reserve(decInCount);
+        Ort::Value idsTensor = Ort::Value::CreateTensor<int64_t>(
+            memInfo, &stepTokenVal, 1, idsShape.data(), idsShape.size()
+        );
+        Ort::Value cacheBranchTensor = Ort::Value::CreateTensor<bool>(
+            memInfo, &useCacheVal, 1, boolShape.data(), boolShape.size()
+        );
 
         for (size_t i = 0; i < decInCount; ++i) {
             const std::string& nm = decInNamesStr[i];
             if (nm == "input_ids") {
-                decInputs.push_back(Ort::Value::CreateTensor<int64_t>(
-                    memInfo, stepInputIds.data(), stepInputIds.size(), idsShape.data(), idsShape.size()
-                ));
+                decInputPtrs[i] = idsTensor;
             } else if (nm == "encoder_hidden_states") {
-                decInputs.push_back(Ort::Value::CreateTensor<float>(
-                    memInfo, encHiddenBuf.data(), encHiddenBuf.size(), encOutShape.data(), encOutShape.size()
-                ));
+                decInputPtrs[i] = encHiddenTensor;
             } else if (nm == "use_cache_branch") {
-                decInputs.push_back(Ort::Value::CreateTensor<bool>(
-                    memInfo, &useCacheVal, 1, boolShape.data(), boolShape.size()
-                ));
+                decInputPtrs[i] = cacheBranchTensor;
             } else if (pastToPresentOut[i] >= 0) {
-                auto& kv = kvCache[i];
-                float* ptr = kv.data.empty() ? &dummyZero : kv.data.data();
-                decInputs.push_back(Ort::Value::CreateTensor<float>(
-                    memInfo, ptr, kv.data.size(), kv.shape.data(), kv.shape.size()
-                ));
+                decInputPtrs[i] = kvValues[i];
             } else {
-                // Unknown optional attention mask (all 1s)
-                std::vector<int64_t> maskShape = { 1, 1 };
-                int64_t one = 1;
-                decInputs.push_back(Ort::Value::CreateTensor<int64_t>(
-                    memInfo, &one, 1, maskShape.data(), maskShape.size()
-                ));
+                decInputPtrs[i] = dummyMaskTensor;
             }
         }
 
-        auto decOuts = decSess.Run(Ort::RunOptions{ nullptr },
-            decInNames.data(), decInputs.data(), decInputs.size(),
-            decOutNames.data(), decOutNames.size());
+        std::vector<OrtValue*> rawOuts(decOutCount, nullptr);
+        Ort::ThrowOnError(Ort::GetApi().Run(
+            decSess, runOpts,
+            decInNames.data(), decInputPtrs.data(), decInCount,
+            decOutNames.data(), decOutCount, rawOuts.data()
+        ));
+
+        std::vector<Ort::Value> decOuts;
+        decOuts.reserve(decOutCount);
+        for (size_t i = 0; i < decOutCount; ++i) {
+            decOuts.emplace_back(rawOuts[i]);
+        }
 
         // Argmax over last position logits: shape [1, seq, vocab]
         auto lInfo = decOuts[logitsOutIdx].GetTensorTypeAndShapeInfo();
@@ -739,30 +798,29 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         generated.push_back(bestId);
         curToken = bestId;
 
-        // Guard against degenerate infinite token loops on noisy/blank images
-        if (generated.size() >= 18) {
+        // Guard against degenerate infinite token loops (1-gram, 2-gram, 3-gram)
+        if (generated.size() >= 14) {
             size_t n = generated.size();
             bool stuck1 = true;
-            for (size_t k = 1; k < 12; ++k) if (generated[n - 1 - k] != generated[n - 1]) { stuck1 = false; break; }
+            for (size_t k = 1; k < 10; ++k) if (generated[n - 1 - k] != generated[n - 1]) { stuck1 = false; break; }
             bool stuck2 = (generated[n - 1] == generated[n - 3] && generated[n - 2] == generated[n - 4] &&
                            generated[n - 3] == generated[n - 5] && generated[n - 4] == generated[n - 6] &&
                            generated[n - 5] == generated[n - 7] && generated[n - 6] == generated[n - 8]);
-            if (stuck1 || stuck2) break;
+            bool stuck3 = (n >= 12 &&
+                           generated[n - 1] == generated[n - 4] && generated[n - 2] == generated[n - 5] && generated[n - 3] == generated[n - 6] &&
+                           generated[n - 4] == generated[n - 7] && generated[n - 5] == generated[n - 8] && generated[n - 6] == generated[n - 9]);
+            if (stuck1 || stuck2 || stuck3) break;
         }
 
-        // Update KV cache: always update decoder K/V; update encoder K/V on step 0 only (merged decoder reuses it!)
+        // Zero-copy move of present KV tensors directly into next step's past KV slots!
         for (size_t i = 0; i < decInCount; ++i) {
             int outIdx = pastToPresentOut[i];
             if (outIdx < 0) continue;
-            if (isEncoderCacheIn[i] && step > 0 && kvCache[i].initialized) continue;
-
+            if (isEncoderCacheIn[i] && step > 0 && kvReady[i]) continue;
             auto pInfo = decOuts[outIdx].GetTensorTypeAndShapeInfo();
-            size_t cnt = pInfo.GetElementCount();
-            if (cnt == 0) continue;
-            const float* pPtr = decOuts[outIdx].GetTensorData<float>();
-            kvCache[i].shape = pInfo.GetShape();
-            kvCache[i].data.assign(pPtr, pPtr + cnt);
-            kvCache[i].initialized = true;
+            if (pInfo.GetElementCount() == 0) continue;
+            kvValues[i] = std::move(decOuts[outIdx]);
+            kvReady[i] = true;
         }
     }
 
@@ -774,10 +832,15 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
 
 int wmain(int argc, wchar_t* argv[]) {
     _setmode(_fileno(stdout), _O_BINARY);
+    // Keep foreground desktop & apps responsive during OCR by lowering thread & memory priority
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    MEMORY_PRIORITY_INFORMATION memPrio{};
+    memPrio.MemoryPriority = MEMORY_PRIORITY_BELOW_NORMAL;
+    SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, &memPrio, sizeof(memPrio));
 
     std::wstring modelDirStr;
     std::wstring imagePathStr;
-    int maxTokens = 384;
+    int maxTokens = 256;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
