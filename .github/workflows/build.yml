@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      allow_quarantined_review_upload:
+        description: "Manual review ONLY: upload Defender-flagged artifacts in a separate DO-NOT-RELEASE package for Microsoft Security Intelligence false-positive submission"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -13,6 +19,7 @@ permissions:
 env:
   APP_VERSION: "2.0.0"
   ORT_VERSION: "1.23.2"
+  TEXIFY_COMMIT: "98b3e3d88921ae91525d116d8d79a8402e5b5e4e"
 
 jobs:
   build-windows:
@@ -26,15 +33,17 @@ jobs:
         shell: pwsh
         run: |
           $checks = @(
-            @{ Path = "src\tools\texify_ocr_main.cpp";                   Needle = "" },
-            @{ Path = "src\core\texify_ocr.h";                           Needle = "BCryptCreateHash" },
-            @{ Path = "src\core\config.h";                               Needle = "ai_use_texify_ocr" },
-            @{ Path = "src\core\http_utils.h";                           Needle = "namespace ApiErrors" },
-            @{ Path = "src\core\shell_utils.h";                          Needle = "launchSafeCustomCommand" },
+            @{ Path = "src\tools\texify_ocr_main.cpp";                   Needle = "allow_spinning" },
+            @{ Path = "src\core\texify_ocr.h";                           Needle = "98b3e3d88921ae91525d116d8d79a8402e5b5e4e" },
+            @{ Path = "src\core\plugin_api.h";                           Needle = "virtual void shutdown()" },
+            @{ Path = "src\core\config.h";                               Needle = "ReplaceFileW" },
+            @{ Path = "src\core\http_utils.h";                           Needle = "shutdownSharedSessions" },
+            @{ Path = "src\core\shell_utils.h";                          Needle = "resolveTrustedBareExecutable" },
             @{ Path = "src\plugins\commands\commands_plugin.h";          Needle = "launchSafeCustomCommand" },
-            @{ Path = "src\plugins\quick_answer\quick_answer_plugin.h";  Needle = "ApiErrors::" },
-            @{ Path = "src\core\ui_window.h";                            Needle = "TexifyOcr::" },
-            @{ Path = "src\plugins\settings_gui\settings_gui_plugin.h";  Needle = "ApiErrors::" },
+            @{ Path = "src\plugins\quick_answer\quick_answer_plugin.h";  Needle = "WorkerSlot" },
+            @{ Path = "src\core\ui_window.h";                            Needle = "startNewAiChat" },
+            @{ Path = "src\plugins\settings_gui\settings_gui_plugin.h";  Needle = "syncThinkingComboForModel" },
+            @{ Path = "src\main.cpp";                                    Needle = "msgResult == -1" },
             @{ Path = "QuickPalette_Setup.iss";                          Needle = "Flags: unchecked" }
           )
           $missing = @()
@@ -140,7 +149,6 @@ jobs:
           $extractDir = "$env:RUNNER_TEMP\ort"
           Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
 
-          # Query official GitHub release API for SHA-256 digest when available
           $apiDigest = ""
           try {
             $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v$ortVer" -Headers @{ "User-Agent" = "QuickPalette-CI" }
@@ -190,7 +198,6 @@ jobs:
             throw "ONNX Runtime SDK at $ortRoot is missing expected include/lib files"
           }
 
-          # Verify Microsoft's Authenticode signature on onnxruntime.dll
           $sig = Get-AuthenticodeSignature -FilePath "$ortRoot\lib\onnxruntime.dll"
           Write-Host "onnxruntime.dll signature: $($sig.Status) ($($sig.SignerCertificate.Subject))"
           if ($sig.Status -ne "Valid") {
@@ -198,7 +205,6 @@ jobs:
           }
 
           "ONNXRUNTIME_ROOT=$ortRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "Verified ONNX Runtime SDK ready at: $ortRoot"
 
       - name: Configure CMake
         shell: pwsh
@@ -209,6 +215,49 @@ jobs:
         shell: pwsh
         run: |
           cmake --build build --config Release --parallel
+
+      - name: Generate & verify pinned Texify SHA-256 manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rev = $env:TEXIFY_COMMIT
+          $manifestPath = "build\Release\texify_checksums.sha256"
+
+          # Query Hugging Face immutable commit tree metadata for LFS SHA-256 digests and compute real SHA-256 for small JSON files
+          $rootTree = Invoke-RestMethod -Uri "https://huggingface.co/api/models/Xenova/texify/tree/$rev" -Headers @{ "User-Agent" = "QuickPalette-CI" }
+          $onnxTree = Invoke-RestMethod -Uri "https://huggingface.co/api/models/Xenova/texify/tree/$rev/onnx" -Headers @{ "User-Agent" = "QuickPalette-CI" }
+          $allEntries = @($rootTree) + @($onnxTree)
+
+          $specs = @(
+            @{ Local = "config.json";               Repo = "config.json";                         Small = $true  },
+            @{ Local = "preprocessor_config.json";  Repo = "preprocessor_config.json";            Small = $true  },
+            @{ Local = "tokenizer.json";            Repo = "tokenizer.json";                      Small = $true  },
+            @{ Local = "encoder_model.onnx";        Repo = "onnx/encoder_model_int8.onnx";        Small = $false },
+            @{ Local = "decoder_model_merged.onnx"; Repo = "onnx/decoder_model_merged_int8.onnx"; Small = $false }
+          )
+
+          $lines = @("# Xenova/texify pinned commit: $rev")
+          foreach ($s in $specs) {
+            $entry = $allEntries | Where-Object { $_.path -eq $s.Repo } | Select-Object -First 1
+            $sha = ""
+            if ($entry -and $entry.lfs -and $entry.lfs.oid) {
+              $sha = $entry.lfs.oid.Trim().ToLowerInvariant()
+            } elseif ($s.Small) {
+              $tmp = "$env:RUNNER_TEMP\texify_$($s.Local)"
+              $url = "https://huggingface.co/Xenova/texify/resolve/$rev/$($s.Repo)"
+              Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+              $sha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+              Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+            }
+            if ($sha -notmatch '^[0-9a-f]{64}$') {
+              throw "Failed to obtain verified 64-hex SHA-256 for $($s.Repo) at commit $rev"
+            }
+            $lines += "$sha  $($s.Local)"
+          }
+
+          $lines | Out-File -FilePath $manifestPath -Encoding ascii
+          Write-Host "Generated verified pinned Texify checksum manifest:"
+          Get-Content $manifestPath
 
       - name: Sign executables (Authenticode SHA-256, optional via Secrets)
         shell: pwsh
@@ -290,7 +339,7 @@ jobs:
           Remove-Item -Recurse -Force -Path $dist -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-          foreach ($req in @("QuickPalette.exe", "qp_texify_ocr.exe", "onnxruntime.dll")) {
+          foreach ($req in @("QuickPalette.exe", "qp_texify_ocr.exe", "onnxruntime.dll", "texify_checksums.sha256")) {
             $src = "build\Release\$req"
             if (-not (Test-Path $src)) { throw "Build output missing required file: $src" }
             Copy-Item $src "$dist\" -Force
@@ -303,7 +352,6 @@ jobs:
           $zipName = "QuickPalette-Portable-$env:APP_VERSION.zip"
           Compress-Archive -Path "$dist\*" -DestinationPath $zipName -Force
 
-          # Verify PE VersionInfo metadata on built executables
           foreach ($bin in @("build\Release\QuickPalette.exe", "build\Release\qp_texify_ocr.exe")) {
             $vi = (Get-Item $bin).VersionInfo
             Write-Host "PE Metadata [$bin]: Product=$($vi.ProductName), FileVersion=$($vi.FileVersion), Company=$($vi.CompanyName)"
@@ -320,25 +368,95 @@ jobs:
           $lines | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
           Get-Content "SHA256SUMS.txt"
 
-      - name: Run Windows Defender Security Scan on Release Artifacts
+      - name: Microsoft Defender Security Scan & Diagnostic Report
+        id: defender_scan
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
+          $logDir = "security_logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $reportPath = "$logDir\defender-scan-report.txt"
+
+          $report = New-Object System.Collections.Generic.List[string]
+          $report.Add("QuickPalette Microsoft Defender Security Scan Report")
+          $report.Add("Timestamp (UTC): $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
+          $report.Add("Version: $env:APP_VERSION")
+          $report.Add("Authenticode Signed: $env:IS_SIGNED")
+          $report.Add("============================================================")
+
           $mp = Join-Path $env:ProgramFiles "Windows Defender\MpCmdRun.exe"
           if (-not (Test-Path $mp)) {
-            Write-Host "MpCmdRun.exe not present on runner; skipping local Defender scan."
+            $report.Add("SCANNER ERROR: MpCmdRun.exe not found at $mp")
+            $report | Out-File -FilePath $reportPath -Encoding utf8
+            "SCAN_STATUS=scanner_error" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "DEFENDER_CLEAN=false" | Out-File -FilePath $env:GITHUB_ENV -Append
             exit 0
           }
-          foreach ($target in @("build\Release\QuickPalette.exe", "build\Release\qp_texify_ocr.exe", "dist_installer\QuickPalette-Setup-$env:APP_VERSION.exe")) {
-            Write-Host "Scanning $target with Windows Defender..."
-            & $mp -Scan -ScanType 3 -File (Resolve-Path $target).Path -DisableRemediation
+
+          $targets = @(
+            "build\Release\QuickPalette.exe",
+            "build\Release\qp_texify_ocr.exe",
+            "dist_installer\QuickPalette-Setup-$env:APP_VERSION.exe"
+          )
+
+          $confirmedThreat = $false
+          $scannerError = $false
+
+          foreach ($target in $targets) {
+            $full = (Resolve-Path $target).Path
+            $sha = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sig = Get-AuthenticodeSignature -FilePath $full
+            $report.Add("")
+            $report.Add("Target: $target")
+            $report.Add("  SHA-256:   $sha")
+            $report.Add("  Signature: $($sig.Status)")
+
+            $scanOut = & $mp -Scan -ScanType 3 -File $full -DisableRemediation 2>&1
             $rc = $LASTEXITCODE
-            Write-Host "Defender exit code for $target : $rc (0=clean, 2=threat detected)"
-            if ($rc -eq 2) {
-              Write-Host "::warning::Microsoft Defender flagged $target (exit code 2). Submit signed release binary to Microsoft Security Intelligence if false positive."
+            $report.Add("  MpCmdRun Exit Code: $rc")
+            foreach ($line in $scanOut) {
+              $report.Add("    $line")
+            }
+
+            if ($rc -eq 0) {
+              $report.Add("  Result: CLEAN")
+            } elseif ($rc -eq 2) {
+              $confirmedThreat = $true
+              $report.Add("  Result: CONFIRMED MALWARE / HEURISTIC DETECTION (exit code 2)")
+              Write-Host "::error::Microsoft Defender flagged $target (exit code 2). Release publication is BLOCKED pending manual review."
+            } else {
+              $scannerError = $true
+              $report.Add("  Result: SCANNER ERROR (exit code $rc)")
+              Write-Host "::error::Microsoft Defender scanner returned unexpected error code $rc on $target."
             }
           }
 
-      - name: Upload Artifacts
+          $report | Out-File -FilePath $reportPath -Encoding utf8
+          Get-Content $reportPath
+
+          if ($confirmedThreat) {
+            "SCAN_STATUS=threat_detected" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "DEFENDER_CLEAN=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } elseif ($scannerError) {
+            "SCAN_STATUS=scanner_error" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "DEFENDER_CLEAN=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            "SCAN_STATUS=clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "DEFENDER_CLEAN=true" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+      - name: Upload Security Scan Logs (Always preserved)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickPalette-Security-Scan-Logs
+          path: |
+            security_logs\defender-scan-report.txt
+            SHA256SUMS.txt
+          if-no-files-found: warn
+
+      - name: Upload Release Artifacts (ONLY when Defender scan is clean)
+        if: ${{ steps.defender_scan.outputs.SCAN_STATUS == 'clean' }}
         uses: actions/upload-artifact@v4
         with:
           name: QuickPalette-Windows-x64
@@ -347,3 +465,29 @@ jobs:
             dist_installer\*.exe
             SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Upload Quarantined Manual-Review Bundle (ONLY on explicit manual dispatch)
+        if: ${{ steps.defender_scan.outputs.SCAN_STATUS == 'threat_detected' && github.event_name == 'workflow_dispatch' && inputs.allow_quarantined_review_upload == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickPalette-ManualReview-DO-NOT-RELEASE
+          path: |
+            QuickPalette-Portable-2.0.0.zip
+            dist_installer\*.exe
+            security_logs\defender-scan-report.txt
+            SHA256SUMS.txt
+          if-no-files-found: warn
+
+      - name: Enforce Microsoft Defender Release Gate
+        shell: pwsh
+        run: |
+          $status = "${{ steps.defender_scan.outputs.SCAN_STATUS }}"
+          if ($status -eq "threat_detected") {
+            Write-Host "::error::Release blocked: Microsoft Defender detected a threat on one or more binaries. Review QuickPalette-Security-Scan-Logs; do NOT publish flagged binaries automatically."
+            exit 1
+          }
+          if ($status -ne "clean") {
+            Write-Host "::error::Release blocked: Security scanner did not complete cleanly (status=$status). Never silently ignore scanner failures."
+            exit 1
+          }
+          Write-Host "Defender release gate passed cleanly for all binaries."
