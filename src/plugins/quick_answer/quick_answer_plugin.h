@@ -22,6 +22,7 @@
 
 class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kVarSep     = 0x19;
+    static constexpr wchar_t kSkipOcrMark = 0x1A;
     static constexpr wchar_t kVarBarMark = 0x1B;
     static constexpr wchar_t kImgMark    = 0x1C;
     static constexpr wchar_t kQuoteMark  = 0x1D;
@@ -332,11 +333,17 @@ class QuickAnswerPlugin : public IPlugin {
     static void parseIncomingPayload(const std::wstring& raw,
                                      std::vector<std::wstring>& outImages,
                                      std::wstring& outQuote,
-                                     std::wstring& outQuestion) {
+                                     std::wstring& outQuestion,
+                                     bool* outSkipOcr = nullptr) {
         outImages.clear();
         outQuote.clear();
         outQuestion.clear();
+        if (outSkipOcr) *outSkipOcr = false;
         size_t pos = 0;
+        if (pos < raw.size() && raw[pos] == kSkipOcrMark) {
+            if (outSkipOcr) *outSkipOcr = true;
+            ++pos;
+        }
 
         if (pos < raw.size() && raw[pos] == kImgMark) {
             size_t endI = raw.find(kImgMark, pos + 1);
@@ -2106,7 +2113,8 @@ class QuickAnswerPlugin : public IPlugin {
 
         std::vector<std::wstring> rawImages;
         std::wstring quote, question;
-        parseIncomingPayload(rawPayload, rawImages, quote, question);
+        bool skipOcr = false;
+        parseIncomingPayload(rawPayload, rawImages, quote, question, &skipOcr);
 
         const AppConfig cfgSnapshot = *ctx_->config;
         const std::wstring thinkingLevel = cfgSnapshot.ai_thinking_level.empty() ? L"low" : cfgSnapshot.ai_thinking_level;
@@ -2154,7 +2162,7 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        const bool willRunTexifyOcr = (!rawImages.empty() && cfgSnapshot.ai_use_texify_ocr && TexifyOcr::isReady());
+        const bool willRunTexifyOcr = (!skipOcr && !rawImages.empty() && cfgSnapshot.ai_use_texify_ocr && TexifyOcr::isReady());
         bool hasImages = !rawImages.empty() && !willRunTexifyOcr;
         if (!hasImages && !willRunTexifyOcr) {
             size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;

@@ -554,13 +554,14 @@ namespace TexifyOcr {
         return isModelInstalled();
     }
 
-    // Spawns one-shot qp_texify_ocr.exe (from the application directory only), reads UTF-8 Markdown+LaTeX from stdout,
-    // and exits immediately -> 0 MB idle RAM.
+    // Spawns one-shot qp_texify_ocr.exe at BELOW_NORMAL_PRIORITY_CLASS (uses full physical CPU power when idle,
+    // yields immediately to foreground UI frames -> zero PC lag, 0 MB idle RAM after exit).
+    // Separates stdout (clean Markdown+LaTeX) from stderr (diagnostic errors) so ORT notices never pollute text.
     inline bool runOcrSync(const std::wstring& imagePath,
                            std::wstring& outText,
                            std::wstring& outErr,
                            const std::atomic<bool>* cancelFlag = nullptr,
-                           int timeoutMs = 30000) {
+                           int timeoutMs = 60000) {
         outText.clear();
         outErr.clear();
 
@@ -582,25 +583,33 @@ namespace TexifyOcr {
         sa.bInheritHandle = TRUE;
 
         HANDLE hOutRead = nullptr, hOutWrite = nullptr;
+        HANDLE hErrRead = nullptr, hErrWrite = nullptr;
         if (!CreatePipe(&hOutRead, &hOutWrite, &sa, 0)) {
-            outErr = L"Failed to create OCR pipe";
+            outErr = L"Failed to create OCR stdout pipe";
+            return false;
+        }
+        if (!CreatePipe(&hErrRead, &hErrWrite, &sa, 0)) {
+            CloseHandle(hOutRead);
+            CloseHandle(hOutWrite);
+            outErr = L"Failed to create OCR stderr pipe";
             return false;
         }
         SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(hErrRead, HANDLE_FLAG_INHERIT, 0);
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         si.hStdOutput = hOutWrite;
-        si.hStdError  = hOutWrite;
+        si.hStdError  = hErrWrite;
         si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
 
         PROCESS_INFORMATION pi{};
         std::wstring helperExe = getHelperExePath().wstring();
         std::wstring modelDir  = getModelDir().wstring();
         std::wstring cmdLine = quoteWin32Arg(helperExe) + L" --model-dir " + quoteWin32Arg(modelDir) +
-                               L" --image " + quoteWin32Arg(imagePath) + L" --max-tokens 256";
+                               L" --image " + quoteWin32Arg(imagePath) + L" --max-tokens 384";
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
 
@@ -610,29 +619,38 @@ namespace TexifyOcr {
             nullptr, AppConfig::getExeDir().c_str(), &si, &pi
         );
         CloseHandle(hOutWrite);
+        CloseHandle(hErrWrite);
 
         if (!created) {
             CloseHandle(hOutRead);
+            CloseHandle(hErrRead);
             outErr = L"Failed to start qp_texify_ocr.exe (err " + std::to_wstring(GetLastError()) + L")";
             return false;
         }
 
-        std::string rawOut;
+        std::string rawOut, rawErr;
         char buf[4096];
-        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(5000, timeoutMs));
+        auto drainPipe = [&](HANDLE hPipe, std::string& dst, size_t cap) -> bool {
+            bool readAny = false;
+            DWORD avail = 0;
+            while (PeekNamedPipe(hPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
+                DWORD got = 0;
+                if (!ReadFile(hPipe, buf, toRead, &got, nullptr) || got == 0) break;
+                if (dst.size() < cap) dst.append(buf, got);
+                readAny = true;
+            }
+            return readAny;
+        };
+
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(10000, timeoutMs));
         bool timedOut = false;
         bool cancelled = false;
 
         while (true) {
-            DWORD avail = 0;
-            if (PeekNamedPipe(hOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-                DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
-                DWORD got = 0;
-                if (ReadFile(hOutRead, buf, toRead, &got, nullptr) && got > 0) {
-                    if (rawOut.size() < 262144u) rawOut.append(buf, got);
-                }
-                continue;
-            }
+            bool gotOut = drainPipe(hOutRead, rawOut, 262144u);
+            bool gotErr = drainPipe(hErrRead, rawErr, 32768u);
+            if (gotOut || gotErr) continue;
 
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
                 cancelled = true;
@@ -645,14 +663,10 @@ namespace TexifyOcr {
                 break;
             }
 
-            DWORD waitRes = WaitForSingleObject(pi.hProcess, 25);
+            DWORD waitRes = WaitForSingleObject(pi.hProcess, 15);
             if (waitRes == WAIT_OBJECT_0) {
-                while (PeekNamedPipe(hOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-                    DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
-                    DWORD got = 0;
-                    if (!ReadFile(hOutRead, buf, toRead, &got, nullptr) || got == 0) break;
-                    if (rawOut.size() < 262144u) rawOut.append(buf, got);
-                }
+                drainPipe(hOutRead, rawOut, 262144u);
+                drainPipe(hErrRead, rawErr, 32768u);
                 break;
             }
         }
@@ -662,23 +676,28 @@ namespace TexifyOcr {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         CloseHandle(hOutRead);
+        CloseHandle(hErrRead);
 
         if (cancelled) {
             outErr = L"Cancelled";
             return false;
         }
         if (timedOut) {
-            outErr = L"Texify OCR timed out";
+            outErr = L"OCR timed out";
             return false;
         }
         if (exitCode != 0) {
-            std::wstring msg = AppConfig::trim(AppConfig::fromUtf8(rawOut));
-            outErr = msg.empty() ? (L"Texify OCR exited with code " + std::to_wstring(exitCode)) : msg;
+            std::wstring msg = AppConfig::trim(AppConfig::fromUtf8(rawErr.empty() ? rawOut : rawErr));
+            outErr = msg.empty() ? (L"OCR exited with code " + std::to_wstring(exitCode)) : msg;
             return false;
         }
 
         outText = AppConfig::trim(AppConfig::fromUtf8(rawOut));
-        return !outText.empty();
+        if (outText.empty()) {
+            outErr = L"No text detected in image";
+            return false;
+        }
+        return true;
     }
 
     inline bool runOcrBatchSync(const std::vector<std::wstring>& imagePaths,

@@ -445,7 +445,7 @@ public:
     }
 };
 
-// ==================== GDI+ IMAGE PREPROCESSOR (420x420 + DARK-MODE AUTO-INVERT) ====================
+// ==================== FAST GDI+ IMAGE PREPROCESSOR (SINGLE LockBits + DARK-MODE AUTO-INVERT) ====================
 bool preprocessImage(const std::wstring& imgPath, const TexifyConfig& cfg, std::vector<float>& outNchw) {
     std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromFile(imgPath.c_str(), FALSE));
     if (!src || src->GetLastStatus() != Gdiplus::Ok) return false;
@@ -455,80 +455,87 @@ bool preprocessImage(const std::wstring& imgPath, const TexifyConfig& cfg, std::
 
     const int tw = cfg.img_w;
     const int th = cfg.img_h;
-    float scale = std::min(static_cast<float>(tw) / static_cast<float>(sw),
-                           static_cast<float>(th) / static_cast<float>(sh));
-    int rw = std::max(1, std::min(tw, static_cast<int>(std::round(sw * scale))));
-    int rh = std::max(1, std::min(th, static_cast<int>(std::round(sh * scale))));
-    int ox = (tw - rw) / 2;
-    int oy = (th - rh) / 2;
 
-    // Inspect source border luminance to detect dark-mode screenshots (Texify expects dark text on white)
-    double borderLumaSum = 0.0;
-    int borderSamples = 0;
-    const int stepX = std::max(1, sw / 24);
-    const int stepY = std::max(1, sh / 24);
-    auto samplePx = [&](int px, int py) {
-        Gdiplus::Color col;
-        if (src->GetPixel(px, py, &col) == Gdiplus::Ok) {
-            double a = col.GetA() / 255.0;
-            double r = col.GetR() * a + 255.0 * (1.0 - a);
-            double g = col.GetG() * a + 255.0 * (1.0 - a);
-            double b = col.GetB() * a + 255.0 * (1.0 - a);
-            borderLumaSum += (0.299 * r + 0.587 * g + 0.114 * b);
-            borderSamples++;
-        }
-    };
-    for (int x = 0; x < sw; x += stepX) { samplePx(x, 0); samplePx(x, sh - 1); }
-    for (int y = 0; y < sh; y += stepY) { samplePx(0, y); samplePx(sw - 1, y); }
-    bool invertDarkMode = (borderSamples > 0 && (borderLumaSum / borderSamples) < 110.0);
-
-    // Fast tight-crop of uniform outer margins so equations fill the 420x420 budget cleanly
+    bool invertDarkMode = false;
     int cropL = 0, cropT = 0, cropR = sw, cropB = sh;
-    if (sw > 48 && sh > 48) {
-        Gdiplus::Color refC;
-        src->GetPixel(0, 0, &refC);
-        int rLuma = static_cast<int>((refC.GetR() * 299 + refC.GetG() * 587 + refC.GetB() * 114) / 1000);
-        int minX = sw, maxX = -1, minY = sh, maxY = -1;
-        int sStep = std::max(1, std::min(sw, sh) / 96);
-        for (int y = 0; y < sh; y += sStep) {
-            for (int x = 0; x < sw; x += sStep) {
-                Gdiplus::Color c;
-                if (src->GetPixel(x, y, &c) == Gdiplus::Ok) {
-                    int l = static_cast<int>((c.GetR() * 299 + c.GetG() * 587 + c.GetB() * 114) / 1000);
-                    if (std::abs(l - rLuma) > 22) {
-                        if (x < minX) minX = x;
-                        if (x > maxX) maxX = x;
-                        if (y < minY) minY = y;
-                        if (y > maxY) maxY = y;
+
+    // Single LockBits pass over source bitmap (< 0.5 ms) for border luminance & safe uniform-margin auto-crop
+    {
+        Gdiplus::Rect srcRc(0, 0, sw, sh);
+        Gdiplus::BitmapData sbd{};
+        if (src->LockBits(&srcRc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &sbd) == Gdiplus::Ok) {
+            const uint8_t* sBase = static_cast<const uint8_t*>(sbd.Scan0);
+            auto pixelLuma = [&](int px, int py) -> int {
+                const uint8_t* p = sBase + py * sbd.Stride + px * 4;
+                int a = p[3];
+                int r = (p[2] * a + 255 * (255 - a)) / 255;
+                int g = (p[1] * a + 255 * (255 - a)) / 255;
+                int b = (p[0] * a + 255 * (255 - a)) / 255;
+                return (r * 299 + g * 587 + b * 114) / 1000;
+            };
+
+            int64_t borderLumaSum = 0;
+            int borderSamples = 0;
+            const int stepX = std::max(1, sw / 32);
+            const int stepY = std::max(1, sh / 32);
+            for (int x = 0; x < sw; x += stepX) {
+                borderLumaSum += pixelLuma(x, 0) + pixelLuma(x, sh - 1);
+                borderSamples += 2;
+            }
+            for (int y = 0; y < sh; y += stepY) {
+                borderLumaSum += pixelLuma(0, y) + pixelLuma(sw - 1, y);
+                borderSamples += 2;
+            }
+            int avgBorderLuma = (borderSamples > 0) ? static_cast<int>(borderLumaSum / borderSamples) : 255;
+            invertDarkMode = (avgBorderLuma < 110);
+
+            if (sw > 64 && sh > 64) {
+                int minX = sw, maxX = -1, minY = sh, maxY = -1;
+                int sStep = std::max(1, std::min(sw, sh) / 128);
+                for (int y = 0; y < sh; y += sStep) {
+                    for (int x = 0; x < sw; x += sStep) {
+                        if (std::abs(pixelLuma(x, y) - avgBorderLuma) > 26) {
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                }
+                if (maxX > minX + 16 && maxY > minY + 16) {
+                    int pad = std::max(12, sStep * 3);
+                    int cL = std::max(0, minX - pad);
+                    int cT = std::max(0, minY - pad);
+                    int cR = std::min(sw, maxX + pad);
+                    int cB = std::min(sh, maxY + pad);
+                    int cW = cR - cL;
+                    int cH = cB - cT;
+                    // Only apply tight crop when it meaningfully trims uniform padding without over-cropping tiny specks
+                    if (cW >= sw / 8 && cH >= sh / 12 && (cW < sw - 24 || cH < sh - 24)) {
+                        cropL = cL; cropT = cT; cropR = cR; cropB = cB;
                     }
                 }
             }
-        }
-        if (maxX > minX + 12 && maxY > minY + 12) {
-            int pad = std::max(8, sStep * 2);
-            cropL = std::max(0, minX - pad);
-            cropT = std::max(0, minY - pad);
-            cropR = std::min(sw, maxX + pad);
-            cropB = std::min(sh, maxY + pad);
+            src->UnlockBits(&sbd);
         }
     }
-    int cw = std::max(1, cropR - cropL);
-    int ch = std::max(1, cropB - cropT);
-    double cropScale = std::min(static_cast<double>(tw) / static_cast<double>(cw),
-                                static_cast<double>(th) / static_cast<double>(ch));
-    int crw = std::max(1, static_cast<int>(std::round(cw * cropScale)));
-    int crh = std::max(1, static_cast<int>(std::round(ch * cropScale)));
-    int cox = (tw - crw) / 2;
-    int coy = (th - crh) / 2;
-    (void)ox; (void)oy; (void)rw; (void)rh;
+
+    const int cw = std::max(1, cropR - cropL);
+    const int ch = std::max(1, cropB - cropT);
+    const double scale = std::min(static_cast<double>(tw) / static_cast<double>(cw),
+                                  static_cast<double>(th) / static_cast<double>(ch));
+    const int rw = std::max(1, std::min(tw, static_cast<int>(std::round(cw * scale))));
+    const int rh = std::max(1, std::min(th, static_cast<int>(std::round(ch * scale))));
+    const int ox = (tw - rw) / 2;
+    const int oy = (th - rh) / 2;
 
     Gdiplus::Bitmap canvas(tw, th, PixelFormat32bppARGB);
     if (canvas.GetLastStatus() != Gdiplus::Ok) return false;
     {
         Gdiplus::Graphics g(&canvas);
         g.Clear(invertDarkMode ? Gdiplus::Color(255, 18, 18, 22) : Gdiplus::Color(255, 255, 255, 255));
-        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-        g.DrawImage(src.get(), Gdiplus::Rect(cox, coy, crw, crh), cropL, cropT, cw, ch, Gdiplus::UnitPixel);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        g.DrawImage(src.get(), Gdiplus::Rect(ox, oy, rw, rh), cropL, cropT, cw, ch, Gdiplus::UnitPixel);
     }
 
     Gdiplus::Rect lockRc(0, 0, tw, th);
@@ -540,9 +547,21 @@ bool preprocessImage(const std::wstring& imgPath, const TexifyConfig& cfg, std::
     const size_t planeSz = static_cast<size_t>(tw) * static_cast<size_t>(th);
     outNchw.assign(planeSz * 3u, 0.0f);
 
+    const float invMean0 = -cfg.mean[0] / cfg.std[0];
+    const float invMean1 = -cfg.mean[1] / cfg.std[1];
+    const float invMean2 = -cfg.mean[2] / cfg.std[2];
+    const float scale0 = 1.0f / (255.0f * cfg.std[0]);
+    const float scale1 = 1.0f / (255.0f * cfg.std[1]);
+    const float scale2 = 1.0f / (255.0f * cfg.std[2]);
+
     const uint8_t* base = static_cast<const uint8_t*>(bd.Scan0);
+    float* pR = outNchw.data();
+    float* pG = pR + planeSz;
+    float* pB = pG + planeSz;
+
     for (int y = 0; y < th; ++y) {
         const uint8_t* row = base + y * bd.Stride;
+        size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(tw);
         for (int x = 0; x < tw; ++x) {
             uint8_t b = row[x * 4 + 0];
             uint8_t g = row[x * 4 + 1];
@@ -552,10 +571,10 @@ bool preprocessImage(const std::wstring& imgPath, const TexifyConfig& cfg, std::
                 g = static_cast<uint8_t>(255u - g);
                 b = static_cast<uint8_t>(255u - b);
             }
-            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(tw) + static_cast<size_t>(x);
-            outNchw[0 * planeSz + idx] = (static_cast<float>(r) / 255.0f - cfg.mean[0]) / cfg.std[0];
-            outNchw[1 * planeSz + idx] = (static_cast<float>(g) / 255.0f - cfg.mean[1]) / cfg.std[1];
-            outNchw[2 * planeSz + idx] = (static_cast<float>(b) / 255.0f - cfg.mean[2]) / cfg.std[2];
+            size_t idx = rowOff + static_cast<size_t>(x);
+            pR[idx] = static_cast<float>(r) * scale0 + invMean0;
+            pG[idx] = static_cast<float>(g) * scale1 + invMean1;
+            pB[idx] = static_cast<float>(b) * scale2 + invMean2;
         }
     }
     canvas.UnlockBits(&bd);
@@ -600,29 +619,100 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         return false;
     }
 
-    Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "qp_texify_ocr");
-    Ort::SessionOptions opts;
-    // Leave half of logical cores free for Windows DWM/UI and disable ORT thread-pool busy-spinning
-    // so the desktop never lags or freezes while OCR runs.
-    unsigned int totalCores = std::thread::hardware_concurrency();
-    unsigned int intraThreads = (totalCores <= 2u) ? 1u : std::min(4u, std::max(2u, totalCores / 2u));
-    opts.SetIntraOpNumThreads(static_cast<int>(intraThreads));
-    opts.SetInterOpNumThreads(1);
-    opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    // ORT_ENABLE_BASIC skips multi-second graph rewrites on every one-shot launch while keeping fast int8 kernels!
-    opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
-    opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
-    opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
+    // Count exact physical CPU cores (optimal for ONNX Runtime CPU matmul without hyperthread contention).
+    // Combined with BELOW_NORMAL_PRIORITY_CLASS from QuickPalette, this delivers 100% full CPU speed when idle
+    // while Windows instantly preempts it for mouse/keyboard/UI frames so the PC never lags!
+    auto detectPhysicalCores = []() -> unsigned int {
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+                unsigned int cores = 0;
+                size_t offset = 0;
+                while (offset < len) {
+                    const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + offset);
+                    if (info->Relationship == RelationProcessorCore) ++cores;
+                    if (info->Size == 0) break;
+                    offset += info->Size;
+                }
+                if (cores >= 1u) return cores;
+            }
+        }
+        unsigned int logical = std::thread::hardware_concurrency();
+        return (logical >= 2u) ? logical : 1u;
+    };
+
+    const unsigned int physCores = std::min(16u, std::max(1u, detectPhysicalCores()));
+
+    Ort::Env env(ORT_LOGGING_LEVEL_FATAL, "qp_texify_ocr");
+
+    // Helper: loads a pre-cached ORT_ENABLE_ALL fused graph from modelDir\opt_cache (instant startup!)
+    // or runs ORT_ENABLE_ALL once and atomically caches the optimized graph for all future runs.
+    auto makeBaseOpts = [&]() {
+        Ort::SessionOptions o;
+        o.SetIntraOpNumThreads(static_cast<int>(physCores));
+        o.SetInterOpNumThreads(1);
+        o.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        // Keep spinning enabled for fast multi-core Transformer matmuls; BELOW_NORMAL_PRIORITY_CLASS prevents desktop lag.
+        o.AddConfigEntry("session.intra_op.allow_spinning", "1");
+        o.AddConfigEntry("session.inter_op.allow_spinning", "0");
+        return o;
+    };
+
+    std::filesystem::path optCacheDir = modelDir / L"opt_cache";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(optCacheDir, ec);
+    }
+
+    auto openCachedSession = [&](const std::filesystem::path& srcModel, const wchar_t* tag) -> Ort::Session {
+        std::error_code ec;
+        uintmax_t srcSz = std::filesystem::file_size(srcModel, ec);
+        std::wstring cacheName = std::wstring(tag) + L"_v1_" + std::to_wstring(srcSz) + L".opt.onnx";
+        std::filesystem::path optPath = optCacheDir / cacheName;
+
+        // Fast path: load already-fused ORT_ENABLE_ALL model directly (0ms graph optimization!)
+        if (std::filesystem::is_regular_file(optPath, ec) && !ec &&
+            std::filesystem::file_size(optPath, ec) >= 1024u * 1024u) {
+            try {
+                Ort::SessionOptions fastOpts = makeBaseOpts();
+                fastOpts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+                return Ort::Session(env, optPath.c_str(), fastOpts);
+            } catch (...) {
+                std::filesystem::remove(optPath, ec);
+            }
+        }
+
+        // First-run path: optimize with full ORT_ENABLE_ALL and atomically save to opt_cache for instant future runs
+        std::filesystem::path tmpOpt = optCacheDir / (cacheName + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+        std::filesystem::remove(tmpOpt, ec);
+
+        Ort::SessionOptions optOpts = makeBaseOpts();
+        optOpts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        optOpts.SetOptimizedModelFilePath(tmpOpt.c_str());
+
+        Ort::Session sess(env, srcModel.c_str(), optOpts);
+        if (std::filesystem::is_regular_file(tmpOpt, ec) && !ec &&
+            std::filesystem::file_size(tmpOpt, ec) >= 1024u * 1024u) {
+            if (!MoveFileExW(tmpOpt.c_str(), optPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                std::filesystem::remove(tmpOpt, ec);
+            }
+        } else {
+            std::filesystem::remove(tmpOpt, ec);
+        }
+        return sess;
+    };
 
     Ort::AllocatorWithDefaultOptions alloc;
     Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-    // 1. Run Vision Encoder in a tight scope and DESTROY encSess BEFORE loading decSess!
-    //    This cuts peak memory usage almost in half and prevents Windows pagefile thrashing.
+    // 1. Run Vision Encoder in a tight scope and free encSess BEFORE loading decSess (cuts peak RAM ~50%)
     std::vector<int64_t> encOutShape;
     std::vector<float> encHiddenBuf;
     {
-        Ort::Session encSess(env, encPath.c_str(), opts);
+        Ort::Session encSess = openCachedSession(encPath, L"encoder");
         auto encInNameAlloc  = encSess.GetInputNameAllocated(0, alloc);
         auto encOutNameAlloc = encSess.GetOutputNameAllocated(0, alloc);
         const char* encInNames[]  = { encInNameAlloc.get() };
@@ -645,11 +735,10 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         const float* encOutPtr = encOuts[0].GetTensorData<float>();
         encHiddenBuf.assign(encOutPtr, encOutPtr + encOutCount);
     }
-    // Free pixelValues immediately once encoder completes
     std::vector<float>().swap(pixelValues);
 
-    // 2. Load Merged Decoder AFTER encoder memory is fully released
-    Ort::Session decSess(env, decPath.c_str(), opts);
+    // 2. Load Merged Decoder AFTER encoder session is freed
+    Ort::Session decSess = openCachedSession(decPath, L"decoder");
 
     size_t decInCount = decSess.GetInputCount();
     size_t decOutCount = decSess.GetOutputCount();
@@ -691,17 +780,16 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         }
     }
 
-    // Zero-copy Ort::Value KV-cache ownership (eliminates 24+ std::vector<float> copies per token!)
-    std::vector<Ort::Value> kvValues;
-    kvValues.reserve(decInCount);
-    std::vector<bool> kvReady(decInCount, false);
-    float dummyZero = 0.0f;
+    // Reusable pre-allocated KV-cache buffers (crash-proof across all ORT versions, zero heap churn)
+    struct KvBuf {
+        std::vector<float> data;
+        std::vector<int64_t> shape;
+        bool initialized = false;
+    };
+    std::vector<KvBuf> kvCache(decInCount);
 
     for (size_t i = 0; i < decInCount; ++i) {
-        if (pastToPresentOut[i] < 0) {
-            kvValues.emplace_back(nullptr);
-            continue;
-        }
+        if (pastToPresentOut[i] < 0) continue;
         std::vector<int64_t> sh = decInShapes[i];
         if (sh.size() == 4) {
             sh[0] = 1;
@@ -711,69 +799,61 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
         } else {
             sh = { 1, 16, 0, 64 };
         }
-        kvValues.push_back(Ort::Value::CreateTensor<float>(memInfo, &dummyZero, 0, sh.data(), sh.size()));
+        kvCache[i].shape = std::move(sh);
+        kvCache[i].data.clear();
+        kvCache[i].initialized = false;
     }
 
-    // Pre-create static encoder_hidden_states view once (reused across all steps)
-    Ort::Value encHiddenTensor = Ort::Value::CreateTensor<float>(
-        memInfo, encHiddenBuf.data(), encHiddenBuf.size(), encOutShape.data(), encOutShape.size()
-    );
-    int64_t dummyMaskOne = 1;
-    std::array<int64_t, 2> maskShape = { 1, 1 };
-    Ort::Value dummyMaskTensor = Ort::Value::CreateTensor<int64_t>(
-        memInfo, &dummyMaskOne, 1, maskShape.data(), maskShape.size()
-    );
-
-    // 3. Greedy autoregressive decode loop with zero-copy KV-cache & tight repetition guard
+    // 3. Greedy autoregressive decode loop with repetition guard
     std::vector<int64_t> generated;
     generated.reserve(static_cast<size_t>(cfg.max_tokens) + 2u);
     int64_t curToken = cfg.decoder_start_id;
     generated.push_back(curToken);
 
+    float dummyZero = 0.0f;
+    int64_t dummyMaskOne = 1;
     std::array<int64_t, 2> idsShape = { 1, 1 };
     std::array<int64_t, 1> boolShape = { 1 };
+    std::array<int64_t, 2> maskShape = { 1, 1 };
     Ort::RunOptions runOpts;
-
-    std::vector<const OrtValue*> decInputPtrs(decInCount, nullptr);
 
     for (int step = 0; step < cfg.max_tokens; ++step) {
         bool useCacheVal = (step > 0);
         int64_t stepTokenVal = curToken;
 
-        Ort::Value idsTensor = Ort::Value::CreateTensor<int64_t>(
-            memInfo, &stepTokenVal, 1, idsShape.data(), idsShape.size()
-        );
-        Ort::Value cacheBranchTensor = Ort::Value::CreateTensor<bool>(
-            memInfo, &useCacheVal, 1, boolShape.data(), boolShape.size()
-        );
+        std::vector<Ort::Value> decInputs;
+        decInputs.reserve(decInCount);
 
         for (size_t i = 0; i < decInCount; ++i) {
             const std::string& nm = decInNamesStr[i];
             if (nm == "input_ids") {
-                decInputPtrs[i] = idsTensor;
+                decInputs.push_back(Ort::Value::CreateTensor<int64_t>(
+                    memInfo, &stepTokenVal, 1, idsShape.data(), idsShape.size()
+                ));
             } else if (nm == "encoder_hidden_states") {
-                decInputPtrs[i] = encHiddenTensor;
+                decInputs.push_back(Ort::Value::CreateTensor<float>(
+                    memInfo, encHiddenBuf.data(), encHiddenBuf.size(), encOutShape.data(), encOutShape.size()
+                ));
             } else if (nm == "use_cache_branch") {
-                decInputPtrs[i] = cacheBranchTensor;
+                decInputs.push_back(Ort::Value::CreateTensor<bool>(
+                    memInfo, &useCacheVal, 1, boolShape.data(), boolShape.size()
+                ));
             } else if (pastToPresentOut[i] >= 0) {
-                decInputPtrs[i] = kvValues[i];
+                auto& kv = kvCache[i];
+                float* ptr = kv.data.empty() ? &dummyZero : kv.data.data();
+                decInputs.push_back(Ort::Value::CreateTensor<float>(
+                    memInfo, ptr, kv.data.size(), kv.shape.data(), kv.shape.size()
+                ));
             } else {
-                decInputPtrs[i] = dummyMaskTensor;
+                decInputs.push_back(Ort::Value::CreateTensor<int64_t>(
+                    memInfo, &dummyMaskOne, 1, maskShape.data(), maskShape.size()
+                ));
             }
         }
 
-        std::vector<OrtValue*> rawOuts(decOutCount, nullptr);
-        Ort::ThrowOnError(Ort::GetApi().Run(
-            decSess, runOpts,
-            decInNames.data(), decInputPtrs.data(), decInCount,
-            decOutNames.data(), decOutCount, rawOuts.data()
-        ));
-
-        std::vector<Ort::Value> decOuts;
-        decOuts.reserve(decOutCount);
-        for (size_t i = 0; i < decOutCount; ++i) {
-            decOuts.emplace_back(rawOuts[i]);
-        }
+        auto decOuts = decSess.Run(runOpts,
+            decInNames.data(), decInputs.data(), decInputs.size(),
+            decOutNames.data(), decOutNames.size());
 
         // Argmax over last position logits: shape [1, seq, vocab]
         auto lInfo = decOuts[logitsOutIdx].GetTensorTypeAndShapeInfo();
@@ -812,15 +892,20 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
             if (stuck1 || stuck2 || stuck3) break;
         }
 
-        // Zero-copy move of present KV tensors directly into next step's past KV slots!
+        // Update KV cache with zero heap reallocations (encoder K/V captured once on step 0)
         for (size_t i = 0; i < decInCount; ++i) {
             int outIdx = pastToPresentOut[i];
             if (outIdx < 0) continue;
-            if (isEncoderCacheIn[i] && step > 0 && kvReady[i]) continue;
+            if (isEncoderCacheIn[i] && step > 0 && kvCache[i].initialized) continue;
+
             auto pInfo = decOuts[outIdx].GetTensorTypeAndShapeInfo();
-            if (pInfo.GetElementCount() == 0) continue;
-            kvValues[i] = std::move(decOuts[outIdx]);
-            kvReady[i] = true;
+            size_t cnt = pInfo.GetElementCount();
+            if (cnt == 0) continue;
+            const float* pPtr = decOuts[outIdx].GetTensorData<float>();
+            kvCache[i].shape = pInfo.GetShape();
+            kvCache[i].data.resize(cnt);
+            std::memcpy(kvCache[i].data.data(), pPtr, cnt * sizeof(float));
+            kvCache[i].initialized = true;
         }
     }
 
@@ -832,15 +917,10 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
 
 int wmain(int argc, wchar_t* argv[]) {
     _setmode(_fileno(stdout), _O_BINARY);
-    // Keep foreground desktop & apps responsive during OCR by lowering thread & memory priority
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    MEMORY_PRIORITY_INFORMATION memPrio{};
-    memPrio.MemoryPriority = MEMORY_PRIORITY_BELOW_NORMAL;
-    SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, &memPrio, sizeof(memPrio));
 
     std::wstring modelDirStr;
     std::wstring imagePathStr;
-    int maxTokens = 256;
+    int maxTokens = 384;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];

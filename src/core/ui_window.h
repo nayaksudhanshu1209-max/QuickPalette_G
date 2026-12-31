@@ -52,6 +52,7 @@ public:
     static constexpr int PREVIEW_HDR_H = 30;
     static constexpr int VARIANT_BAR_H = 30;
     static constexpr wchar_t kVarSep = 0x19;
+    static constexpr wchar_t kSkipOcrMark = 0x1A;
     static constexpr wchar_t kVarBarMark = 0x1B;
     static constexpr int MAX_AI_IMAGES = 3; // Max attached images per NVIDIA NIM vision turn
     static constexpr int AI_INPUT_VISIBLE_LINES = 2;
@@ -176,6 +177,7 @@ public:
     std::vector<RECT> attach_close_rcs_;
     RECT attach_add_rc_{};
     float ocr_spinner_angle_ = 0.0f;
+    bool pending_send_after_ocr_ = false;
 
     // Full Markdown + LaTeX preview overlay (clicking an extracted-text chip OR Ctrl+P / eye icon for live Query Preview)
     bool ocr_preview_open_ = false;
@@ -1033,6 +1035,10 @@ public:
                 std::wstring mergedText = buildMergedQueryText(input_text);
                 queryPayload.clear();
                 if (!pendingImgs.empty()) {
+                    if (!hasProcessingAttachment()) {
+                        // Already attempted OCR on upload (or OCR disabled) -> never run Texify a second time on Enter!
+                        queryPayload.push_back(kSkipOcrMark);
+                    }
                     queryPayload.push_back(QpMarkdown::kImgMark);
                     for (size_t i = 0; i < pendingImgs.size(); ++i) {
                         if (i > 0) queryPayload.push_back(QpMarkdown::kFieldMark);
@@ -1366,6 +1372,7 @@ public:
     }
 
     void clearAttachments(bool cancelInFlight = true) {
+        pending_send_after_ocr_ = false;
         for (auto& it : attachments_) {
             if (cancelInFlight && it.cancel_flag) {
                 it.cancel_flag->store(true, std::memory_order_relaxed);
@@ -1380,6 +1387,7 @@ public:
 
     void removeAttachmentAt(size_t idx) {
         if (idx >= attachments_.size()) return;
+        pending_send_after_ocr_ = false;
         uint64_t remId = attachments_[idx].id;
         if (attachments_[idx].cancel_flag) {
             attachments_[idx].cancel_flag->store(true, std::memory_order_relaxed);
@@ -1389,6 +1397,61 @@ public:
         if (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == remId) {
             closeOcrPreview();
         }
+    }
+
+    bool hasFailedAttachment() const {
+        for (const auto& it : attachments_) {
+            if (it.state == AttachedItem::State::Failed) return true;
+        }
+        return false;
+    }
+
+    void startOcrWorkerForAttachment(uint64_t itemId, const std::wstring& path,
+                                     const std::shared_ptr<std::atomic<bool>>& cancel) {
+        auto alive = win_alive_;
+        HWND targetHwnd = hwnd;
+        {
+            std::lock_guard<std::mutex> wlk(bg_worker_mtx_);
+            ++active_bg_workers_;
+        }
+        std::thread([this, itemId, path, cancel, alive, targetHwnd]() {
+            struct BgDone {
+                PaletteWindow* w;
+                ~BgDone() {
+                    std::lock_guard<std::mutex> lk(w->bg_worker_mtx_);
+                    if (w->active_bg_workers_ > 0) --w->active_bg_workers_;
+                    if (w->active_bg_workers_ == 0) w->bg_worker_cv_.notify_all();
+                }
+            } doneGuard{ this };
+            std::wstring ocrText, ocrErr;
+            bool ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
+            if (cancel && cancel->load(std::memory_order_relaxed)) return;
+            if (!alive || !alive->load(std::memory_order_relaxed)) return;
+            {
+                std::lock_guard<std::mutex> lock(ocr_done_mtx_);
+                ocr_done_queue_.push_back({ itemId, ok && !ocrText.empty(), std::move(ocrText), std::move(ocrErr) });
+            }
+            if (targetHwnd && IsWindow(targetHwnd)) {
+                PostMessageW(targetHwnd, WM_TEXIFY_OCR_DONE, 0, 0);
+            }
+        }).detach();
+    }
+
+    void retryAttachmentOcr(size_t idx) {
+        if (idx >= attachments_.size()) return;
+        auto& it = attachments_[idx];
+        if (it.state != AttachedItem::State::Failed || it.image_path.empty()) return;
+        if (!config || !config->ai_use_texify_ocr || !TexifyOcr::isReady()) return;
+        it.state = AttachedItem::State::Processing;
+        it.error_msg.clear();
+        it.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        uint64_t itemId = it.id;
+        std::wstring path = it.image_path;
+        auto cancel = it.cancel_flag;
+        ensureAnimTimer();
+        recalcTargetHeight();
+        updateQuery();
+        startOcrWorkerForAttachment(itemId, path, cancel);
     }
 
     void enqueueImageAttachment(const std::wstring& path, bool isTempFile) {
@@ -1406,40 +1469,13 @@ public:
             item.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             uint64_t itemId = item.id;
             auto cancel = item.cancel_flag;
-            auto alive = win_alive_;
-            HWND targetHwnd = hwnd;
-
             attachments_.push_back(std::move(item));
             ensureAnimTimer();
             recalcTargetHeight();
             updateQuery();
 
             // Start Texify OCR immediately on upload -> one-shot helper exits right after -> 0 MB idle RAM!
-            {
-                std::lock_guard<std::mutex> wlk(bg_worker_mtx_);
-                ++active_bg_workers_;
-            }
-            std::thread([this, itemId, path, cancel, alive, targetHwnd]() {
-                struct BgDone {
-                    PaletteWindow* w;
-                    ~BgDone() {
-                        std::lock_guard<std::mutex> lk(w->bg_worker_mtx_);
-                        if (w->active_bg_workers_ > 0) --w->active_bg_workers_;
-                        if (w->active_bg_workers_ == 0) w->bg_worker_cv_.notify_all();
-                    }
-                } doneGuard{ this };
-                std::wstring ocrText, ocrErr;
-                bool ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
-                if (cancel && cancel->load(std::memory_order_relaxed)) return;
-                if (!alive || !alive->load(std::memory_order_relaxed)) return;
-                {
-                    std::lock_guard<std::mutex> lock(ocr_done_mtx_);
-                    ocr_done_queue_.push_back({ itemId, ok && !ocrText.empty(), std::move(ocrText), std::move(ocrErr) });
-                }
-                if (targetHwnd && IsWindow(targetHwnd)) {
-                    PostMessageW(targetHwnd, WM_TEXIFY_OCR_DONE, 0, 0);
-                }
-            }).detach();
+            startOcrWorkerForAttachment(itemId, path, cancel);
         } else {
             item.state = AttachedItem::State::RawImage;
             attachments_.push_back(std::move(item));
@@ -1483,6 +1519,12 @@ public:
             }
             recalcTargetHeight();
             if (is_visible) updateQuery();
+            if (pending_send_after_ocr_ && !hasProcessingAttachment()) {
+                pending_send_after_ocr_ = false;
+                if (is_visible && !attachments_.empty()) {
+                    executeSelected();
+                }
+            }
         }
     }
 
@@ -3098,6 +3140,12 @@ private:
             if (isAiGenerating()) return;
             std::wstring trimmed = AppConfig::trim(input_text);
             if (!trimmed.empty() || !attachments_.empty()) {
+                // If upload OCR is already running, let it finish and auto-submit instead of killing & restarting from 0%!
+                if (hasProcessingAttachment()) {
+                    pending_send_after_ocr_ = true;
+                    presentLayered();
+                    return;
+                }
                 if (!results.empty() && results[0].on_execute) {
                     auto fn = results[0].on_execute;
                     ai_history_open_ = false;
@@ -3129,6 +3177,11 @@ private:
         }
 
         if (isWebBangChip() && !attachments_.empty()) {
+            if (hasProcessingAttachment()) {
+                pending_send_after_ocr_ = true;
+                presentLayered();
+                return;
+            }
             if (const BangDef* b = config->findBangByTrigger(active_chip->trigger)) {
                 std::wstring urlTmpl = b->url_template;
                 std::wstring mergedQ = AppConfig::trim(buildMergedQueryText(input_text));
@@ -3142,7 +3195,7 @@ private:
                         tempImgsToClean.push_back(it.image_path);
                     }
                 }
-                bool runOcr = !pendingImgs.empty() && config->ai_use_texify_ocr && TexifyOcr::isReady();
+                bool runOcr = false; // OCR already ran on upload; never run a duplicate pass on Enter!
                 HWND mainHwnd = hwnd;
 
                 attachments_.clear();
@@ -4125,7 +4178,9 @@ private:
                 int wideCount = 0;
                 int thumbCount = 0;
                 for (const auto& it : attachments_) {
-                    if (it.state == AttachedItem::State::Processing || it.state == AttachedItem::State::ExtractedText) wideCount++;
+                    if (it.state == AttachedItem::State::Processing ||
+                        it.state == AttachedItem::State::ExtractedText ||
+                        it.state == AttachedItem::State::Failed) wideCount++;
                     else thumbCount++;
                 }
                 float wideW = 164.0f;
@@ -4139,7 +4194,7 @@ private:
 
                 for (size_t i = 0; i < attachments_.size() && i < (size_t)MAX_AI_IMAGES; ++i) {
                     const auto& it = attachments_[i];
-                    float itemW = (it.state == AttachedItem::State::Processing || it.state == AttachedItem::State::ExtractedText) ? wideW : kThumb;
+                    float itemW = (it.state == AttachedItem::State::Processing || it.state == AttachedItem::State::ExtractedText || it.state == AttachedItem::State::Failed) ? wideW : kThumb;
                     RECT itemRc{ (LONG)ax, (LONG)ay, (LONG)(ax + itemW), (LONG)(ay + kThumb) };
                     attach_item_rcs_.push_back(itemRc);
 
@@ -4174,14 +4229,20 @@ private:
                         arcP.SetEndCap(Gdiplus::LineCapRound);
                         g.DrawEllipse(&trackP, ax + 11.0f, ay + 12.0f, 18.0f, 18.0f);
                         g.DrawArc(&arcP, ax + 11.0f, ay + 12.0f, 18.0f, 18.0f, ocr_spinner_angle_, 105.0f);
+                    } else if (it.state == AttachedItem::State::Failed) {
+                        Gdiplus::GraphicsPath cp;
+                        addRoundedRect(cp, ax, ay, itemW, kThumb, 8.0f);
+                        Gdiplus::SolidBrush cBg(Gdiplus::Color(isLight ? 30 : 38, 245, 158, 11));
+                        Gdiplus::Pen cPen(Gdiplus::Color(185, 245, 158, 11), 1.25f);
+                        g.FillPath(&cBg, &cp);
+                        g.DrawPath(&cPen, &cp);
+                        QpMarkdown::drawRoundedImage(g, it.image_path, ax + 5.0f, ay + 5.0f, 32.0f, 32.0f, 5.0f, true, 72, 72);
                     } else {
-                        // RawImage or Failed OCR fallback thumbnail
+                        // RawImage thumbnail (when OCR is disabled in Settings)
                         QpMarkdown::drawRoundedImage(g, it.image_path, ax, ay, kThumb, kThumb, 7.0f, true, 96, 96);
                         Gdiplus::GraphicsPath tp;
                         addRoundedRect(tp, ax, ay, kThumb, kThumb, 7.0f);
-                        Gdiplus::Pen brd = (it.state == AttachedItem::State::Failed)
-                            ? Gdiplus::Pen(Gdiplus::Color(210, 245, 158, 11), 1.35f)
-                            : Gdiplus::Pen(Gdiplus::Color(80, acR, acG, acB), 1.0f);
+                        Gdiplus::Pen brd(Gdiplus::Color(80, acR, acG, acB), 1.0f);
                         g.DrawPath(&brd, &tp);
                     }
 
@@ -4492,7 +4553,7 @@ private:
                             const wchar_t* ph = !quoted_ref_text_.empty()
                                 ? L"Reply to quoted excerpt..."
                                 : (!attachments_.empty()
-                                    ? (hasProcessingAttachment() ? L"Extracting text with Texify..."
+                                    ? (hasProcessingAttachment() ? (pending_send_after_ocr_ ? L"Finishing OCR — sending automatically..." : L"Extracting text with Texify...")
                                         : (nonExtractedImagePaths().empty() ? L"Add instructions for extracted text or press Enter..."
                                                                            : L"Ask about image(s) or press Enter..."))
                                     : (isAns ? L"Ask a follow-up..."
@@ -4557,9 +4618,19 @@ private:
                         procCnt++;
                         float tx = (float)rc.left + 36.0f;
                         float tw = std::max(40.0f, (float)(rc.right - rc.left) - 52.0f);
-                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol, L"Extracting...",
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol,
+                            pending_send_after_ocr_ ? L"Sending after OCR..." : L"Extracting...",
                             tx, (float)rc.top + 5.0f, tw, 17.0f, 0, false, true);
                         drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, mutCol, L"TEXIFY OCR",
+                            tx, (float)rc.top + 23.0f, tw, 14.0f, 0, false, true);
+                    } else if (it.state == AttachedItem::State::Failed) {
+                        rawCnt++;
+                        float tx = (float)rc.left + 43.0f;
+                        float tw = std::max(40.0f, (float)(rc.right - rc.left) - 58.0f);
+                        std::wstring errLbl = it.error_msg.empty() ? L"OCR failed" : makeChipSnippet(it.error_msg, 28);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol, errLbl,
+                            tx, (float)rc.top + 5.0f, tw, 17.0f, 0, false, true);
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, RGB(245, 158, 11), L"CLICK TO RETRY",
                             tx, (float)rc.top + 23.0f, tw, 14.0f, 0, false, true);
                     } else {
                         rawCnt++;
@@ -5740,6 +5811,10 @@ private:
                 if (PtInRect(&self->attach_item_rcs_[i], pt)) {
                     if (self->attachments_[i].state == AttachedItem::State::ExtractedText) {
                         self->openExtractedPreview(self->attachments_[i].id);
+                        return 0;
+                    }
+                    if (self->attachments_[i].state == AttachedItem::State::Failed) {
+                        self->retryAttachmentOcr(i);
                         return 0;
                     }
                 }
