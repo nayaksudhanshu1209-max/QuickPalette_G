@@ -50,10 +50,8 @@ struct ThemePreset {
 };
 
 enum AiProviderId : int {
-    AI_PROVIDER_GROQ   = 0,
-    AI_PROVIDER_NVIDIA = 1,
-    AI_PROVIDER_GEMINI = 2,
-    AI_PROVIDER_COUNT  = 3
+    AI_PROVIDER_NVIDIA = 0,
+    AI_PROVIDER_COUNT  = 1
 };
 
 struct AppConfig {
@@ -71,32 +69,24 @@ struct AppConfig {
     bool anim_scroll = true;
     int max_results = 8;
 
-    // [AI] — Multi-provider support: 0 = Groq, 1 = NVIDIA NIM, 2 = Google Gemini (all DPAPI encrypted, NO max token limit)
-    int ai_provider = AI_PROVIDER_GROQ;
-    std::wstring groq_api_key;
-    std::wstring groq_model = L"openai/gpt-oss-120b";
-    std::vector<std::wstring> groq_fetched_models;
-    std::vector<std::wstring> groq_custom_models;
-
+    // [AI] — NVIDIA NIM provider (DPAPI encrypted, NO max token limit)
+    int ai_provider = AI_PROVIDER_NVIDIA;
     std::wstring nvidia_api_key;
     std::wstring nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
     std::vector<std::wstring> nvidia_fetched_models;
     std::vector<std::wstring> nvidia_custom_models;
 
-    std::wstring gemini_api_key;
-    std::wstring gemini_model = L"gemini-helium";
-    std::vector<std::wstring> gemini_fetched_models;
-    std::vector<std::wstring> gemini_custom_models;
-
-    std::wstring ai_thinking_level = L"low"; // off/none | minimal | low | medium | high | xhigh (auto-clamped per provider+model)
+    std::wstring ai_thinking_level = L"low"; // none | minimal | low | medium | high | xhigh (clamped per model)
     bool ai_show_thinking = false;
     bool ai_auto_failover = true;
-    int ai_text_timeout_sec = 3;         // First-response timeout (sec) for text prompts before switching models
-    int ai_image_timeout_sec = 5;        // First-response timeout (sec) for image prompts before switching models
-    int ai_max_failover_models = 4;      // Max models to try (2..6) before falling back to AI web bang
+    int ai_text_timeout_sec = 3;           // First-response timeout (sec) for text prompts before hedging next model
+    int ai_image_timeout_sec = 5;          // First-response timeout (sec) for image prompts before hedging next model
+    int ai_max_failover_models = 4;        // Max models to try (2..6) before falling back to AI web bang
     std::wstring ai_fallback_bang = L"ai"; // Bang trigger opened in browser if no AI model responds (empty = off)
     bool ai_use_texify_ocr = true;         // Extract image text/LaTeX locally via one-shot Texify helper before sending query
-    std::set<std::wstring> ai_disabled_models; // lowercase "groq|id", "nvidia|id", "gemini|id"
+    bool ai_save_history = true;           // Whether to save AI chat history to disk
+    int ai_max_history_chats = 20;         // Max number of saved chats to keep (0..100; 0 = none)
+    std::set<std::wstring> ai_disabled_models; // lowercase "nvidia|id"
 
     // [AI] — Chat Display & Markdown Preview
     int ai_input_pos = 1;           // 1 = Bottom, 0 = Top
@@ -184,20 +174,16 @@ struct AppConfig {
         return s;
     }
 
-    static std::wstring providerKeyPrefix(int p) {
-        if (p == AI_PROVIDER_NVIDIA) return L"nvidia";
-        if (p == AI_PROVIDER_GEMINI) return L"gemini";
-        return L"groq";
+    static std::wstring providerKeyPrefix(int) {
+        return L"nvidia";
     }
 
-    static int clampProvider(int p) {
-        return std::clamp(p, 0, AI_PROVIDER_COUNT - 1);
+    static int clampProvider(int) {
+        return AI_PROVIDER_NVIDIA;
     }
 
-    const std::wstring& providerApiKey(int p) const {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_api_key;
-        if (p == AI_PROVIDER_GEMINI) return gemini_api_key;
-        return groq_api_key;
+    const std::wstring& providerApiKey(int = AI_PROVIDER_NVIDIA) const {
+        return nvidia_api_key;
     }
 
     static void wipeString(std::wstring& s) {
@@ -207,64 +193,49 @@ struct AppConfig {
         }
     }
 
-    void setProviderApiKey(int p, const std::wstring& key) {
-        std::wstring& slot = (p == AI_PROVIDER_NVIDIA) ? nvidia_api_key
-                           : ((p == AI_PROVIDER_GEMINI) ? gemini_api_key : groq_api_key);
+    void setProviderApiKey(int, const std::wstring& key) {
         if (key.empty()) {
-            wipeString(slot);
+            wipeString(nvidia_api_key);
         } else {
-            slot = key;
+            nvidia_api_key = key;
         }
     }
 
-    const std::wstring& providerModel(int p) const {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_model;
-        if (p == AI_PROVIDER_GEMINI) return gemini_model;
-        return groq_model;
+    const std::wstring& providerModel(int = AI_PROVIDER_NVIDIA) const {
+        return nvidia_model;
     }
 
-    void setProviderModel(int p, const std::wstring& model) {
-        if (p == AI_PROVIDER_NVIDIA) nvidia_model = model;
-        else if (p == AI_PROVIDER_GEMINI) gemini_model = model;
-        else groq_model = model;
+    void setProviderModel(int, const std::wstring& model) {
+        nvidia_model = model;
     }
 
-    std::vector<std::wstring>& providerFetched(int p) {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_fetched_models;
-        if (p == AI_PROVIDER_GEMINI) return gemini_fetched_models;
-        return groq_fetched_models;
+    std::vector<std::wstring>& providerFetched(int = AI_PROVIDER_NVIDIA) {
+        return nvidia_fetched_models;
     }
 
-    const std::vector<std::wstring>& providerFetched(int p) const {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_fetched_models;
-        if (p == AI_PROVIDER_GEMINI) return gemini_fetched_models;
-        return groq_fetched_models;
+    const std::vector<std::wstring>& providerFetched(int = AI_PROVIDER_NVIDIA) const {
+        return nvidia_fetched_models;
     }
 
-    std::vector<std::wstring>& providerCustom(int p) {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_custom_models;
-        if (p == AI_PROVIDER_GEMINI) return gemini_custom_models;
-        return groq_custom_models;
+    std::vector<std::wstring>& providerCustom(int = AI_PROVIDER_NVIDIA) {
+        return nvidia_custom_models;
     }
 
-    const std::vector<std::wstring>& providerCustom(int p) const {
-        if (p == AI_PROVIDER_NVIDIA) return nvidia_custom_models;
-        if (p == AI_PROVIDER_GEMINI) return gemini_custom_models;
-        return groq_custom_models;
+    const std::vector<std::wstring>& providerCustom(int = AI_PROVIDER_NVIDIA) const {
+        return nvidia_custom_models;
     }
 
-    bool hasProviderKey(int p) const {
-        return !trim(providerApiKey(p)).empty();
-    }
-
-    bool hasGroqKey() const {
-        return hasProviderKey(AI_PROVIDER_GROQ);
+    bool hasProviderKey(int = AI_PROVIDER_NVIDIA) const {
+        return !trim(nvidia_api_key).empty();
     }
 
     bool hasAnyAiKey() const {
-        return hasProviderKey(AI_PROVIDER_GROQ) ||
-               hasProviderKey(AI_PROVIDER_NVIDIA) ||
-               hasProviderKey(AI_PROVIDER_GEMINI);
+        return hasProviderKey(AI_PROVIDER_NVIDIA);
+    }
+
+    size_t effectiveMaxHistoryChats() const {
+        if (!ai_save_history || ai_max_history_chats <= 0) return 0;
+        return static_cast<size_t>(std::clamp(ai_max_history_chats, 1, 100));
     }
 
     static std::wstring disabledKeyFor(int p, const std::wstring& model) {
@@ -616,21 +587,11 @@ struct AppConfig {
         anim_scroll = true;
         max_results = 8;
 
-        ai_provider = AI_PROVIDER_GROQ;
-        groq_api_key.clear();
-        groq_model = L"openai/gpt-oss-120b";
-        groq_fetched_models.clear();
-        groq_custom_models.clear();
-
-        nvidia_api_key.clear();
+        ai_provider = AI_PROVIDER_NVIDIA;
+        wipeString(nvidia_api_key);
         nvidia_model = L"nvidia/nemotron-3.5-super-vl-120b-a12b";
         nvidia_fetched_models.clear();
         nvidia_custom_models.clear();
-
-        gemini_api_key.clear();
-        gemini_model = L"gemini-helium";
-        gemini_fetched_models.clear();
-        gemini_custom_models.clear();
 
         ai_thinking_level = L"low";
         ai_show_thinking = false;
@@ -640,6 +601,8 @@ struct AppConfig {
         ai_max_failover_models = 4;
         ai_fallback_bang = L"ai";
         ai_use_texify_ocr = true;
+        ai_save_history = true;
+        ai_max_history_chats = 20;
         ai_disabled_models.clear();
 
         ai_input_pos = 1;
@@ -784,28 +747,6 @@ struct AppConfig {
                 else if (key == L"anim_scroll") anim_scroll = parseBool(val);
                 else if (key == L"max_results") max_results = std::clamp(_wtoi(val.c_str()), 3, 15);
             } else if (section == L"AI") {
-                if (key == L"active_provider") ai_provider = clampProvider(_wtoi(val.c_str()));
-                else if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
-                else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
-                else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
-                else if (key == L"text_timeout_sec") ai_text_timeout_sec = std::clamp(_wtoi(val.c_str()), 1, 15);
-                else if (key == L"image_timeout_sec") ai_image_timeout_sec = std::clamp(_wtoi(val.c_str()), 2, 20);
-                else if (key == L"max_failover_models") ai_max_failover_models = std::clamp(_wtoi(val.c_str()), 2, 6);
-                else if (key == L"fallback_bang") ai_fallback_bang = trim(val);
-                else if (key == L"use_texify_ocr") ai_use_texify_ocr = parseBool(val);
-                else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
-                else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
-                else if (key == L"chat_show_model") chat_show_model = parseBool(val);
-                else if (key == L"chat_max_height_pct") chat_max_height_pct = std::clamp(_wtoi(val.c_str()), 35, 80);
-                else if (key == L"chat_line_spacing") chat_line_spacing = std::clamp(_wtoi(val.c_str()), 0, 2);
-                else if (key == L"chat_code_style") chat_code_style = std::clamp(_wtoi(val.c_str()), 0, 1);
-                else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
-                else if (key == L"groq_api_key_enc") {
-                    std::wstring dec = decryptSecret(val);
-                    if (!dec.empty()) groq_api_key = std::move(dec);
-                } else if (key == L"groq_model" && !val.empty()) groq_model = val;
-            } else if (section == L"Groq") {
-                loadProviderKV(AI_PROVIDER_GROQ);
                 if (key == L"thinking_level" && !val.empty()) ai_thinking_level = val;
                 else if (key == L"show_thinking") ai_show_thinking = parseBool(val);
                 else if (key == L"auto_failover") ai_auto_failover = parseBool(val);
@@ -814,6 +755,8 @@ struct AppConfig {
                 else if (key == L"max_failover_models") ai_max_failover_models = std::clamp(_wtoi(val.c_str()), 2, 6);
                 else if (key == L"fallback_bang") ai_fallback_bang = trim(val);
                 else if (key == L"use_texify_ocr") ai_use_texify_ocr = parseBool(val);
+                else if (key == L"save_history") ai_save_history = parseBool(val);
+                else if (key == L"max_history_chats") ai_max_history_chats = std::clamp(_wtoi(val.c_str()), 0, 100);
                 else if (key == L"ai_input_pos") ai_input_pos = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"chat_style") chat_style = std::clamp(_wtoi(val.c_str()), 0, 2);
                 else if (key == L"chat_show_model") chat_show_model = parseBool(val);
@@ -823,18 +766,10 @@ struct AppConfig {
                 else if (key == L"chat_scrollbar_style") chat_scrollbar_style = std::clamp(_wtoi(val.c_str()), 0, 2);
             } else if (section == L"Nvidia" || secLow == L"aiprovider:nvidia") {
                 loadProviderKV(AI_PROVIDER_NVIDIA);
-            } else if (section == L"Gemini" || secLow == L"aiprovider:gemini") {
-                loadProviderKV(AI_PROVIDER_GEMINI);
-            } else if (secLow == L"aiprovider:groq") {
-                loadProviderKV(AI_PROVIDER_GROQ);
-            } else if (section == L"GroqDisabledModels") {
-                if (!val.empty()) ai_disabled_models.insert(L"groq|" + lowerCopyW(val));
             } else if (section == L"AiDisabledModels" || section == L"DisabledModels") {
                 std::wstring lowV = lowerCopyW(val);
-                if (lowV.find(L'|') != std::wstring::npos) {
+                if (lowV.rfind(L"nvidia|", 0) == 0) {
                     ai_disabled_models.insert(lowV);
-                } else if (!lowV.empty()) {
-                    ai_disabled_models.insert(L"groq|" + lowV);
                 }
             } else if (section == L"Appearance") {
                 if (key == L"width") win_width = std::clamp(_wtoi(val.c_str()), 450, 1000);
@@ -921,9 +856,8 @@ struct AppConfig {
         }
 
         if (!sawDockSection) setDefaultDock();
-        if (!hasProviderKey(AI_PROVIDER_GROQ)) groq_fetched_models.clear();
+        ai_provider = AI_PROVIDER_NVIDIA;
         if (!hasProviderKey(AI_PROVIDER_NVIDIA)) nvidia_fetched_models.clear();
-        if (!hasProviderKey(AI_PROVIDER_GEMINI)) gemini_fetched_models.clear();
     }
 
     void save() const {
@@ -950,7 +884,6 @@ struct AppConfig {
         f << "max_results=" << max_results << "\n\n";
 
         f << "[AI]\n";
-        f << "active_provider=" << clampProvider(ai_provider) << "\n";
         f << "thinking_level=" << toUtf8(ai_thinking_level) << "\n";
         f << "show_thinking=" << bStr(ai_show_thinking) << "\n";
         f << "auto_failover=" << bStr(ai_auto_failover) << "\n";
@@ -959,6 +892,8 @@ struct AppConfig {
         f << "max_failover_models=" << std::clamp(ai_max_failover_models, 2, 6) << "\n";
         f << "fallback_bang=" << toUtf8(trim(ai_fallback_bang)) << "\n";
         f << "use_texify_ocr=" << bStr(ai_use_texify_ocr) << "\n";
+        f << "save_history=" << bStr(ai_save_history) << "\n";
+        f << "max_history_chats=" << std::clamp(ai_max_history_chats, 0, 100) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
         f << "chat_style=" << chat_style << "\n";
         f << "chat_show_model=" << bStr(chat_show_model) << "\n";
@@ -967,22 +902,16 @@ struct AppConfig {
         f << "chat_code_style=" << chat_code_style << "\n";
         f << "chat_scrollbar_style=" << chat_scrollbar_style << "\n\n";
 
-        auto writeProviderSec = [&](const char* secName, int p) {
-            f << "[" << secName << "]\n";
-            const auto& k = providerApiKey(p);
-            if (!k.empty()) f << "api_key_enc=" << toUtf8(encryptSecret(k)) << "\n";
-            f << "model=" << toUtf8(providerModel(p)) << "\n";
-            if (!k.empty()) {
-                const auto& fm = providerFetched(p);
-                for (size_t i = 0; i < fm.size(); ++i) f << "fetched" << i << "=" << toUtf8(fm[i]) << "\n";
-            }
-            const auto& cm = providerCustom(p);
-            for (size_t i = 0; i < cm.size(); ++i) f << "custom" << i << "=" << toUtf8(cm[i]) << "\n";
-            f << "\n";
-        };
-        writeProviderSec("Groq",   AI_PROVIDER_GROQ);
-        writeProviderSec("Nvidia", AI_PROVIDER_NVIDIA);
-        writeProviderSec("Gemini", AI_PROVIDER_GEMINI);
+        f << "[Nvidia]\n";
+        if (!nvidia_api_key.empty()) f << "api_key_enc=" << toUtf8(encryptSecret(nvidia_api_key)) << "\n";
+        f << "model=" << toUtf8(nvidia_model) << "\n";
+        if (!nvidia_api_key.empty()) {
+            for (size_t i = 0; i < nvidia_fetched_models.size(); ++i)
+                f << "fetched" << i << "=" << toUtf8(nvidia_fetched_models[i]) << "\n";
+        }
+        for (size_t i = 0; i < nvidia_custom_models.size(); ++i)
+            f << "custom" << i << "=" << toUtf8(nvidia_custom_models[i]) << "\n";
+        f << "\n";
 
         if (!ai_disabled_models.empty()) {
             f << "[AiDisabledModels]\n";
@@ -1094,7 +1023,7 @@ struct AppConfig {
     }
 };
 
-// ==================== UNIFIED MULTI-PROVIDER CAPABILITIES & REGISTRY (DEC 2026) ====================
+// ==================== NVIDIA NIM CAPABILITIES & MODEL REGISTRY (DEC 2026) ====================
 namespace AiModels {
 
     struct ProviderInfo {
@@ -1111,89 +1040,43 @@ namespace AiModels {
         COLORREF color;
     };
 
-    inline const ProviderInfo& providerInfo(int p) {
-        static const ProviderInfo kInfos[AI_PROVIDER_COUNT] = {
-            {
-                AI_PROVIDER_GROQ,
-                L"Groq",
-                L"Groq",
-                L"Groq",
-                L"api.groq.com",
-                L"https://api.groq.com/openai/v1",
-                L"/openai/v1/models",
-                L"/openai/v1/chat/completions",
-                L"console.groq.com",
-                L"gsk_...",
-                RGB(245, 80, 54)
-            },
-            {
-                AI_PROVIDER_NVIDIA,
-                L"NVIDIA NIM",
-                L"NVIDIA",
-                L"NV",
-                L"integrate.api.nvidia.com",
-                L"https://integrate.api.nvidia.com/v1",
-                L"/v1/models",
-                L"/v1/chat/completions",
-                L"build.nvidia.com",
-                L"nvapi-...",
-                RGB(118, 185, 0)
-            },
-            {
-                AI_PROVIDER_GEMINI,
-                L"Google Gemini",
-                L"Gemini",
-                L"Gem",
-                L"generativelanguage.googleapis.com",
-                L"https://generativelanguage.googleapis.com/v1beta/openai",
-                L"/v1beta/openai/models",
-                L"/v1beta/openai/chat/completions",
-                L"aistudio.google.com",
-                L"AIza... or AQ....",
-                RGB(96, 165, 250)
-            }
+    inline const ProviderInfo& providerInfo(int = AI_PROVIDER_NVIDIA) {
+        static const ProviderInfo kNvidiaInfo = {
+            AI_PROVIDER_NVIDIA,
+            L"NVIDIA NIM",
+            L"NVIDIA",
+            L"NV",
+            L"integrate.api.nvidia.com",
+            L"https://integrate.api.nvidia.com/v1",
+            L"/v1/models",
+            L"/v1/chat/completions",
+            L"build.nvidia.com",
+            L"nvapi-...",
+            RGB(118, 185, 0)
         };
-        return kInfos[AppConfig::clampProvider(p)];
+        return kNvidiaInfo;
     }
 
     inline std::wstring lowerCopy(std::wstring s) {
         return AppConfig::lowerCopyW(std::move(s));
     }
 
-    inline std::string normalizeModelId(int provider, std::string id) {
-        if (provider == AI_PROVIDER_GEMINI && id.rfind("models/", 0) == 0 && id.size() > 7) {
-            id.erase(0, 7);
-        }
+    inline std::string normalizeModelId(int, std::string id) {
         return id;
     }
 
-    inline const std::vector<std::wstring>& defaultCatalog(int provider) {
-        static const std::vector<std::wstring> kGroq = {
-            L"openai/gpt-oss-120b",
-            L"openai/gpt-oss-20b",
-            L"qwen/qwen3.8-27b",
-            L"llama-3.3-70b-versatile",
-            L"llama-3.1-8b-instant"
-        };
+    inline const std::vector<std::wstring>& defaultCatalog(int = AI_PROVIDER_NVIDIA) {
         static const std::vector<std::wstring> kNvidia = {
             L"nvidia/nemotron-3.5-super-vl-120b-a12b",
             L"nvidia/nemotron-3.5-lightning-30b-a3b",
             L"nvidia/nemotron-3-ultra-550b-a55b",
+            L"nvidia/nemotron-3.5-bolt-e4b",
             L"deepseek-ai/deepseek-v4.1-flash"
         };
-        static const std::vector<std::wstring> kGemini = {
-            L"gemini-helium",
-            L"gemini-3.8-flash",
-            L"gemini-3.5-flash-lite",
-            L"gemini-4-hydrogen",
-            L"gemini-4-carbon"
-        };
-        if (provider == AI_PROVIDER_NVIDIA) return kNvidia;
-        if (provider == AI_PROVIDER_GEMINI) return kGemini;
-        return kGroq;
+        return kNvidia;
     }
 
-    inline bool isExcludedNonChatModel(int provider, const std::string& lowId) {
+    inline bool isExcludedNonChatModel(int, const std::string& lowId) {
         static const char* kCommonExcl[] = {
             "whisper", "orpheus", "guard", "safeguard", "tts", "playai",
             "embed", "rerank", "moderation", "audio", "speech", "compound",
@@ -1204,36 +1087,12 @@ namespace AiModels {
         for (const char* ex : kCommonExcl) {
             if (lowId.find(ex) != std::string::npos) return true;
         }
-        if (provider == AI_PROVIDER_GEMINI) {
-            static const char* kGemExcl[] = {
-                "veo", "lyria", "live", "robotics", "deep-research", "antigravity",
-                "decision", "nano-banana", "flash-image", "pro-image", "computer-use",
-                "aqa", "genie", "learnlm", "bison", "gecko"
-            };
-            for (const char* ex : kGemExcl) {
-                if (lowId.find(ex) != std::string::npos) return true;
-            }
-        }
         return false;
     }
 
-    inline bool isVisionModel(int provider, const std::wstring& model) {
+    inline bool isVisionModel(int, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
-        if (provider == AI_PROVIDER_GEMINI) {
-            return (low.find(L"gemini") != std::wstring::npos);
-        }
-        if (low.find(L"gpt-oss") != std::wstring::npos) return false;
-        if (provider == AI_PROVIDER_GROQ) {
-            return (low.find(L"qwen3.8") != std::wstring::npos ||
-                    low.find(L"muse-spark") != std::wstring::npos ||
-                    low.find(L"-vl") != std::wstring::npos ||
-                    low.find(L"vl-") != std::wstring::npos ||
-                    low.find(L"vision") != std::wstring::npos ||
-                    low.find(L"multimodal") != std::wstring::npos ||
-                    low.find(L"llama-4") != std::wstring::npos);
-        }
-        // NVIDIA NIM
         return (low.find(L"super-vl") != std::wstring::npos ||
                 low.find(L"-vl") != std::wstring::npos ||
                 low.find(L"vl-") != std::wstring::npos ||
@@ -1246,93 +1105,47 @@ namespace AiModels {
                 low.find(L"kimi-k2.6") != std::wstring::npos);
     }
 
-    inline size_t maxImagesForModel(int provider, const std::wstring& model) {
-        if (provider == AI_PROVIDER_GROQ && lowerCopy(model).find(L"muse-spark") != std::wstring::npos) return 5;
+    inline size_t maxImagesForModel(int, const std::wstring&) {
         return 3;
     }
 
-    inline bool isReasoningModel(int provider, const std::wstring& model) {
+    inline bool isReasoningModel(int, const std::wstring& model) {
         if (model.empty()) return false;
         std::wstring low = lowerCopy(model);
-        if (provider == AI_PROVIDER_GEMINI) {
-            return (low.find(L"gemini-4") != std::wstring::npos ||
-                    low.find(L"gemini-helium") != std::wstring::npos ||
-                    low.find(L"gemini-3") != std::wstring::npos ||
-                    low.find(L"gemini-2.5") != std::wstring::npos);
-        }
-        return (low.find(L"gpt-oss") != std::wstring::npos ||
-                low.find(L"qwen3") != std::wstring::npos ||
-                low.find(L"muse-spark") != std::wstring::npos ||
-                low.find(L"nemotron-3") != std::wstring::npos ||
+        return (low.find(L"nemotron-3") != std::wstring::npos ||
                 low.find(L"deepseek-r1") != std::wstring::npos ||
                 low.find(L"deepseek-v4") != std::wstring::npos ||
                 low.find(L"qwq") != std::wstring::npos ||
+                low.find(L"qwen3") != std::wstring::npos ||
+                low.find(L"kimi-k") != std::wstring::npos ||
                 low.find(L"thinking") != std::wstring::npos ||
                 low.find(L"reasoning") != std::wstring::npos);
     }
 
-    // Exact Dec 2026 valid reasoning_effort / thinking levels per provider + model (verified against official docs)
-    inline std::vector<std::wstring> validThinkingLevels(int provider, const std::wstring& model) {
+    // Exact NVIDIA NIM reasoning_effort levels verified against build.nvidia.com API reference (Dec 2026)
+    inline std::vector<std::wstring> validThinkingLevels(int, const std::wstring& model) {
         if (model.empty()) return {};
         std::wstring low = lowerCopy(model);
 
-        if (provider == AI_PROVIDER_NVIDIA) {
-            // Official NVIDIA NIM 2.0.13 docs for Nemotron 3.5 Super 120B A12B:
-            //   Instant (none) -> chat_template_kwargs: {"enable_thinking": false}
-            //   Active         -> reasoning_effort: "low" | "medium" | "high"
-            // UI Minimal maps to "low", UI XHigh maps to "high" (never collapsed to 2 levels, never sends unsupported values).
-            if (low.find(L"nemotron-3.5-super") != std::wstring::npos ||
-                low.find(L"nemotron-3.5-120b") != std::wstring::npos ||
-                low.find(L"nemotron-3.5-lightning") != std::wstring::npos) {
-                return { L"none", L"low", L"medium", L"high" };
-            }
-            // NVIDIA Nemotron 3 Ultra 550B: official API reference documents none, medium, high.
-            if (low.find(L"nemotron-3-ultra") != std::wstring::npos) {
-                return { L"none", L"medium", L"high" };
-            }
-            if (low.find(L"nemotron-3") != std::wstring::npos) {
-                return { L"none", L"low", L"medium", L"high" };
-            }
-            return {};
-        }
-
-        if (provider == AI_PROVIDER_GEMINI) {
-            if (low.find(L"gemini-helium") != std::wstring::npos ||
-                low.find(L"gemini-4-helium") != std::wstring::npos) {
-                return { L"minimal", L"low", L"medium", L"high", L"xhigh" };
-            }
-            if (low.find(L"gemini-4-hydrogen") != std::wstring::npos ||
-                low.find(L"gemini-4-neon") != std::wstring::npos) {
-                return { L"low", L"medium", L"high", L"xhigh" }; // rejects none & minimal
-            }
-            if (low.find(L"gemini-4") != std::wstring::npos) {
-                return { L"low", L"medium", L"high" }; // carbon rejects none, minimal & xhigh
-            }
-            if (low.find(L"gemini-3-pro") != std::wstring::npos ||
-                low.find(L"gemini-3.0-pro") != std::wstring::npos) {
-                return { L"low", L"high" }; // Gemini 3 Pro OpenAI-compat rejects medium & minimal
-            }
-            if (low.find(L"gemini-3") != std::wstring::npos) {
-                return { L"low", L"medium", L"high" }; // Gemini 3 / 3.8 Flash OpenAI-compat rejects minimal
-            }
-            if (low.find(L"gemini-2.5") != std::wstring::npos) {
-                return { L"none", L"low", L"medium", L"high" };
-            }
-            return {};
-        }
-
-        // Groq — strictly gate reasoning parameters to known reasoning models
-        if (!isReasoningModel(provider, model)) return {};
-        if (low.find(L"gpt-oss") != std::wstring::npos) {
-            return { L"low", L"medium", L"high" };
-        }
-        if (low.find(L"qwen3.8") != std::wstring::npos || low.find(L"qwen3") != std::wstring::npos) {
+        // Nemotron 3.5 Super VL 120B A12B / Lightning / Bolt:
+        //   none (Instant), low, medium, high (UI Minimal -> low, UI XHigh -> high).
+        if (low.find(L"nemotron-3.5-super") != std::wstring::npos ||
+            low.find(L"nemotron-3.5-120b") != std::wstring::npos ||
+            low.find(L"nemotron-3.5-lightning") != std::wstring::npos ||
+            low.find(L"nemotron-3.5-bolt") != std::wstring::npos) {
             return { L"none", L"low", L"medium", L"high" };
         }
-        if (low.find(L"muse-spark") != std::wstring::npos) {
-            return { L"low", L"medium", L"high", L"xhigh" };
+        // Nemotron 3 Ultra 550B: official API reference documents none, medium, high.
+        if (low.find(L"nemotron-3-ultra") != std::wstring::npos) {
+            return { L"none", L"medium", L"high" };
         }
-        return { L"none", L"low", L"medium", L"high" };
+        if (low.find(L"nemotron-3") != std::wstring::npos) {
+            return { L"none", L"low", L"medium", L"high" };
+        }
+        if (isReasoningModel(AI_PROVIDER_NVIDIA, model)) {
+            return { L"none", L"low", L"medium", L"high" };
+        }
+        return {};
     }
 
     inline std::wstring clampThinkingLevel(int provider, const std::wstring& model, const std::wstring& requested) {
@@ -1433,7 +1246,7 @@ namespace AiModels {
     class Registry {
         std::mutex mtx_;
         std::array<std::vector<std::wstring>, AI_PROVIDER_COUNT> models_;
-        std::array<bool, AI_PROVIDER_COUNT> loaded_{ false, false, false };
+        std::array<bool, AI_PROVIDER_COUNT> loaded_{ false };
 
         static std::vector<std::wstring> dedup(const std::vector<std::wstring>& list) {
             std::vector<std::wstring> out;

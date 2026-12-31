@@ -414,7 +414,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     HWND hostHwnd = CreateWindowExW(0, wc.lpszClassName, L"QuickPalette", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     g_hostHwnd = hostHwnd;
 
-    // Create 2 independent windows (Palette + Groq AI) sharing plugins once
+    // Create 2 independent windows (Palette + NVIDIA AI) sharing plugins once
     g_palette.create(hInst, &g_config, &g_plugins, PaletteWindow::WindowRole::Palette, true);
     g_aiWin.create(hInst, &g_config, &g_plugins, PaletteWindow::WindowRole::Ai, false);
     wireCrossWindowRouting();

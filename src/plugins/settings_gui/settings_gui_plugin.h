@@ -53,17 +53,16 @@ class SettingsGuiPlugin : public IPlugin {
     int prev_buf_w_ = 0;
     int prev_buf_h_ = 0;
 
-    // 5 clean tabs: 0=General, 1=Appearance, 2=Groq AI, 3=Quick-Dock, 4=Search & Rules
+    // 5 clean tabs: 0=General, 1=Appearance, 2=NVIDIA AI, 3=Quick-Dock, 4=Search & Rules
     int active_tab_ = 0;
     bool syncing_ai_ui_ = false;
     bool manage_models_view_ = false;
-    int ui_prov_tab_ = AI_PROVIDER_GROQ;
     std::vector<std::wstring> manage_model_items_;
     std::vector<std::wstring> fallback_bang_triggers_;
     std::wstring status_msg_;
     AppConfig draft_;
 
-    // Live Groq /models fetch state
+    // Live NVIDIA NIM /v1/models fetch state
     std::shared_ptr<std::atomic<bool>> dlg_alive_;
     std::mutex models_mtx_;
     std::wstring fetched_model_status_;
@@ -142,10 +141,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_ICONSZ,
         IDC_ICON_CLEAR_BTN,
 
-        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
-        IDC_PROV_GROQ = 515,
-        IDC_PROV_NVIDIA,
-        IDC_PROV_GEMINI,
+        // Tab 2: NVIDIA AI
         IDC_AI_KEY_LABEL = 520,
         IDC_API_KEY,
         IDC_CLEAR_KEY,
@@ -181,6 +177,8 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_SLD_CHATH,
         IDC_VAL_CHATH,
         IDC_CHAT_SHOW_MODEL,
+        IDC_AI_SAVE_HISTORY,
+        IDC_AI_MAX_HISTORY,
         IDC_OPEN_HISTORY,
         IDC_CLEAR_HISTORY,
 
@@ -301,7 +299,7 @@ private:
         }
     }
 
-    // ==================== GROQ LIVE /models FETCH & JSON PARSING ====================
+    // ==================== NVIDIA NIM LIVE /v1/models FETCH & JSON PARSING ====================
     static std::string toLowerAscii(std::string s) {
         for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         return s;
@@ -438,7 +436,7 @@ private:
 
     void refreshManageModelsList(HWND h, bool rebuildItems = true) {
         if (!h) return;
-        int p = AppConfig::clampProvider(ui_prov_tab_);
+        int p = AI_PROVIDER_NVIDIA;
         const auto& pi = AiModels::providerInfo(p);
         AiModels::ensureActiveSelectionValid(draft_);
 
@@ -477,7 +475,7 @@ private:
         std::wstring mgrBtn = L"Models (" + std::to_wstring(enabledCnt) + L"/" +
             std::to_wstring(manage_model_items_.size()) + L")";
         SetWindowTextW(GetDlgItem(h, IDC_MANAGE_MODELS), mgrBtn.c_str());
-        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL, IDC_PROV_GROQ, IDC_PROV_NVIDIA, IDC_PROV_GEMINI });
+        repaintButtons(h, { IDC_MANAGE_MODELS, IDC_MGR_ENABLE_ALL });
     }
 
     void updateAiSubViewVisibility(HWND h) {
@@ -640,7 +638,7 @@ private:
         if (!h) return;
         syncing_ai_ui_ = true;
 
-        int p = AppConfig::clampProvider(ui_prov_tab_);
+        int p = AI_PROVIDER_NVIDIA;
         const auto& pi = AiModels::providerInfo(p);
         bool hasSaved = draft_.hasProviderKey(p);
 
@@ -675,6 +673,8 @@ private:
             }
         }
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
+        if (HWND hSh = GetDlgItem(h, IDC_AI_SAVE_HISTORY)) SendMessageW(hSh, BM_SETCHECK, draft_.ai_save_history ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (HWND hMh = GetDlgItem(h, IDC_AI_MAX_HISTORY)) EnableWindow(hMh, draft_.ai_save_history ? TRUE : FALSE);
         populateFallbackBangCombo(h);
         updateTexifyControls(h);
         refreshManageModelsList(h, true);
@@ -1124,7 +1124,6 @@ private:
 
         draft_ = *ctx_->config;
         draft_.run_at_startup = ShellUtils::isRunAtStartupEnabled();
-        ui_prov_tab_ = AppConfig::clampProvider(draft_.ai_provider);
         manage_models_view_ = false;
 
         WNDCLASSEXW wc{};
@@ -1173,8 +1172,8 @@ private:
         if (active_tab_ != 1) hidePreviewWindow();
         if (active_tab_ == 2) {
             syncAiControls(dlg_);
-            if (!models_loaded_once_ && draft_.hasProviderKey(ui_prov_tab_)) {
-                refreshProviderModels(dlg_, ui_prov_tab_);
+            if (!models_loaded_once_ && draft_.hasProviderKey(AI_PROVIDER_NVIDIA)) {
+                refreshProviderModels(dlg_, AI_PROVIDER_NVIDIA);
             }
         }
         RedrawWindow(dlg_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1266,7 +1265,7 @@ private:
         setChk(addCtrl(0, L"BUTTON", L"Fade-In", BS_AUTOCHECKBOX, ix, 290, 125, 22, IDC_ANIM_FADE, L"Fade window on open."), draft_.anim_fade);
         setChk(addCtrl(0, L"BUTTON", L"Height Rollout", BS_AUTOCHECKBOX, ix + 145, 290, 140, 22, IDC_ANIM_HEIGHT, L"Smoothly animate height."), draft_.anim_height);
         setChk(addCtrl(0, L"BUTTON", L"Selection Pill", BS_AUTOCHECKBOX, ix + 305, 290, 135, 22, IDC_ANIM_SEL, L"Glide active selection highlight."), draft_.anim_selection);
-        setChk(addCtrl(0, L"BUTTON", L"Smooth Chat Scroll", BS_AUTOCHECKBOX, ix + 460, 290, 165, 22, IDC_ANIM_SCROLL, L"Eased scrolling in Groq AI chat."), draft_.anim_scroll);
+        setChk(addCtrl(0, L"BUTTON", L"Smooth Chat Scroll", BS_AUTOCHECKBOX, ix + 460, 290, 165, 22, IDC_ANIM_SCROLL, L"Eased scrolling in NVIDIA AI chat."), draft_.anim_scroll);
 
         addCtrl(0, L"STATIC", L"Power Tips: Type 'pwr' for Power Plans, 'hib' to Hibernate Windows, 'sleep' to Sleep, or '? ' for AI.", 0, ix, 328, iw, 18, 0);
 
@@ -1275,7 +1274,7 @@ private:
             : (L"Mode: Portable  (data in " + AppConfig::getDataDir() + L")");
         addCtrl(0, L"STATIC", modeStr.c_str(), 0, ix, 412, iw - 156, 20, 0);
         addCtrl(0, L"BUTTON", L"Open Data Folder", BS_OWNERDRAW, ix + iw - 146, 408, 146, 26, IDC_OPEN_DATA_DIR,
-            L"Opens the folder where QuickPalette stores config.ini and Groq chat history.");
+            L"Opens the folder where QuickPalette stores config.ini and NVIDIA AI chat history.");
         addCtrl(0, L"STATIC", L"Tip: Create an empty 'portable.txt' next to QuickPalette.exe to force Portable mode anywhere.", 0, ix, 444, iw, 18, 0);
 
         // ==================== TAB 1: APPEARANCE ====================
@@ -1350,100 +1349,104 @@ private:
         addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 500, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
         addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
 
-        // ==================== TAB 2: AI PROVIDERS ====================
-        // Card 1 (y=52, h=232): Provider selector + API Key, Model & Reasoning
-        int provBtnW = (iw - 16) / 3;
-        addCtrl(2, L"BUTTON", L"Groq",          BS_OWNERDRAW, ix,                        78, provBtnW, 26, IDC_PROV_GROQ,   L"Fast GroqCloud inference (gpt-oss-120b, qwen3.8-27b vision).");
-        addCtrl(2, L"BUTTON", L"NVIDIA NIM",    BS_OWNERDRAW, ix + provBtnW + 8,         78, provBtnW, 26, IDC_PROV_NVIDIA, L"NVIDIA NIM API (integrate.api.nvidia.com — Nemotron 3 / DeepSeek).");
-        addCtrl(2, L"BUTTON", L"Google Gemini", BS_OWNERDRAW, ix + (provBtnW + 8) * 2,   78, provBtnW, 26, IDC_PROV_GEMINI, L"Google Gemini API (aistudio.google.com — Helium / Hydrogen / Flash).");
-
-        addCtrl(2, L"STATIC", L"API Key:", 0, ix, 112, iw, 16, IDC_AI_KEY_LABEL);
-        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 130, iw - 230, 26, IDC_API_KEY,
-            L"API key for the selected provider (encrypted locally via Windows DPAPI).");
-        addCtrl(2, L"BUTTON", L"Test & Refresh", BS_OWNERDRAW, ix + iw - 222, 129, 120, 28, IDC_REFRESH_MODELS,
-            L"Tests this provider's API key and fetches live active models.");
-        addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  129, 94,  28, IDC_CLEAR_KEY,
-            L"Removes the saved API key for the selected provider.");
+        // ==================== TAB 2: NVIDIA AI ====================
+        // Card 1 (y=52, h=280): NVIDIA NIM API Key, Model, Reasoning, Failover & Texify OCR
+        addCtrl(2, L"STATIC", L"NVIDIA NIM API Key:", 0, ix, 78, iw, 16, IDC_AI_KEY_LABEL);
+        addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, ix, 96, iw - 230, 26, IDC_API_KEY,
+            L"NVIDIA NIM API key from build.nvidia.com (encrypted locally via Windows DPAPI).");
+        addCtrl(2, L"BUTTON", L"Test & Refresh", BS_OWNERDRAW, ix + iw - 222, 95, 120, 28, IDC_REFRESH_MODELS,
+            L"Tests your NVIDIA NIM API key and fetches live active models.");
+        addCtrl(2, L"BUTTON", L"Clear Key",      BS_OWNERDRAW, ix + iw - 94,  95, 94,  28, IDC_CLEAR_KEY,
+            L"Removes the saved NVIDIA NIM API key.");
 
         int thinkW = 176;
         int modelW = iw - thinkW - 10;
-        addCtrl(2, L"STATIC", L"Active Model:", 0, ix, 166, modelW, 16, IDC_AI_MODEL_LABEL);
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 184, modelW, 220, IDC_AI_MODEL,
-            L"Active model for this provider (images auto-route to Vision models across providers).", true);
+        addCtrl(2, L"STATIC", L"NVIDIA NIM Active Model:", 0, ix, 132, modelW, 16, IDC_AI_MODEL_LABEL);
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix, 150, modelW, 220, IDC_AI_MODEL,
+            L"Active NVIDIA NIM model (images auto-route to Vision models like Nemotron 3.5 Super VL).", true);
 
         int thinkX = ix + modelW + 10;
-        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 166, thinkW, 16, IDC_AI_THINK_LABEL);
-        addDrop(2, thinkX, 184, thinkW,
+        addCtrl(2, L"STATIC", L"Thinking Level:", 0, thinkX, 132, thinkW, 16, IDC_AI_THINK_LABEL);
+        addDrop(2, thinkX, 150, thinkW,
             { L"Off / Instant", L"Minimal (Fast)", L"Low", L"Medium", L"High (Deep)", L"XHigh" },
             thinkingIndexFromLevel(draft_.ai_thinking_level), IDC_AI_THINKING,
-            L"Auto-clamped per model: Nemotron 3.5 uses Off/Low/Med/High; Gemini 4 uses Low..XHigh; Groq GPT-OSS uses Low..High.");
+            L"Auto-clamped per NVIDIA model (Nemotron 3.5 Super uses Off/Low/Med/High; Ultra uses Off/Med/High).");
 
-        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 224, 114, 22, IDC_AI_FAILOVER,
-            L"Automatically switches across enabled models & configured providers on 429/498/503/timeout."), draft_.ai_auto_failover);
-        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 224, 122, 22, IDC_SHOW_THINK,
+        setChk(addCtrl(2, L"BUTTON", L"Auto Failover", BS_AUTOCHECKBOX, ix, 190, 114, 22, IDC_AI_FAILOVER,
+            L"Automatically hedges/switches across enabled NVIDIA NIM models on 429/503/timeout."), draft_.ai_auto_failover);
+        setChk(addCtrl(2, L"BUTTON", L"Show Thinking", BS_AUTOCHECKBOX, ix + 122, 190, 122, 22, IDC_SHOW_THINK,
             L"Shows reasoning trace above answers when supported."), draft_.ai_show_thinking);
-        addCtrl(2, L"BUTTON", L"Models", BS_OWNERDRAW, ix + 250, 221, 114, 28, IDC_MANAGE_MODELS,
-            L"Enable or disable individual models or add custom IDs for this provider.");
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 227, iw - 372, 18, IDC_MODEL_STATUS);
+        addCtrl(2, L"BUTTON", L"Models", BS_OWNERDRAW, ix + 250, 187, 114, 28, IDC_MANAGE_MODELS,
+            L"Enable or disable individual NVIDIA NIM models or add custom model IDs.");
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 372, 193, iw - 372, 18, IDC_MODEL_STATUS);
 
-        addCompactSlider(2, ix,   258, L"Text Wait:",  1, 15, draft_.ai_text_timeout_sec,  IDC_SLD_AI_TEXT_TO, IDC_VAL_AI_TEXT_TO,
-            L"Seconds to wait for first token on text prompts before switching to the next model.");
-        addCompactSlider(2, col2, 258, L"Image Wait:", 2, 20, draft_.ai_image_timeout_sec, IDC_SLD_AI_IMG_TO,  IDC_VAL_AI_IMG_TO,
-            L"Seconds to wait for first token when an image is attached before switching models.");
+        addCompactSlider(2, ix,   224, L"Text Wait:",  1, 15, draft_.ai_text_timeout_sec,  IDC_SLD_AI_TEXT_TO, IDC_VAL_AI_TEXT_TO,
+            L"Seconds to wait for first token on text prompts before hedging the next model in background.");
+        addCompactSlider(2, col2, 224, L"Image Wait:", 2, 20, draft_.ai_image_timeout_sec, IDC_SLD_AI_IMG_TO,  IDC_VAL_AI_IMG_TO,
+            L"Seconds to wait for first token when an image is attached before hedging the next model.");
 
-        addCtrl(2, L"STATIC", L"Fallback Bang:", 0, ix, 294, 92, 18, 0,
-            L"Web bang to open automatically if no AI model responds (attached image is auto-copied to clipboard).");
-        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 94, 291, 220, 200, IDC_AI_FALLBACK_BANG,
-            L"Choose which web bang handles prompts if all tried AI models time out or fail.");
-        addCtrl(2, L"STATIC", L"Max Models:", 0, col2, 294, 84, 18, 0,
-            L"Maximum number of models to try before opening your Fallback Bang.");
-        addDrop(2, col2 + 88, 291, std::max(100, iw - (col2 - ix) - 88),
+        addCtrl(2, L"STATIC", L"Fallback Bang:", 0, ix, 260, 92, 18, 0,
+            L"Web bang to open automatically if no NVIDIA model responds (attached image is auto-copied to clipboard).");
+        addCtrl(2, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 94, 257, 220, 200, IDC_AI_FALLBACK_BANG,
+            L"Choose which web bang handles prompts if all tried NVIDIA models time out or fail.");
+        addCtrl(2, L"STATIC", L"Max Models:", 0, col2, 260, 84, 18, 0,
+            L"Maximum number of NVIDIA models to try before opening your Fallback Bang.");
+        addDrop(2, col2 + 88, 257, std::max(100, iw - (col2 - ix) - 88),
             { L"2 models", L"3 models", L"4 models", L"5 models", L"6 models" },
             std::clamp(draft_.ai_max_failover_models - 2, 0, 4), IDC_AI_MAX_FAILOVER,
             L"Cap how many models Auto Failover tries before switching to your Fallback Bang.");
 
-        setChk(addCtrl(2, L"BUTTON", L"OCR Images (Texify)", BS_AUTOCHECKBOX, ix, 326, 152, 22, IDC_AI_TEXIFY_OCR,
-            L"When ON, extracts text/LaTeX from attached images via one-shot qp_texify_ocr.exe (0 MB idle) for AI chat, Google AI & Google bangs. Turn OFF to send raw images to Vision models."), draft_.ai_use_texify_ocr);
-        addCtrl(2, L"BUTTON", L"Download Texify", BS_OWNERDRAW, ix + 158, 324, 134, 26, IDC_AI_TEXIFY_BTN,
+        setChk(addCtrl(2, L"BUTTON", L"OCR Images (Texify)", BS_AUTOCHECKBOX, ix, 294, 152, 22, IDC_AI_TEXIFY_OCR,
+            L"When ON, extracts text/LaTeX from attached images via one-shot qp_texify_ocr.exe (0 MB idle). Turn OFF to send raw images to Vision models."), draft_.ai_use_texify_ocr);
+        addCtrl(2, L"BUTTON", L"Download Texify", BS_OWNERDRAW, ix + 158, 292, 134, 26, IDC_AI_TEXIFY_BTN,
             L"Downloads quantized Xenova/texify ONNX weights (~316 MB) into DataDir\\models\\texify.");
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 300, 329, iw - 300, 18, IDC_TEXIFY_STATUS);
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 300, 297, iw - 300, 18, IDC_TEXIFY_STATUS);
 
         // Manage Models sub-view (covers Tab 2 cleanly when open)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
-            L"Toggles all models for this provider off or on.");
+            L"Toggles all NVIDIA NIM models off or on.");
         addCtrl(2, L"BUTTON", L"Only Active", BS_OWNERDRAW, ix + iw - 196, 80, 98, 28, IDC_MGR_ONLY_PRIMARY,
-            L"Keeps only the active model enabled for this provider.");
+            L"Keeps only the active NVIDIA NIM model enabled.");
         addCtrl(2, L"BUTTON", L"< Back",      BS_OWNERDRAW, ix + iw - 92,  80, 92, 28, IDC_MGR_BACK,
-            L"Returns to AI Providers settings.");
+            L"Returns to NVIDIA AI settings.");
         addCtrl(2, L"STATIC", L"", 0, ix, 116, iw, 18, IDC_MGR_SUBTITLE);
         addCtrl(2, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, ix, 140, iw - 114, 26, IDC_MGR_CUSTOM_EDIT,
-            L"Type any model ID to add it manually for the active provider.", true);
+            L"Type any NVIDIA NIM model ID to add it manually.", true);
         addCtrl(2, L"BUTTON", L"+ Add Model", BS_OWNERDRAW, ix + iw - 106, 139, 106, 28, IDC_MGR_CUSTOM_ADD,
-            L"Adds the custom model ID to this provider.");
+            L"Adds the custom model ID to NVIDIA NIM.");
         addCtrl(2, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
             ix, 174, iw, 368, IDC_MGR_LIST, L"Click any model row to enable or disable it.", true);
 
-        // Card 2 (y=368, h=202): Markdown Preview, Chat Display & History
+        // Card 2 (y=342, h=228): Markdown Preview, Chat Display & History Retention
         int cW = (iw - 30) / 4;
-        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 394, cW, 18, 0);
-        addDrop(2, ix, 412, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
+        addCtrl(2, L"STATIC", L"Chat Input:", 0, ix, 368, cW, 18, 0);
+        addDrop(2, ix, 386, cW, { L"Bottom", L"Top" }, (draft_.ai_input_pos == 1 ? 0 : 1), IDC_AI_INPUT_POS, L"AI prompt input position.");
 
-        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 394, cW, 18, 0);
-        addDrop(2, ix + (cW + 10), 412, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
+        addCtrl(2, L"STATIC", L"Message Style:", 0, ix + (cW + 10), 368, cW, 18, 0);
+        addDrop(2, ix + (cW + 10), 386, cW, { L"User Pills", L"Hairline", L"Indented" }, draft_.chat_style, IDC_CHAT_STYLE, L"Visual style of your prompt turns.");
 
-        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 394, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 2, 412, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
+        addCtrl(2, L"STATIC", L"Line Spacing:", 0, ix + (cW + 10) * 2, 368, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 2, 386, cW, { L"Compact", L"Comfy", L"Airy" }, draft_.chat_line_spacing, IDC_CHAT_SPACING, L"Markdown reading line height.");
 
-        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 394, cW, 18, 0);
-        addDrop(2, ix + (cW + 10) * 3, 412, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
+        addCtrl(2, L"STATIC", L"Scrollbar:", 0, ix + (cW + 10) * 3, 368, cW, 18, 0);
+        addDrop(2, ix + (cW + 10) * 3, 386, cW, { L"Thin", L"Auto", L"Hidden" }, draft_.chat_scrollbar_style, IDC_CHAT_SCROLLBAR, L"Chat scrollbar visibility.");
 
-        addCompactSlider(2, ix, 448, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
-        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 448, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable provider/model pill in Win+C / ? mode."), draft_.chat_show_model);
+        addCompactSlider(2, ix, 422, L"Max Height:", 35, 80, draft_.chat_max_height_pct, IDC_SLD_CHATH, IDC_VAL_CHATH, L"Max chat viewport height (% of monitor).");
+        setChk(addCtrl(2, L"BUTTON", L"Show Model Pill", BS_AUTOCHECKBOX, ix + 324, 422, 160, 22, IDC_CHAT_SHOW_MODEL, L"Shows clickable model pill in Win+C / ? mode."), draft_.chat_show_model);
 
-        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix,       486, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
-        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + 124, 486, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", SS_RIGHT, ix + 244, 492, iw - 244, 18, 0);
-        addCtrl(2, L"STATIC", L"Paste screenshots (Ctrl+V) in Win+C or web bangs (ai / g) to auto-extract LaTeX & text with Texify.", 0, ix, 530, iw, 18, 0);
+        setChk(addCtrl(2, L"BUTTON", L"Save Chat History", BS_AUTOCHECKBOX, ix, 458, 148, 22, IDC_AI_SAVE_HISTORY,
+            L"Uncheck to keep zero chat history on disk (clears saved chats when saved)."), draft_.ai_save_history);
+        addCtrl(2, L"STATIC", L"Keep Chats (1-100):", 0, ix + 158, 461, 122, 18, 0,
+            L"Maximum number of recent chats to keep in history (oldest chats are pruned automatically).");
+        HWND hMaxHist = addCtrl(2, L"EDIT", std::to_wstring(std::clamp(draft_.ai_max_history_chats, 0, 100)).c_str(),
+            WS_BORDER | ES_NUMBER, ix + 284, 457, 54, 24, IDC_AI_MAX_HISTORY,
+            L"Enter how many chats to keep (1-100, or 0 for none).");
+        EnableWindow(hMaxHist, draft_.ai_save_history ? TRUE : FALSE);
+        addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix + iw - 230, 455, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
+        addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + iw - 108, 455, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
+
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry  \u00B7  Ctrl+Tab Switch", 0, ix, 498, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"Paste screenshots (Ctrl+V) in Win+C or web bangs (ai / g) to auto-extract LaTeX & text with Texify.", 0, ix, 526, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
         setChk(addCtrl(3, L"BUTTON", L"Enable Quick-Dock Bar", BS_AUTOCHECKBOX, ix, 84, 175, 22, IDC_DOCK_ENABLE,
@@ -1570,13 +1573,13 @@ private:
         draft_.anim_selection = (SendMessageW(GetDlgItem(h, IDC_ANIM_SEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.anim_scroll = (SendMessageW(GetDlgItem(h, IDC_ANIM_SCROLL), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-        // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
-        int curP = AppConfig::clampProvider(ui_prov_tab_);
+        // Tab 2: NVIDIA AI
+        int curP = AI_PROVIDER_NVIDIA;
         bool keyUpdated = false;
         std::wstring typedKey = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
         if (!typedKey.empty()) {
             draft_.setProviderApiKey(curP, typedKey);
-            draft_.ai_provider = curP;
+            draft_.ai_provider = AI_PROVIDER_NVIDIA;
             SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
             keyUpdated = true;
         }
@@ -1589,7 +1592,6 @@ private:
                     std::wstring m = AppConfig::trim(buf);
                     if (!m.empty() && m.front() != L'(') {
                         draft_.setProviderModel(curP, m);
-                        if (draft_.hasProviderKey(curP)) draft_.ai_provider = curP;
                     }
                 }
             }
@@ -1601,6 +1603,13 @@ private:
         draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_use_texify_ocr = (SendMessageW(GetDlgItem(h, IDC_AI_TEXIFY_OCR), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_save_history = (SendMessageW(GetDlgItem(h, IDC_AI_SAVE_HISTORY), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        int parsedHist = _wtoi(getEditText(GetDlgItem(h, IDC_AI_MAX_HISTORY)).c_str());
+        draft_.ai_max_history_chats = std::clamp(parsedHist, 0, 100);
+        if (draft_.ai_save_history && draft_.ai_max_history_chats == 0) {
+            draft_.ai_save_history = false;
+            SendMessageW(GetDlgItem(h, IDC_AI_SAVE_HISTORY), BM_SETCHECK, BST_UNCHECKED, 0);
+        }
         AiModels::Registry::instance().syncToConfig(draft_);
         AiModels::ensureActiveSelectionValid(draft_);
 
@@ -1723,7 +1732,7 @@ private:
             g.DrawString(L"QuickPalette", -1, &titleF, Gdiplus::PointF(20.0f, 18.0f), &fgBr);
 
             static const wchar_t* tabs[NUM_TABS] = {
-                L"General", L"Appearance", L"AI Providers", L"Quick-Dock", L"Search & Rules"
+                L"General", L"Appearance", L"NVIDIA AI", L"Quick-Dock", L"Search & Rules"
             };
             static const LineIcons::IconKind tabIcons[NUM_TABS] = {
                 LineIcons::IconKind::Gear,
@@ -1789,8 +1798,8 @@ private:
                 if (manage_models_view_) {
                     drawCard(52, 504, L"MANAGE ENABLED MODELS");
                 } else {
-                    drawCard(52, 308, L"AI PROVIDERS — GROQ, NVIDIA NIM & GOOGLE GEMINI");
-                    drawCard(368, 202, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
+                    drawCard(52, 280, L"NVIDIA NIM — API KEY, MODEL & REASONING");
+                    drawCard(342, 228, L"MARKDOWN PREVIEW, CHAT DISPLAY & HISTORY");
                 }
             } else if (active_tab_ == 3) {
                 drawCard(52, 504, L"QUICK-DOCK BAR");
@@ -1818,9 +1827,7 @@ private:
         case IDC_ICON_BRAND:    return draft_.icon_mode == 0;
         case IDC_ICON_GENERIC:  return draft_.icon_mode == 1;
         case IDC_ICON_HIDDEN:   return draft_.icon_mode == 3;
-        case IDC_PROV_GROQ:     return ui_prov_tab_ == AI_PROVIDER_GROQ;
-        case IDC_PROV_NVIDIA:   return ui_prov_tab_ == AI_PROVIDER_NVIDIA;
-        case IDC_PROV_GEMINI:   return ui_prov_tab_ == AI_PROVIDER_GEMINI;
+
         default: return false;
         }
     }
@@ -1832,7 +1839,7 @@ private:
         int bh = r.bottom - r.top;
         if (bw <= 0 || bh <= 0) return;
 
-        int p = AppConfig::clampProvider(ui_prov_tab_);
+        int p = AI_PROVIDER_NVIDIA;
         const std::wstring& modelId = manage_model_items_[dis->itemID];
         bool enabled = !draft_.isModelDisabled(p, modelId);
         bool isPrimary = enabled && (AiModels::lowerCopy(modelId) == AiModels::lowerCopy(draft_.providerModel(p)));
@@ -2174,22 +2181,18 @@ private:
                 ShellExecuteW(nullptr, L"open", AppConfig::getDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
 
-            // Tab 2: AI Providers (Groq / NVIDIA NIM / Google Gemini)
-            case IDC_PROV_GROQ:
-            case IDC_PROV_NVIDIA:
-            case IDC_PROV_GEMINI: {
-                int newP = (id == IDC_PROV_NVIDIA) ? AI_PROVIDER_NVIDIA
-                         : ((id == IDC_PROV_GEMINI) ? AI_PROVIDER_GEMINI : AI_PROVIDER_GROQ);
-                // Persist any key typed before switching tabs
-                std::wstring typed = HttpUtils::sanitizeApiKey(getEditText(GetDlgItem(h, IDC_API_KEY)));
-                if (!typed.empty()) {
-                    self->draft_.setProviderApiKey(self->ui_prov_tab_, typed);
-                    SetWindowTextW(GetDlgItem(h, IDC_API_KEY), L"");
+            // Tab 2: NVIDIA AI
+            case IDC_AI_SAVE_HISTORY: {
+                bool on = (SendMessageW(GetDlgItem(h, IDC_AI_SAVE_HISTORY), BM_GETCHECK, 0, 0) == BST_CHECKED);
+                self->draft_.ai_save_history = on;
+                HWND hEd = GetDlgItem(h, IDC_AI_MAX_HISTORY);
+                if (hEd) {
+                    EnableWindow(hEd, on ? TRUE : FALSE);
+                    if (on && _wtoi(getEditText(hEd).c_str()) <= 0) {
+                        SetWindowTextW(hEd, L"20");
+                        self->draft_.ai_max_history_chats = 20;
+                    }
                 }
-                self->ui_prov_tab_ = newP;
-                self->manage_models_view_ = false;
-                self->syncAiControls(h);
-                self->repaintButtons(h, { IDC_PROV_GROQ, IDC_PROV_NVIDIA, IDC_PROV_GEMINI });
                 break;
             }
 
@@ -2202,7 +2205,7 @@ private:
             }
             case IDC_AI_MODEL: {
                 if (code == CBN_SELCHANGE && !self->syncing_ai_ui_) {
-                    int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                    int p = AI_PROVIDER_NVIDIA;
                     HWND mCombo = GetDlgItem(h, IDC_AI_MODEL);
                     int sel = mCombo ? (int)SendMessageW(mCombo, CB_GETCURSEL, 0, 0) : -1;
                     if (sel >= 0) {
@@ -2219,7 +2222,7 @@ private:
             }
 
             case IDC_CLEAR_KEY: {
-                int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                int p = AI_PROVIDER_NVIDIA;
                 const auto& pi = AiModels::providerInfo(p);
                 self->draft_.setProviderApiKey(p, L"");
                 self->draft_.providerFetched(p).clear();
@@ -2236,7 +2239,7 @@ private:
             }
 
             case IDC_REFRESH_MODELS:
-                self->refreshProviderModels(h, self->ui_prov_tab_);
+                self->refreshProviderModels(h, AI_PROVIDER_NVIDIA);
                 break;
 
             case IDC_AI_TEXIFY_BTN:
@@ -2254,7 +2257,7 @@ private:
                 break;
 
             case IDC_MGR_CUSTOM_ADD: {
-                int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                int p = AI_PROVIDER_NVIDIA;
                 std::wstring customId = AppConfig::trim(getEditText(GetDlgItem(h, IDC_MGR_CUSTOM_EDIT)));
                 if (customId.empty()) {
                     self->setStatus(h, L"Enter a model ID first.");
@@ -2267,7 +2270,7 @@ private:
             }
 
             case IDC_MGR_ENABLE_ALL: {
-                int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                int p = AI_PROVIDER_NVIDIA;
                 int enabledCnt = 0;
                 for (const auto& item : self->manage_model_items_) {
                     if (!self->draft_.isModelDisabled(p, item)) enabledCnt++;
@@ -2282,7 +2285,7 @@ private:
             }
 
             case IDC_MGR_ONLY_PRIMARY: {
-                int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                int p = AI_PROVIDER_NVIDIA;
                 if (!self->manage_model_items_.empty()) {
                     AiModels::ensureActiveSelectionValid(self->draft_);
                     std::wstring prim = self->draft_.providerModel(p);
@@ -2298,7 +2301,7 @@ private:
 
             case IDC_MGR_LIST: {
                 if (code == LBN_SELCHANGE) {
-                    int p = AppConfig::clampProvider(self->ui_prov_tab_);
+                    int p = AI_PROVIDER_NVIDIA;
                     HWND lb = GetDlgItem(h, IDC_MGR_LIST);
                     int sel = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
                     if (sel >= 0 && sel < (int)self->manage_model_items_.size()) {

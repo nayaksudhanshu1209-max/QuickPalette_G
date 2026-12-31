@@ -332,7 +332,7 @@ namespace ShellUtils {
         return true;
     }
 
-    // Prepares an image for Gemini upload (downscales only if larger than maxDim, saves compact JPEG/PNG)
+    // Prepares an image for NVIDIA NIM vision upload (downscales only if larger than maxDim, saves compact JPEG/PNG)
     inline bool prepareImageForAi(const std::wstring& srcPath, const std::wstring& dstPath, int maxDim = 1600) {
         if (!isRealFilePath(srcPath)) return false;
         Gdiplus::Bitmap src(srcPath.c_str());

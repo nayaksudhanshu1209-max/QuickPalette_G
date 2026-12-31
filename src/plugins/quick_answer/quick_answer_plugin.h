@@ -27,7 +27,7 @@ class QuickAnswerPlugin : public IPlugin {
     static constexpr wchar_t kQuoteMark  = 0x1D;
     static constexpr wchar_t kTurnMark   = 0x1E;
     static constexpr wchar_t kFieldMark  = 0x1F;
-    static constexpr size_t  kMaxSavedSessions = 50;
+    static constexpr size_t  kMaxSavedSessionsCap = 100;
     static constexpr size_t  kMaxPromptImages  = 3;
 
     struct ChatTurn {
@@ -44,7 +44,7 @@ class QuickAnswerPlugin : public IPlugin {
     };
 
     struct ModelTarget {
-        int provider = AI_PROVIDER_GROQ;
+        int provider = AI_PROVIDER_NVIDIA;
         std::wstring model;
         std::wstring api_key;
     };
@@ -58,7 +58,7 @@ class QuickAnswerPlugin : public IPlugin {
             Stopped
         };
         int idx = 0;
-        int provider = AI_PROVIDER_GROQ;
+        int provider = AI_PROVIDER_NVIDIA;
         std::wstring model;
         std::wstring tab_label;
         std::wstring pill_label;
@@ -110,9 +110,9 @@ class QuickAnswerPlugin : public IPlugin {
         std::wstring prep_label;
         std::wstring prep_status;
         int active_workers = 0;
-        int last_tried_prov = AI_PROVIDER_GROQ;
+        int last_tried_prov = AI_PROVIDER_NVIDIA;
         std::wstring last_tried_model_short;
-        bool failed_auth_providers[AI_PROVIDER_COUNT]{ false, false, false };
+        bool failed_auth_providers[AI_PROVIDER_COUNT]{ false };
         uint64_t touched_seq = 0;
     };
 
@@ -167,11 +167,10 @@ class QuickAnswerPlugin : public IPlugin {
         return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
     }
 
-    static std::wstring formatTabLabel(int provider, const std::wstring& model) {
-        const auto& pi = AiModels::providerInfo(provider);
+    static std::wstring formatTabLabel(int, const std::wstring& model) {
         std::wstring base = AiModels::shortModelName(model);
-        if (base.size() > 16) base = base.substr(0, 15) + L"..";
-        return std::wstring(pi.short_tag) + L" \u00B7 " + base;
+        if (base.size() > 20) base = base.substr(0, 19) + L"..";
+        return base;
     }
 
     static wchar_t variantStateChar(RaceVariant::State st) {
@@ -879,24 +878,9 @@ class QuickAnswerPlugin : public IPlugin {
             }
         }
 
-        // 3. Enabled models across all other configured providers (seamless cross-provider failover & vision auto-routing!)
-        if (cfg.ai_auto_failover || (hasImages && ordered.empty())) {
-            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
-                if (p == activeP || !cfg.hasProviderKey(p)) continue;
-                pushUnique(p, cfg.providerModel(p));
-                for (const auto& m : AiModels::getEnabledModels(p, cfg)) {
-                    pushUnique(p, m);
-                }
-            }
-        }
-
-        // Ensure vision fallback model is considered if user attached image on Groq without fetched list yet
+        // Ensure NVIDIA Vision fallback model is considered if user attached image without fetched list yet
         if (hasImages && ordered.empty()) {
-            if (cfg.hasProviderKey(AI_PROVIDER_GROQ) && !cfg.isModelDisabled(AI_PROVIDER_GROQ, L"qwen/qwen3.8-27b"))
-                ordered.push_back({ AI_PROVIDER_GROQ, L"qwen/qwen3.8-27b", HttpUtils::sanitizeApiKey(cfg.groq_api_key) });
-            else if (cfg.hasProviderKey(AI_PROVIDER_GEMINI) && !cfg.isModelDisabled(AI_PROVIDER_GEMINI, L"gemini-helium"))
-                ordered.push_back({ AI_PROVIDER_GEMINI, L"gemini-helium", HttpUtils::sanitizeApiKey(cfg.gemini_api_key) });
-            else if (cfg.hasProviderKey(AI_PROVIDER_NVIDIA) && !cfg.isModelDisabled(AI_PROVIDER_NVIDIA, L"nvidia/nemotron-3.5-super-vl-120b-a12b"))
+            if (cfg.hasProviderKey(AI_PROVIDER_NVIDIA) && !cfg.isModelDisabled(AI_PROVIDER_NVIDIA, L"nvidia/nemotron-3.5-super-vl-120b-a12b"))
                 ordered.push_back({ AI_PROVIDER_NVIDIA, L"nvidia/nemotron-3.5-super-vl-120b-a12b", HttpUtils::sanitizeApiKey(cfg.nvidia_api_key) });
         }
 
@@ -909,68 +893,21 @@ class QuickAnswerPlugin : public IPlugin {
             else healthy.push_back(t);
         }
 
-        // Rank backups by model speed tier + observed EMA TTFT, then round-robin interleave ACROSS providers
-        // so if the primary provider's host is slow or stalled, a different provider races immediately at slot #2!
+        // Rank NVIDIA backup models by speed tier + observed EMA TTFT for fast hedged failover
         if (healthy.size() > 2) {
-            auto speedTier = [](int p, const std::wstring& m) -> int {
+            auto nimSpeedTier = [](const std::wstring& m) -> int {
                 std::wstring lm = AiModels::lowerCopy(m);
-                if (p == AI_PROVIDER_GROQ) {
-                    if (lm.find(L"gpt-oss-20b") != std::wstring::npos || lm.find(L"8b-instant") != std::wstring::npos) return 0;
-                    if (lm.find(L"qwen3") != std::wstring::npos || lm.find(L"llama-4-scout") != std::wstring::npos) return 1;
-                    return 2;
-                }
-                if (p == AI_PROVIDER_GEMINI) {
-                    if (lm.find(L"flash-lite") != std::wstring::npos || lm.find(L"gemini-helium") != std::wstring::npos) return 0;
-                    if (lm.find(L"flash") != std::wstring::npos) return 1;
-                    return 2;
-                }
-                // NVIDIA NIM
-                if (lm.find(L"lightning") != std::wstring::npos) return 0;
+                if (lm.find(L"bolt") != std::wstring::npos || lm.find(L"lightning") != std::wstring::npos) return 0;
                 if (lm.find(L"super-vl") != std::wstring::npos) return 1;
                 if (lm.find(L"deepseek-v4.1-flash") != std::wstring::npos) return 4; // Frequently queued on free NIM
                 return 2;
             };
-
-            ModelTarget primary = healthy.front();
-            std::array<std::vector<ModelTarget>, AI_PROVIDER_COUNT> buckets;
-            for (size_t i = 1; i < healthy.size(); ++i) {
-                buckets[AppConfig::clampProvider(healthy[i].provider)].push_back(healthy[i]);
-            }
-            for (int p = 0; p < AI_PROVIDER_COUNT; ++p) {
-                if (buckets[p].size() > 1) {
-                    std::stable_sort(buckets[p].begin(), buckets[p].end(), [&](const ModelTarget& a, const ModelTarget& b) {
-                        int ta = speedTier(a.provider, a.model);
-                        int tb = speedTier(b.provider, b.model);
-                        if (ta != tb) return ta < tb;
-                        return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
-                    });
-                }
-            }
-
-            // Provider interleave order for backups: put OTHER configured providers (fastest first: Groq -> Gemini -> NVIDIA)
-            // ahead of repeating the primary host, so a host-level stall never delays switching to a different provider!
-            std::vector<int> provOrder;
-            for (int p : { AI_PROVIDER_GROQ, AI_PROVIDER_GEMINI, AI_PROVIDER_NVIDIA }) {
-                if (p != primary.provider && !buckets[p].empty()) provOrder.push_back(p);
-            }
-            if (!buckets[primary.provider].empty()) provOrder.push_back(primary.provider);
-
-            std::vector<ModelTarget> interleaved;
-            interleaved.reserve(healthy.size());
-            interleaved.push_back(std::move(primary));
-
-            std::array<size_t, AI_PROVIDER_COUNT> cursors{ 0, 0, 0 };
-            bool progress = true;
-            while (progress) {
-                progress = false;
-                for (int p : provOrder) {
-                    if (cursors[p] < buckets[p].size()) {
-                        interleaved.push_back(std::move(buckets[p][cursors[p]++]));
-                        progress = true;
-                    }
-                }
-            }
-            healthy = std::move(interleaved);
+            std::stable_sort(healthy.begin() + 1, healthy.end(), [&](const ModelTarget& a, const ModelTarget& b) {
+                int ta = nimSpeedTier(a.model);
+                int tb = nimSpeedTier(b.model);
+                if (ta != tb) return ta < tb;
+                return getModelTtftMs(a.provider, a.model) < getModelTtftMs(b.provider, b.model);
+            });
         }
         healthy.insert(healthy.end(), cooling.begin(), cooling.end());
         return healthy;
@@ -1090,8 +1027,33 @@ class QuickAnswerPlugin : public IPlugin {
         return true;
     }
 
+    size_t configuredMaxHistoryChats() const {
+        if (!ctx_ || !ctx_->config) return 20;
+        return std::min(ctx_->config->effectiveMaxHistoryChats(), kMaxSavedSessionsCap);
+    }
+
+    void pruneSavedSessionsLocked(size_t maxKeep) {
+        while (saved_sessions_.size() > maxKeep) {
+            for (const auto& t : saved_sessions_.back().turns) {
+                for (const auto& ip : t.images) {
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::path(ip), ec);
+                }
+            }
+            saved_sessions_.pop_back();
+        }
+    }
+
     void saveSessionsLocked() {
+        size_t maxKeep = configuredMaxHistoryChats();
         std::filesystem::path p = getSessionsFilePath();
+        if (maxKeep == 0) {
+            pruneSavedSessionsLocked(0);
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            return;
+        }
+        pruneSavedSessionsLocked(maxKeep);
         if (p.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(p.parent_path(), ec);
@@ -1102,7 +1064,7 @@ class QuickAnswerPlugin : public IPlugin {
         const char magic[4] = { 'Q', 'P', 'C', '2' };
         f.write(magic, 4);
 
-        uint32_t count = static_cast<uint32_t>(std::min(saved_sessions_.size(), kMaxSavedSessions));
+        uint32_t count = static_cast<uint32_t>(std::min(saved_sessions_.size(), maxKeep));
         writePod(f, count);
         for (uint32_t i = 0; i < count; ++i) {
             const auto& s = saved_sessions_[i];
@@ -1126,7 +1088,14 @@ class QuickAnswerPlugin : public IPlugin {
         std::lock_guard<std::mutex> lock(history_mtx_);
         saved_sessions_.clear();
 
+        size_t maxKeep = configuredMaxHistoryChats();
         std::filesystem::path p = getSessionsFilePath();
+        if (maxKeep == 0) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            return;
+        }
+
         std::ifstream f(p, std::ios::binary);
         if (!f.is_open()) return;
 
@@ -1169,10 +1138,18 @@ class QuickAnswerPlugin : public IPlugin {
         std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
             return a.updated_at > b.updated_at;
         });
+
+        if (saved_sessions_.size() > maxKeep) {
+            pruneSavedSessionsLocked(maxKeep);
+            saveSessionsLocked();
+        }
     }
 
     void upsertSavedSession(uint64_t chatId, const std::wstring& model, const std::vector<ChatTurn>& thread) {
         if (thread.empty()) return;
+        size_t maxKeep = configuredMaxHistoryChats();
+        if (maxKeep == 0) return;
+
         std::lock_guard<std::mutex> lock(history_mtx_);
 
         int64_t now = (int64_t)std::time(nullptr);
@@ -1198,20 +1175,13 @@ class QuickAnswerPlugin : public IPlugin {
         std::sort(saved_sessions_.begin(), saved_sessions_.end(), [](const SavedSession& a, const SavedSession& b) {
             return a.updated_at > b.updated_at;
         });
-        while (saved_sessions_.size() > kMaxSavedSessions) {
-            for (const auto& t : saved_sessions_.back().turns) {
-                for (const auto& ip : t.images) {
-                    std::error_code ec;
-                    std::filesystem::remove(std::filesystem::path(ip), ec);
-                }
-            }
-            saved_sessions_.pop_back();
-        }
+        pruneSavedSessionsLocked(maxKeep);
         saveSessionsLocked();
     }
 
     void appendChatHistoryTxt(int provider, const std::wstring& model, const std::wstring& promptText,
                               size_t userImgCount, const std::string& answerUtf8) {
+        if (configuredMaxHistoryChats() == 0) return;
         std::lock_guard<std::mutex> lock(history_mtx_);
 
         std::time_t now = std::time(nullptr);
@@ -1296,7 +1266,7 @@ class QuickAnswerPlugin : public IPlugin {
             turns_ = found.turns;
         }
 
-        int ap = ctx_->config ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
+        int ap = ctx_->config ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_NVIDIA;
         std::wstring activeModel = (ctx_->config && !ctx_->config->providerModel(ap).empty()) ? ctx_->config->providerModel(ap) : found.model;
         std::wstring activeThink = ctx_->config ? ctx_->config->ai_thinking_level : L"low";
 
@@ -1356,37 +1326,23 @@ class QuickAnswerPlugin : public IPlugin {
         body += "{\"model\":\"" + jsonEscape(AppConfig::toUtf8(model)) +
                 "\",\"stream\":" + (useStream ? "true" : "false");
 
-        // Exact provider-specific reasoning parameters verified against official NVIDIA NIM, Groq & Gemini docs.
-        // Never sends unsupported reasoning fields to ordinary non-reasoning models (effThink == "off").
+        // Official NVIDIA NIM reasoning parameters verified against build.nvidia.com API reference (Dec 2026).
+        // Never sends unsupported reasoning fields to non-reasoning models (effThink == "off").
         if (!minimalPayload && effThink != L"off") {
-            if (provider == AI_PROVIDER_GROQ) {
-                // Groq: include_reasoning and reasoning_format are mutually exclusive!
-                if (lowModel.find(L"gpt-oss") != std::wstring::npos ||
-                    lowModel.find(L"muse-spark") != std::wstring::npos) {
-                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    body += ",\"include_reasoning\":true";
-                } else if (lowModel.find(L"qwen3") != std::wstring::npos) {
-                    if (effThink == L"none") {
-                        body += ",\"reasoning_effort\":\"none\"";
-                    } else {
-                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                        body += ",\"reasoning_format\":\"parsed\"";
-                    }
-                }
-            } else if (provider == AI_PROVIDER_GEMINI) {
-                // Google Gemini OpenAI-compatible endpoint: ONLY reasoning_effort with Authorization: Bearer.
+            if (lowModel.find(L"nemotron-3.5-super") != std::wstring::npos ||
+                lowModel.find(L"nemotron-3.5-120b") != std::wstring::npos ||
+                lowModel.find(L"nemotron-3-ultra") != std::wstring::npos) {
+                // Per official NVIDIA build.nvidia.com docs: prefer top-level reasoning_effort for none, low, medium, high.
                 body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-            } else if (provider == AI_PROVIDER_NVIDIA) {
-                if (lowModel.find(L"nemotron-3") != std::wstring::npos) {
-                    if (effThink == L"none") {
-                        // Instant mode: explicitly disable reasoning (never accidentally activated by showReasoning!).
-                        body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
-                    } else {
-                        // Official NVIDIA NIM 2.0.13 Nemotron 3.5 Super / Ultra / Lightning effort parameter:
-                        // passes exact clamped effort ("low" | "medium" | "high") without collapsing into 2 levels.
-                        body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
-                    }
+            } else if (lowModel.find(L"nemotron-3") != std::wstring::npos) {
+                if (effThink == L"none") {
+                    body += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+                } else {
+                    body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
                 }
+            } else {
+                // Generic NVIDIA-hosted reasoning models (e.g. DeepSeek V4 / Qwen3 / Kimi)
+                body += ",\"reasoning_effort\":\"" + AppConfig::toUtf8(effThink) + "\"";
             }
         }
 
@@ -1589,7 +1545,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (race->cancel_flag && race->cancel_flag->load(std::memory_order_relaxed)) return;
 
         std::shared_ptr<RaceVariant> lastErrVar;
-        int lastProv = AI_PROVIDER_GROQ;
+        int lastProv = AI_PROVIDER_NVIDIA;
         std::wstring lastModelShort;
         {
             std::lock_guard<std::mutex> rlk(race->mtx);
@@ -2098,7 +2054,7 @@ class QuickAnswerPlugin : public IPlugin {
             }
             std::wstring msg;
             appendTaggedBlock(msg, L"INFO",
-                L"No AI API key saved yet. Open Settings (gear icon or Ctrl+,) -> AI Providers -> add a key for Groq, NVIDIA NIM, or Google Gemini and click Save & Apply.");
+                L"No NVIDIA NIM API key saved yet. Open Settings (gear icon or Ctrl+,) -> NVIDIA AI -> add your nvapi-... key from build.nvidia.com and click Save & Apply.");
             ctx_->show_answer_card(L"Add API Key", msg);
             return;
         }
@@ -2344,8 +2300,8 @@ class QuickAnswerPlugin : public IPlugin {
                 if (tryOpenFallbackBangForRace(race)) return;
                 std::wstring title = hasImages ? L"Vision Model Disabled" : L"No Enabled Models";
                 std::wstring msg = hasImages
-                    ? L"Enable a Vision model (Groq qwen3.8-27b, Gemini, or NVIDIA Nemotron Super VL) in Settings -> AI Providers."
-                    : L"Open Settings -> AI Providers -> Models to enable at least one model.";
+                    ? L"Enable a Vision model (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b) in Settings -> NVIDIA AI -> Models."
+                    : L"Open Settings -> NVIDIA AI -> Models to enable at least one model.";
                 {
                     std::lock_guard<std::mutex> lock(session_mtx_);
                     auto rit = active_races_.find(chatId);
@@ -2650,7 +2606,7 @@ public:
 
     std::optional<ChipInfo> matchChip(const std::wstring& trigger) const override {
         if (trigger == L"?") {
-            int ap = AI_PROVIDER_GROQ;
+            int ap = AI_PROVIDER_NVIDIA;
             if (ctx_ && ctx_->config) {
                 ap = AppConfig::clampProvider(ctx_->config->ai_provider);
                 prewarmConfigured();
@@ -2672,7 +2628,7 @@ public:
         }
         if (!active_chip.has_value() || active_chip->trigger != L"?") return;
 
-        int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_GROQ;
+        int ap = (ctx_ && ctx_->config) ? AppConfig::clampProvider(ctx_->config->ai_provider) : AI_PROVIDER_NVIDIA;
         const auto& pi = AiModels::providerInfo(ap);
 
         std::vector<std::wstring> imgs;
@@ -2710,9 +2666,10 @@ public:
             snap = saved_sessions_;
         }
 
-        if (snap.empty()) return;
+        size_t maxKeep = configuredMaxHistoryChats();
+        if (maxKeep == 0 || snap.empty()) return;
 
-        size_t limit = std::min<size_t>(snap.size(), kMaxSavedSessions);
+        size_t limit = std::min<size_t>(snap.size(), maxKeep);
         for (size_t i = 0; i < limit; ++i) {
             const auto& sess = snap[i];
             std::wstring firstPrompt = L"Untitled Chat";

@@ -61,7 +61,7 @@ namespace QpRegDetail {
 inline void registerAllPlugins(std::vector<std::unique_ptr<IPlugin>>& plugins) {
     plugins.clear();
 
-    // 1. Groq AI (Win+C / ? chip) & Settings GUI
+    // 1. NVIDIA AI (Win+C / ? chip) & Settings GUI
     plugins.push_back(std::make_unique<QuickAnswerPlugin>());
     plugins.push_back(std::make_unique<SettingsGuiPlugin>());
 

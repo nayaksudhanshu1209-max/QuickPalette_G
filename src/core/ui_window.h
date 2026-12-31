@@ -51,7 +51,7 @@ public:
     static constexpr int VARIANT_BAR_H = 30;
     static constexpr wchar_t kVarSep = 0x19;
     static constexpr wchar_t kVarBarMark = 0x1B;
-    static constexpr int MAX_AI_IMAGES = 3; // Safe shared vision cap across Groq, NVIDIA NIM & Gemini
+    static constexpr int MAX_AI_IMAGES = 3; // Max attached images per NVIDIA NIM vision turn
     static constexpr int AI_INPUT_VISIBLE_LINES = 2;
     static constexpr int AI_TOOLBAR_H = 30;
     static constexpr int MENU_ITEM_H = 34;
@@ -1752,7 +1752,7 @@ private:
         return !results.empty() && results[0].category == L"Recent Chats";
     }
 
-    // In Groq AI mode: NEVER show the redundant "Ask Groq: ..." row while typing,
+    // In NVIDIA AI mode: NEVER show the redundant "Ask NVIDIA: ..." row while typing,
     // and ONLY show Recent Chats history when explicitly revealed via Up Arrow / Back!
     bool shouldShowResultList() const {
         if (ocr_preview_open_ || isAnswerOpen() || results.empty()) return false;
@@ -2373,13 +2373,13 @@ private:
     }
 
     ChipInfo activeAiChip() const {
-        int p = config ? AppConfig::clampProvider(config->ai_provider) : AI_PROVIDER_GROQ;
+        int p = config ? AppConfig::clampProvider(config->ai_provider) : AI_PROVIDER_NVIDIA;
         const auto& pi = AiModels::providerInfo(p);
         return ChipInfo{ L"?", pi.chip_label, pi.color };
     }
 
     int activeAiProvider() const {
-        if (!config) return AI_PROVIDER_GROQ;
+        if (!config) return AI_PROVIDER_NVIDIA;
         return AppConfig::clampProvider(config->ai_provider);
     }
 
@@ -2446,7 +2446,7 @@ private:
     int curMenuItemH() const { return ai_picker_menu_ ? AI_MENU_ITEM_H : MENU_ITEM_H; }
     int curMenuW() const     { return ai_picker_menu_ ? AI_MENU_W : MENU_W; }
 
-    // Retry last prompt with any enabled model across Groq, NVIDIA NIM, or Google Gemini
+    // Retry last prompt with any enabled NVIDIA NIM model
     void openAiRetryModelMenu() {
         if (!config || !canRetryAiChat()) return;
         menu_items.clear();
@@ -2470,9 +2470,7 @@ private:
             }
             for (const auto& e : ordered) {
                 bool isCur = (e.provider == curP && AiModels::lowerCopy(e.model) == curLow);
-                const auto& pi = AiModels::providerInfo(e.provider);
-                std::wstring lbl = std::wstring(pi.short_tag) + L" \u00B7 " + AiModels::shortModelName(e.model) +
-                                   (isCur ? L" (current)" : L"");
+                std::wstring lbl = AiModels::shortModelName(e.model) + (isCur ? L" (current)" : L"");
                 int ep = e.provider;
                 std::wstring em = e.model;
                 menu_items.push_back({ lbl, [this, ep, em]() {
@@ -2522,15 +2520,14 @@ private:
         }
 
         if (!config->hasAnyAiKey()) {
-            menu_items.push_back({ L"Add API Key (Groq / NVIDIA / Gemini)...", [this]() { openSettingsDirectly(); } });
+            menu_items.push_back({ L"Add NVIDIA NIM API Key...", [this]() { openSettingsDirectly(); } });
         } else if (mixed.empty()) {
             menu_items.push_back({ L"No enabled models - Open Settings...", [this]() { openSettingsDirectly(); } });
         } else {
             for (const auto& e : mixed) {
                 bool active = (e.provider == curP && AiModels::lowerCopy(e.model) == curLow);
                 if (active) menu_idx = static_cast<int>(menu_items.size());
-                const auto& pi = AiModels::providerInfo(e.provider);
-                std::wstring lbl = std::wstring(pi.short_tag) + L" \u00B7 " + AiModels::shortModelName(e.model) +
+                std::wstring lbl = AiModels::shortModelName(e.model) +
                                    (AiModels::isVisionModel(e.provider, e.model) ? L" [V]" : L"");
                 int ep = e.provider;
                 std::wstring em = e.model;
@@ -2541,7 +2538,7 @@ private:
         }
 
         menu_items.push_back({
-            L"AI Provider Settings & Models...",
+            L"NVIDIA AI Settings & Models...",
             [this]() { openSettingsDirectly(); }
         });
 
@@ -3459,7 +3456,7 @@ private:
         if (chatComposer) {
             // Compact two-row fixed composer:
             //   Top row (100% full width): 2-line scrollable typing box
-            //   Bottom row (30px toolbar): [Groq] chip on left, [model pill] [retry] [img] [send] on right
+            //   Bottom row (30px toolbar): [NVIDIA] chip on left, [model pill] [retry] [img] [send] on right
             textY = (float)hdrTopY + 6.0f;
             cursorX = (float)(pad + 10);
             availW = std::max(140.0f, (float)w - (float)(pad * 2 + 24));
@@ -5408,7 +5405,7 @@ private:
                         }
                     }
                 } else {
-                    // In empty Groq AI chat: history ONLY appears when pressing Up Arrow!
+                    // In empty NVIDIA AI chat: history ONLY appears when pressing Up Arrow!
                     if (self->isChatMode() && !self->ai_history_open_) {
                         if (wp == VK_UP && self->input_text.empty()) {
                             self->ai_history_open_ = true;

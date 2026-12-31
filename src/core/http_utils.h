@@ -163,7 +163,7 @@ namespace HttpUtils {
                 ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
                 : WINHTTP_ACCESS_TYPE_NO_PROXY;
 
-            // Standard desktop UA prevents Cloudflare bare-client WAF 403/1010 or tarpit delays on api.groq.com.
+            // Standard desktop UA avoids bare-client WAF rejections or tarpit delays on HTTPS API gateways.
             const wchar_t* ua = L"QuickPalette/2.0 (Windows NT 10.0; Win64; x64)";
             HINTERNET s = WinHttpOpen(ua, accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (!s) {
@@ -518,7 +518,7 @@ namespace HttpUtils {
 
             WinHttpSetTimeouts(hReq, connectCapMs, connectCapMs, sendCapMs, firstMs);
 
-            // Request identity encoding so Cloudflare (Groq) & GFE (Gemini) flush SSE events immediately without gzip buffering
+            // Request identity encoding so reverse proxies flush SSE events immediately without gzip buffering
             std::vector<std::string> streamHeaders = headers;
             bool hasAcceptEnc = false;
             for (const auto& hdr : streamHeaders) {
@@ -759,7 +759,7 @@ namespace HttpUtils {
 
 // ==================== UNIFIED SHARED API ERROR HANDLING ====================
 // Used by both QuickAnswerPlugin and SettingsGuiPlugin to classify HTTP/network failures,
-// parse OpenAI/Gemini/NVIDIA JSON error payloads safely, and redact any accidentally echoed secrets.
+// parse NVIDIA NIM OpenAI-compatible JSON error payloads safely, and redact any accidentally echoed secrets.
 namespace ApiErrors {
 
     enum class Kind : uint8_t {
@@ -801,10 +801,7 @@ namespace ApiErrors {
                 }
             }
         };
-        redactPrefix(L"gsk_");
         redactPrefix(L"nvapi-");
-        redactPrefix(L"AIza");
-        redactPrefix(L"AQ.");
         redactPrefix(L"Bearer ");
         redactPrefix(L"bearer ");
         return text;

@@ -491,7 +491,7 @@ namespace TexifyOcr {
             return false;
         }
         if (!isModelInstalled()) {
-            outErr = L"Texify model not downloaded yet (Settings -> AI Providers -> Download Texify)";
+            outErr = L"Texify model not downloaded yet (Settings -> NVIDIA AI -> Download Texify)";
             return false;
         }
         if (!isAllowedImagePath(imagePath)) {
