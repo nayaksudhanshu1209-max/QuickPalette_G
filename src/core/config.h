@@ -33,6 +33,12 @@ struct DockItemDef {
     std::wstring action;
 };
 
+struct SlashPresetDef {
+    std::wstring trigger;
+    std::wstring label;
+    std::wstring instruction;
+};
+
 struct FrecencyEntry {
     int count = 0;
     long long last_used = 0;
@@ -52,6 +58,12 @@ struct ThemePreset {
 enum AiProviderId : int {
     AI_PROVIDER_NVIDIA = 0,
     AI_PROVIDER_COUNT  = 1
+};
+
+enum AiOcrMode : int {
+    AI_OCR_VISION      = 0, // Send raw image directly to NVIDIA Vision model
+    AI_OCR_WIN_TEXT    = 1, // Instant local Windows Built-in OCR (<0.5s, plain text)
+    AI_OCR_TEXIFY_MATH = 2  // Local HDD-Safe Texify ONNX OCR (Math & LaTeX)
 };
 
 struct AppConfig {
@@ -84,7 +96,8 @@ struct AppConfig {
     int ai_image_timeout_sec = 5;          // First-response timeout (sec) for image prompts before hedging next model
     int ai_max_failover_models = 4;        // Max models to try (2..6) before falling back to AI web bang
     std::wstring ai_fallback_bang = L"ai"; // Bang trigger opened in browser if no AI model responds (empty = off)
-    bool ai_use_texify_ocr = true;         // Extract image text/LaTeX locally via one-shot Texify helper before sending query
+    int ai_ocr_mode = AI_OCR_WIN_TEXT;     // 0=Cloud Vision, 1=Instant Win OCR, 2=Math LaTeX (Texify)
+    bool ai_use_texify_ocr = true;         // Legacy mirror (true when ai_ocr_mode == AI_OCR_TEXIFY_MATH)
     bool ai_save_history = true;           // Whether to save AI chat history to disk
     int ai_max_history_chats = 20;         // Max number of saved chats to keep (0..100; 0 = none)
     std::set<std::wstring> ai_disabled_models; // lowercase "nvidia|id"
@@ -111,6 +124,7 @@ struct AppConfig {
     int row_gap = 2;
     std::wstring font_family = L"Segoe UI";
     int font_size = 16;
+    int x_offset_percent = 50;      // 0=Left, 50=Center, 100=Right
     int y_offset_percent = 20;
     COLORREF bg_color = RGB(22, 22, 28);
     COLORREF accent_color = RGB(99, 179, 237);
@@ -160,6 +174,9 @@ struct AppConfig {
 
     // [Commands]
     std::vector<CustomCmdDef> custom_commands;
+
+    // [SlashPresets]
+    std::vector<SlashPresetDef> slash_presets;
 
     // [Hidden]
     std::set<std::wstring> hidden_ids;
@@ -505,6 +522,29 @@ struct AppConfig {
         }
     }
 
+    const SlashPresetDef* findSlashPreset(const std::wstring& trig) const {
+        std::wstring low = lowerCopyW(trim(trig));
+        if (!low.empty() && low.front() == L'/') low.erase(0, 1);
+        if (low.empty()) return nullptr;
+        for (const auto& sp : slash_presets) {
+            std::wstring st = lowerCopyW(trim(sp.trigger));
+            if (!st.empty() && st.front() == L'/') st.erase(0, 1);
+            if (st == low) return &sp;
+        }
+        return nullptr;
+    }
+
+    void setDefaultSlashPresets() {
+        slash_presets = {
+            { L"solve",   L"Step-by-Step Solve",  L"Solve step-by-step showing all formulas, substitutions, and the final boxed answer." },
+            { L"short",   L"Concise Answer",      L"Give a direct, ultra-concise answer in 2-4 short lines or bullets with zero filler." },
+            { L"explain", L"Simple Explanation",  L"Explain clearly from first principles with an intuitive example." },
+            { L"fix",     L"Debug & Fix Code",    L"Identify the exact root cause and provide the minimal corrected code." },
+            { L"summary", L"Summarize",           L"Summarize the key points clearly in structured bullet points." },
+            { L"mcq",     L"Quick MCQ Answer",    L"Identify the correct option immediately and give a brief 2-line justification." }
+        };
+    }
+
     const BangDef* findBangByTrigger(const std::wstring& trig) const {
         auto toLow = [](std::wstring s) {
             for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
@@ -650,7 +690,8 @@ struct AppConfig {
         ai_image_timeout_sec = 5;
         ai_max_failover_models = 4;
         ai_fallback_bang = L"ai";
-        ai_use_texify_ocr = true;
+        ai_ocr_mode = AI_OCR_WIN_TEXT;
+        ai_use_texify_ocr = false;
         ai_save_history = true;
         ai_max_history_chats = 20;
         ai_disabled_models.clear();
@@ -675,6 +716,7 @@ struct AppConfig {
         row_gap = 2;
         font_family = L"Segoe UI";
         font_size = 16;
+        x_offset_percent = 50;
         y_offset_percent = 20;
         bg_color = RGB(22, 22, 28);
         accent_color = RGB(99, 179, 237);
@@ -708,6 +750,7 @@ struct AppConfig {
         icon_size = 16;
 
         setDefaultDock();
+        setDefaultSlashPresets();
         icon_presets.clear();
 
         search_folders.clear();
@@ -758,6 +801,9 @@ struct AppConfig {
         frecency.clear();
 
         bool sawDockSection = false;
+        bool sawSlashSection = false;
+        bool sawOcrModeKey = false;
+        slash_presets.clear();
         std::string line_utf8;
         std::wstring section;
         while (std::getline(f, line_utf8)) {
@@ -766,6 +812,7 @@ struct AppConfig {
             if (line.front() == L'[' && line.back() == L']') {
                 section = line.substr(1, line.size() - 2);
                 if (section == L"QuickDock") sawDockSection = true;
+                else if (section == L"SlashPresets") sawSlashSection = true;
                 continue;
             }
             size_t eq = line.find(L'=');
@@ -812,6 +859,7 @@ struct AppConfig {
                 else if (key == L"image_timeout_sec") ai_image_timeout_sec = std::clamp(_wtoi(val.c_str()), 2, 20);
                 else if (key == L"max_failover_models") ai_max_failover_models = std::clamp(_wtoi(val.c_str()), 2, 6);
                 else if (key == L"fallback_bang") ai_fallback_bang = trim(val);
+                else if (key == L"ocr_mode") { ai_ocr_mode = std::clamp(_wtoi(val.c_str()), 0, 2); sawOcrModeKey = true; }
                 else if (key == L"use_texify_ocr") ai_use_texify_ocr = parseBool(val);
                 else if (key == L"save_history") ai_save_history = parseBool(val);
                 else if (key == L"max_history_chats") ai_max_history_chats = std::clamp(_wtoi(val.c_str()), 0, 100);
@@ -842,6 +890,7 @@ struct AppConfig {
                 else if (key == L"row_gap") row_gap = std::clamp(_wtoi(val.c_str()), 0, 8);
                 else if (key == L"font_family" && !val.empty()) font_family = val;
                 else if (key == L"font_size") font_size = std::clamp(_wtoi(val.c_str()), 12, 22);
+                else if (key == L"x_offset_percent") x_offset_percent = std::clamp(_wtoi(val.c_str()), 0, 100);
                 else if (key == L"y_offset_percent") y_offset_percent = std::clamp(_wtoi(val.c_str()), 0, 45);
                 else if (key == L"launcher_style") launcher_style = std::clamp(_wtoi(val.c_str()), 0, 1);
                 else if (key == L"bg_color") bg_color = parseHexColor(val, bg_color);
@@ -898,6 +947,20 @@ struct AppConfig {
                 }
             } else if (section == L"Commands") {
                 if (!key.empty() && !val.empty()) custom_commands.push_back({key, val});
+            } else if (section == L"SlashPresets") {
+                std::wstring trig = key;
+                if (!trig.empty() && trig.front() == L'/') trig.erase(0, 1);
+                trig = trim(trig);
+                if (!trig.empty() && !val.empty()) {
+                    size_t pipe = val.find(L'|');
+                    if (pipe != std::wstring::npos) {
+                        std::wstring lbl = trim(val.substr(0, pipe));
+                        std::wstring instr = trim(val.substr(pipe + 1));
+                        if (!instr.empty()) slash_presets.push_back({ trig, lbl.empty() ? trig : lbl, instr });
+                    } else {
+                        slash_presets.push_back({ trig, trig, val });
+                    }
+                }
             } else if (section == L"Hidden") {
                 if (!val.empty()) hidden_ids.insert(val);
             } else if (section == L"Habits") {
@@ -914,6 +977,11 @@ struct AppConfig {
         }
 
         if (!sawDockSection) setDefaultDock();
+        if (!sawSlashSection) setDefaultSlashPresets();
+        if (!sawOcrModeKey) {
+            ai_ocr_mode = ai_use_texify_ocr ? AI_OCR_TEXIFY_MATH : AI_OCR_VISION;
+        }
+        ai_use_texify_ocr = (ai_ocr_mode == AI_OCR_TEXIFY_MATH);
         ai_provider = AI_PROVIDER_NVIDIA;
         if (!hasProviderKey(AI_PROVIDER_NVIDIA)) nvidia_fetched_models.clear();
     }
@@ -974,7 +1042,8 @@ struct AppConfig {
         f << "image_timeout_sec=" << std::clamp(ai_image_timeout_sec, 2, 20) << "\n";
         f << "max_failover_models=" << std::clamp(ai_max_failover_models, 2, 6) << "\n";
         f << "fallback_bang=" << toUtf8(trim(ai_fallback_bang)) << "\n";
-        f << "use_texify_ocr=" << bStr(ai_use_texify_ocr) << "\n";
+        f << "ocr_mode=" << std::clamp(ai_ocr_mode, 0, 2) << "\n";
+        f << "use_texify_ocr=" << bStr(ai_ocr_mode == AI_OCR_TEXIFY_MATH) << "\n";
         f << "save_history=" << bStr(ai_save_history) << "\n";
         f << "max_history_chats=" << std::clamp(ai_max_history_chats, 0, 100) << "\n";
         f << "ai_input_pos=" << ai_input_pos << "\n";
@@ -1017,6 +1086,7 @@ struct AppConfig {
         f << "row_gap=" << row_gap << "\n";
         f << "font_family=" << toUtf8(font_family) << "\n";
         f << "font_size=" << font_size << "\n";
+        f << "x_offset_percent=" << std::clamp(x_offset_percent, 0, 100) << "\n";
         f << "y_offset_percent=" << y_offset_percent << "\n";
         f << "bg_color=" << toUtf8(colorToHex(bg_color)) << "\n";
         f << "accent_color=" << toUtf8(colorToHex(accent_color)) << "\n";
@@ -1069,6 +1139,16 @@ struct AppConfig {
         f << "[Commands]\n";
         for (const auto& c : custom_commands)
             f << toUtf8(c.name) << "=" << toUtf8(c.command) << "\n";
+        f << "\n";
+
+        f << "[SlashPresets]\n";
+        for (const auto& sp : slash_presets) {
+            std::wstring tr = sp.trigger;
+            if (!tr.empty() && tr.front() == L'/') tr.erase(0, 1);
+            if (!tr.empty() && !sp.instruction.empty()) {
+                f << toUtf8(tr) << "=" << toUtf8(sp.label.empty() ? tr : sp.label) << "|" << toUtf8(sp.instruction) << "\n";
+            }
+        }
         f << "\n";
 
         f << "[Hidden]\n";

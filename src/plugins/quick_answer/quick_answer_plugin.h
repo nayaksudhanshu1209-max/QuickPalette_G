@@ -19,8 +19,10 @@
 #include "../../core/http_utils.h"
 #include "../../core/shell_utils.h"
 #include "../../core/texify_ocr.h"
+#include "../../core/win_ocr.h"
 
 class QuickAnswerPlugin : public IPlugin {
+    static constexpr wchar_t kRestorePromptMark = 0x18;
     static constexpr wchar_t kVarSep     = 0x19;
     static constexpr wchar_t kSkipOcrMark = 0x1A;
     static constexpr wchar_t kVarBarMark = 0x1B;
@@ -373,11 +375,23 @@ class QuickAnswerPlugin : public IPlugin {
         outQuestion = AppConfig::trim(raw.substr(pos));
     }
 
-    static std::wstring formatPromptForModel(const std::wstring& rawText) {
+    static std::wstring expandSlashPreset(const std::wstring& question, const AppConfig* cfg) {
+        if (!cfg || question.size() < 2 || question[0] != L'/') return question;
+        size_t sp = question.find_first_of(L" \t\r\n");
+        std::wstring token = (sp == std::wstring::npos) ? question.substr(1) : question.substr(1, sp - 1);
+        const SlashPresetDef* preset = cfg->findSlashPreset(token);
+        if (!preset || preset->instruction.empty()) return question;
+        std::wstring rest = (sp == std::wstring::npos) ? L"" : AppConfig::trim(question.substr(sp));
+        if (rest.empty()) return preset->instruction;
+        return L"[Instruction: " + preset->instruction + L"]\n\n" + rest;
+    }
+
+    static std::wstring formatPromptForModel(const std::wstring& rawText, const AppConfig* cfg = nullptr) {
         std::vector<std::wstring> dummyImgs;
         std::wstring quote, question;
         parseIncomingPayload(rawText, dummyImgs, quote, question);
-        if (quote.empty()) return question;
+        std::wstring expanded = expandSlashPreset(question, cfg);
+        if (quote.empty()) return expanded;
 
         std::wstring out = L"Re:\n> ";
         for (wchar_t c : quote) {
@@ -386,7 +400,7 @@ class QuickAnswerPlugin : public IPlugin {
             else out.push_back(c);
         }
         out += L"\n\n";
-        out += question;
+        out += expanded;
         return out;
     }
 
@@ -1371,7 +1385,8 @@ class QuickAnswerPlugin : public IPlugin {
                                                 bool minimalPayload = false,
                                                 bool compactHistory = false,
                                                 bool useStream = true,
-                                                const std::unordered_map<std::wstring, std::string>* imgB64Cache = nullptr) {
+                                                const std::unordered_map<std::wstring, std::string>* imgB64Cache = nullptr,
+                                                const AppConfig* cfg = nullptr) {
         const std::wstring lowModel = AiModels::lowerCopy(model);
         const std::wstring effThink = AiModels::clampThinkingLevel(provider, model, requestedThinkingLevel);
         const bool visionOk = AiModels::isVisionModel(provider, model);
@@ -1440,7 +1455,7 @@ class QuickAnswerPlugin : public IPlugin {
         std::vector<OutMsg> outMsgs;
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& t = list[i];
-            std::wstring contentW = t.is_user ? formatPromptForModel(t.text) : t.text;
+            std::wstring contentW = t.is_user ? formatPromptForModel(t.text, cfg) : t.text;
             bool attachImgs = (t.is_user && visionOk && i == activeImgTurnIdx && !t.images.empty());
             if (!attachImgs && contentW.empty()) continue;
             if (!outMsgs.empty() && outMsgs.back().is_user == t.is_user) {
@@ -1622,15 +1637,23 @@ class QuickAnswerPlugin : public IPlugin {
 
         bool stillActive = false;
         std::vector<ChatTurn> cur;
+        std::wstring restoreQuestion;
+        {
+            std::vector<std::wstring> dImgs;
+            std::wstring dQuote, dQuest;
+            parseIncomingPayload(race->stored_text, dImgs, dQuote, dQuest);
+            if (!dQuest.empty() && dQuest != L"Describe this image.") restoreQuestion = dQuest;
+            for (auto& ch : restoreQuestion) {
+                if (ch == kRestorePromptMark || ch == kVarBarMark) ch = L' ';
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(session_mtx_);
             auto rit = active_races_.find(race->chat_id);
             if (rit != active_races_.end() && rit->second == race) active_races_.erase(rit);
             if (active_chat_id_ == race->chat_id && active_chat_req_id_ == race->req_id) {
                 stillActive = true;
-                if (!turns_.empty() && turns_.back().is_user && turns_.back().text == race->stored_text) {
-                    turns_.pop_back();
-                }
+                // Keep the failed user turn in turns_ so instant Retry (Ctrl+R / Retry button) works immediately!
                 cur = turns_;
             }
         }
@@ -1639,7 +1662,14 @@ class QuickAnswerPlugin : public IPlugin {
             bgErr.push_back({ false, L"**[" + errTitle + L"]** " + errMsg, {} });
             upsertSavedSession(race->chat_id, L"", bgErr);
         } else if (ctx_ && ctx_->show_answer_card) {
-            ctx_->show_answer_card(errTitle, formatTranscript(cur, L"[Error] " + errMsg));
+            std::wstring payload;
+            if (!restoreQuestion.empty()) {
+                payload.push_back(kRestorePromptMark);
+                payload += restoreQuestion;
+                payload.push_back(kRestorePromptMark);
+            }
+            payload += formatTranscript(cur, L"[Error] " + errMsg + L"  (Edit below & press Enter, or press Ctrl+R to retry)");
+            ctx_->show_answer_card(errTitle, payload);
         }
     }
 
@@ -1694,7 +1724,7 @@ class QuickAnswerPlugin : public IPlugin {
                 const bool nonStream = useNonStreamFallback;
                 const std::string body = buildProviderRequestJson(
                     apiSnapshot, target.provider, target.model, thinkingLevel, showReasoning,
-                    useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache
+                    useMinimalRetry, useCompactHistory, !nonStream, &imgB64Cache, &race->cfg_snapshot
                 );
 
                 std::string repContent;
@@ -2157,14 +2187,24 @@ class QuickAnswerPlugin : public IPlugin {
                 rawImages = turns_.back().images;
                 snapshot = turns_;
             } else {
-                turns_.push_back({ true, storedText, rawImages });
+                if (!turns_.empty() && turns_.back().is_user) {
+                    // Replace previous unanswered/failed user turn cleanly when user edits & resends
+                    if (rawImages.empty() && !turns_.back().images.empty()) {
+                        rawImages = turns_.back().images;
+                    }
+                    turns_.back() = { true, storedText, rawImages };
+                } else {
+                    turns_.push_back({ true, storedText, rawImages });
+                }
                 snapshot = turns_;
             }
         }
 
-        const bool willRunTexifyOcr = (!skipOcr && !rawImages.empty() && cfgSnapshot.ai_use_texify_ocr && TexifyOcr::isReady());
-        bool hasImages = !rawImages.empty() && !willRunTexifyOcr;
-        if (!hasImages && !willRunTexifyOcr) {
+        const bool willRunWinOcr    = (!skipOcr && !rawImages.empty() && cfgSnapshot.ai_ocr_mode == AI_OCR_WIN_TEXT && WinOcr::isAvailable());
+        const bool willRunTexifyOcr = (!skipOcr && !rawImages.empty() && cfgSnapshot.ai_ocr_mode == AI_OCR_TEXIFY_MATH && TexifyOcr::isReady());
+        const bool willRunAnyOcr    = (willRunWinOcr || willRunTexifyOcr);
+        bool hasImages = !rawImages.empty() && !willRunAnyOcr;
+        if (!hasImages && !willRunAnyOcr) {
             size_t lookStart = (snapshot.size() > 3) ? (snapshot.size() - 3) : 0;
             for (size_t i = lookStart; i < snapshot.size(); ++i) {
                 if (snapshot[i].is_user && !snapshot[i].images.empty()) { hasImages = true; break; }
@@ -2175,9 +2215,11 @@ class QuickAnswerPlugin : public IPlugin {
         int initialProv = initialTargets.empty() ? cfgSnapshot.ai_provider : initialTargets.front().provider;
         std::wstring initialModel = initialTargets.empty() ? cfgSnapshot.providerModel(initialProv) : initialTargets.front().model;
         std::wstring initialLabel = AiModels::formatModelPillLabel(initialProv, initialModel, thinkingLevel);
-        std::wstring startStatus = willRunTexifyOcr
-            ? L"Extracting text (Texify)..."
-            : ((!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking...");
+        std::wstring startStatus = willRunWinOcr
+            ? L"Extracting text (Win OCR)..."
+            : (willRunTexifyOcr
+                ? L"Extracting text (Texify)..."
+                : ((!retryExistingLastTurn && !rawImages.empty()) ? L"Preparing image..." : L"Thinking..."));
 
         auto race = std::make_shared<RaceSession>();
         race->chat_id = chatId;
@@ -2209,7 +2251,7 @@ class QuickAnswerPlugin : public IPlugin {
         if (!slot->isAlive()) return;
         std::thread([this, slot, race, rawImages, retryExistingLastTurn, initialModel, initialLabel,
                      cfgSnapshot, autoFailover, thinkingLevel,
-                     willRunTexifyOcr, hasImages, chatId, myReqId, cancelFlag]() mutable {
+                     willRunWinOcr, willRunTexifyOcr, hasImages, chatId, myReqId, cancelFlag]() mutable {
 
             auto isCancelled = [&]() -> bool {
                 return !slot->isAlive() || (cancelFlag && cancelFlag->load(std::memory_order_relaxed));
@@ -2261,17 +2303,32 @@ class QuickAnswerPlugin : public IPlugin {
                 publishRaceToUiIfActive(race);
             }
 
-            // 1b. On-demand Texify OCR (one-shot helper -> exits immediately)
+            // 1b. On-demand local OCR (Instant Win OCR or HDD-Safe Texify Math OCR)
             std::vector<ChatTurn> apiSnapshot = snapshot;
-            if (willRunTexifyOcr) {
+            if (willRunWinOcr || willRunTexifyOcr) {
                 const std::vector<std::wstring>& ocrImgs = !savedImages.empty() ? savedImages : rawImages;
                 std::wstring ocrText, ocrErr;
                 {
                     std::lock_guard<std::mutex> rlk(race->mtx);
-                    race->prep_status = L"Extracting text & equations with Texify...";
+                    race->prep_status = willRunWinOcr
+                        ? L"Extracting text (Win OCR)..."
+                        : L"Extracting text & equations with Texify...";
                 }
                 publishRaceToUiIfActive(race);
-                if (TexifyOcr::runOcrBatchSync(ocrImgs, ocrText, ocrErr, cancelFlag.get()) && !ocrText.empty()) {
+                bool ocrOk = false;
+                if (willRunWinOcr) {
+                    for (const auto& ip : ocrImgs) {
+                        std::wstring part, pErr;
+                        if (WinOcr::runOcrSync(ip, part, pErr, cancelFlag.get()) && !part.empty()) {
+                            if (!ocrText.empty()) ocrText += L"\n\n";
+                            ocrText += part;
+                        }
+                    }
+                    ocrOk = !ocrText.empty();
+                } else {
+                    ocrOk = TexifyOcr::runOcrBatchSync(ocrImgs, ocrText, ocrErr, cancelFlag.get()) && !ocrText.empty();
+                }
+                if (ocrOk) {
                     hasImages = false;
                     if (!apiSnapshot.empty() && apiSnapshot.back().is_user) {
                         std::vector<std::wstring> dummyI;

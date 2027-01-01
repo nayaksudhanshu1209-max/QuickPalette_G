@@ -648,61 +648,22 @@ bool runTexifyInference(const std::filesystem::path& modelDir,
 
     Ort::Env env(ORT_LOGGING_LEVEL_FATAL, "qp_texify_ocr");
 
-    // Helper: loads a pre-cached ORT_ENABLE_ALL fused graph from modelDir\opt_cache (instant startup!)
-    // or runs ORT_ENABLE_ALL once and atomically caches the optimized graph for all future runs.
-    auto makeBaseOpts = [&]() {
+    // HDD-Safe CPU INT8 mode (optimized for 4 GB RAM + mechanical 5400 RPM HDDs):
+    //   - Zero opt_cache disk writes (prevents 100% Disk Active Time freezes on HDDs).
+    //   - DisableCpuMemArena + DisableMemPattern keeps peak RAM minimal so Windows avoids pagefile thrashing.
+    //   - ORT_ENABLE_EXTENDED enables fast in-memory INT8/Transformer fusions without ORT_ENABLE_ALL layout bloat.
+    //   - Uses all physical CPU cores under BELOW_NORMAL_PRIORITY_CLASS so Windows UI stays responsive.
+    auto openCachedSession = [&](const std::filesystem::path& srcModel, const wchar_t* /*tag*/) -> Ort::Session {
         Ort::SessionOptions o;
         o.SetIntraOpNumThreads(static_cast<int>(physCores));
         o.SetInterOpNumThreads(1);
         o.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        // Keep spinning enabled for fast multi-core Transformer matmuls; BELOW_NORMAL_PRIORITY_CLASS prevents desktop lag.
+        o.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+        o.DisableCpuMemArena();
+        o.DisableMemPattern();
         o.AddConfigEntry("session.intra_op.allow_spinning", "1");
         o.AddConfigEntry("session.inter_op.allow_spinning", "0");
-        return o;
-    };
-
-    std::filesystem::path optCacheDir = modelDir / L"opt_cache";
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(optCacheDir, ec);
-    }
-
-    auto openCachedSession = [&](const std::filesystem::path& srcModel, const wchar_t* tag) -> Ort::Session {
-        std::error_code ec;
-        uintmax_t srcSz = std::filesystem::file_size(srcModel, ec);
-        std::wstring cacheName = std::wstring(tag) + L"_v1_" + std::to_wstring(srcSz) + L".opt.onnx";
-        std::filesystem::path optPath = optCacheDir / cacheName;
-
-        // Fast path: load already-fused ORT_ENABLE_ALL model directly (0ms graph optimization!)
-        if (std::filesystem::is_regular_file(optPath, ec) && !ec &&
-            std::filesystem::file_size(optPath, ec) >= 1024u * 1024u) {
-            try {
-                Ort::SessionOptions fastOpts = makeBaseOpts();
-                fastOpts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-                return Ort::Session(env, optPath.c_str(), fastOpts);
-            } catch (...) {
-                std::filesystem::remove(optPath, ec);
-            }
-        }
-
-        // First-run path: optimize with full ORT_ENABLE_ALL and atomically save to opt_cache for instant future runs
-        std::filesystem::path tmpOpt = optCacheDir / (cacheName + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp");
-        std::filesystem::remove(tmpOpt, ec);
-
-        Ort::SessionOptions optOpts = makeBaseOpts();
-        optOpts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        optOpts.SetOptimizedModelFilePath(tmpOpt.c_str());
-
-        Ort::Session sess(env, srcModel.c_str(), optOpts);
-        if (std::filesystem::is_regular_file(tmpOpt, ec) && !ec &&
-            std::filesystem::file_size(tmpOpt, ec) >= 1024u * 1024u) {
-            if (!MoveFileExW(tmpOpt.c_str(), optPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                std::filesystem::remove(tmpOpt, ec);
-            }
-        } else {
-            std::filesystem::remove(tmpOpt, ec);
-        }
-        return sess;
+        return Ort::Session(env, srcModel.c_str(), o);
     };
 
     Ort::AllocatorWithDefaultOptions alloc;

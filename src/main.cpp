@@ -13,6 +13,7 @@
 static constexpr int HOTKEY_ID       = 1;
 static constexpr int HOTKEY_AI_ID    = 2;
 static constexpr int HOTKEY_FILES_ID = 3;
+static constexpr int HOTKEY_SNIP_ID  = 4;
 static constexpr UINT WM_TRAYICON       = WM_APP + 1;
 static constexpr UINT WM_REBIND_HOTKEY  = WM_APP + 2;
 static constexpr UINT WM_TOGGLE_PALETTE = WM_APP + 3;
@@ -20,6 +21,7 @@ static constexpr UINT WM_SYNC_HOOKS     = WM_APP + 6;
 static constexpr UINT WM_TOGGLE_AI      = WM_APP + 8;
 static constexpr UINT WM_TOGGLE_FILES   = WM_APP + 12;
 static constexpr UINT WM_HIDE_ALL       = WM_APP + 13;
+static constexpr UINT WM_SNIP_TO_AI     = WM_APP + 14;
 static constexpr UINT_PTR TIMER_TOPMOST = 99;
 static constexpr int IDI_APP_ICON = 101;
 static constexpr WORD VK_MASK_DUMMY = 0xE8;
@@ -41,6 +43,9 @@ static bool g_winFRepeat = false;
 static bool g_topmostTimerOn = false;
 static bool g_regHotAi = false;
 static bool g_regHotFiles = false;
+static bool g_regHotSnip  = false;
+static bool g_suppressSnipUp = false;
+static bool g_winSnipRepeat  = false;
 
 static void sendWinChordMask() {
     INPUT mask[2]{};
@@ -134,14 +139,29 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                 g_winFRepeat = false;
                 return 1;
             }
+            if (isUp && vk == 'C' && g_suppressSnipUp) {
+                g_suppressSnipUp = false;
+                g_winSnipRepeat = false;
+                return 1;
+            }
 
-            // 2. Fallback Win+C / Win+F interception ONLY if RegisterHotKey() was blocked by the OS
-            if (isDown && ((!g_regHotAi && vk == 'C') || (!g_regHotFiles && vk == 'F'))) {
+            // 2. Fallback Win+C / Win+Shift+C / Win+F interception ONLY if RegisterHotKey() was blocked by the OS
+            if (isDown && ((!g_regHotAi && vk == 'C') || (!g_regHotSnip && vk == 'C') || (!g_regHotFiles && vk == 'F'))) {
                 bool ctrlDown  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool altDown   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                 bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 bool winHeld   = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
                                  ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+                if (winHeld && !ctrlDown && !altDown && shiftDown && vk == 'C' && !g_regHotSnip) {
+                    g_winOtherKey = true;
+                    sendWinChordMask();
+                    if (!g_winSnipRepeat && g_hostHwnd) {
+                        g_winSnipRepeat = true;
+                        g_suppressSnipUp = true;
+                        PostMessageW(g_hostHwnd, WM_SNIP_TO_AI, 0, 0);
+                    }
+                    return 1;
+                }
                 if (winHeld && !ctrlDown && !altDown && !shiftDown) {
                     g_winOtherKey = true;
                     sendWinChordMask();
@@ -196,7 +216,7 @@ static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 
 static void syncHooks() {
     // Only install WH_KEYBOARD_LL when solo Windows-key tap is enabled or OS blocked RegisterHotKey for Win+C / Win+F
-    bool needHook = g_config.open_with_win_key || !g_regHotAi || !g_regHotFiles;
+    bool needHook = g_config.open_with_win_key || !g_regHotAi || !g_regHotFiles || !g_regHotSnip;
     if (needHook && !g_winHook) {
         g_winDown = false;
         g_winOtherKey = false;
@@ -208,7 +228,7 @@ static void syncHooks() {
         g_winDown = false;
         g_winOtherKey = false;
         g_winVk = 0;
-        g_suppressCUp = g_winCRepeat = g_suppressFUp = g_winFRepeat = false;
+        g_suppressCUp = g_winCRepeat = g_suppressFUp = g_winFRepeat = g_suppressSnipUp = g_winSnipRepeat = false;
     }
     syncTopmostTimer();
 }
@@ -217,6 +237,7 @@ static void registerConfiguredHotkey(HWND hostHwnd) {
     UnregisterHotKey(hostHwnd, HOTKEY_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_AI_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_FILES_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_SNIP_ID);
 
     UINT mods = 0, vk = 0;
     if (g_config.parseHotkey(mods, vk)) {
@@ -225,6 +246,7 @@ static void registerConfiguredHotkey(HWND hostHwnd) {
     // Prefer standard RegisterHotKey() for Win+C and Win+F before falling back to WH_KEYBOARD_LL
     g_regHotAi    = (RegisterHotKey(hostHwnd, HOTKEY_AI_ID,    MOD_WIN | MOD_NOREPEAT, 'C') != FALSE);
     g_regHotFiles = (RegisterHotKey(hostHwnd, HOTKEY_FILES_ID, MOD_WIN | MOD_NOREPEAT, 'F') != FALSE);
+    g_regHotSnip  = (RegisterHotKey(hostHwnd, HOTKEY_SNIP_ID,  MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'C') != FALSE);
     syncHooks();
 
     std::wstring modeTag = AppConfig::isInstalledMode() ? L"" : L" [Portable]";
@@ -275,12 +297,16 @@ static void wireCrossWindowRouting() {
         syncHooks();
     };
 
+    auto snipToAi = []() {
+        if (g_hostHwnd) PostMessageW(g_hostHwnd, WM_SNIP_TO_AI, 0, 0);
+    };
     for (PaletteWindow* w : { &g_palette, &g_aiWin }) {
         w->on_open_ai_window   = openAi;
         w->on_send_image_to_ai = sendImgToAi;
         w->on_open_settings    = openSettings;
         w->on_reload_all       = reloadConfigAcrossAllWindows;
         w->on_refresh_all      = refreshAllVisibleWindows;
+        w->on_snip_to_ai       = snipToAi;
     }
 
     g_palette.ctx.show_answer_card = [](const std::wstring& title, const std::wstring& body) {
@@ -344,6 +370,12 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         syncHooks();
         return 0;
     }
+    if ((msg == WM_HOTKEY && wp == HOTKEY_SNIP_ID) || msg == WM_SNIP_TO_AI) {
+        if (g_palette.is_visible) g_palette.hide(false);
+        g_aiWin.captureSnipToAi();
+        syncHooks();
+        return 0;
+    }
     if (msg == WM_HIDE_ALL) {
         if (g_aiWin.is_visible) g_aiWin.hide(false);
         if (g_palette.is_visible) g_palette.hide(false);
@@ -368,6 +400,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, 1, L"Open QuickPalette");
             AppendMenuW(menu, MF_STRING, 4, L"Open AI Chat (Win+C)");
+            AppendMenuW(menu, MF_STRING, 8, L"Snip Region to AI (Win+Shift+C)");
             AppendMenuW(menu, MF_STRING, 5, L"Open File Search (Win+F)");
             AppendMenuW(menu, MF_STRING, 6, L"Settings (Ctrl+,)");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -383,6 +416,7 @@ static LRESULT CALLBACK hostWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyMenu(menu);
             if (cmd == 1) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); g_palette.show(); syncHooks(); }
             else if (cmd == 4) { if (g_palette.is_visible) g_palette.hide(false); g_aiWin.show(); syncHooks(); }
+            else if (cmd == 8) { if (g_palette.is_visible) g_palette.hide(false); g_aiWin.captureSnipToAi(); syncHooks(); }
             else if (cmd == 5) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); g_palette.showDirectChip(L"f"); syncHooks(); }
             else if (cmd == 6) { if (g_aiWin.is_visible) g_aiWin.hide(g_aiWin.isAnswerOpen()); if (g_palette.is_visible) g_palette.hide(false); g_palette.openSettingsDirectly(); syncHooks(); }
             else if (cmd == 2) ShellExecuteW(nullptr, L"open", L"notepad.exe", g_config.ini_path.c_str(), nullptr, SW_SHOWNORMAL);
@@ -405,6 +439,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     g_config.load();
     g_config.run_at_startup = ShellUtils::isRunAtStartupEnabled();
+    ShellUtils::cleanupStaleTempImages(24);
     registerAllPlugins(g_plugins);
 
     WNDCLASSW wc{};
@@ -463,6 +498,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     UnregisterHotKey(hostHwnd, HOTKEY_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_AI_ID);
     UnregisterHotKey(hostHwnd, HOTKEY_FILES_ID);
+    UnregisterHotKey(hostHwnd, HOTKEY_SNIP_ID);
+
+    // Flush any pending debounced frecency/OCR mode changes cleanly on exit
+    g_palette.flushDebouncedConfigSave();
+    g_aiWin.flushDebouncedConfigSave();
 
     // 1. Destroy UI windows first so timers & UI OCR workers stop cleanly
     if (g_aiWin.hwnd && IsWindow(g_aiWin.hwnd)) DestroyWindow(g_aiWin.hwnd);

@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # ==================== 1. MAIN LIGHTWEIGHT LAUNCHER (ZERO ONNX DEPENDENCY -> 0 MB IDLE OCR RAM!) ====================
 set(QP_SOURCES
     src/main.cpp
+    src/core/win_ocr.cpp
 )
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico")
@@ -67,6 +68,7 @@ target_link_libraries(QuickPalette PRIVATE
     powrprof
     uxtheme
     propsys
+    runtimeobject
 )
 
 # ==================== 2. ON-DEMAND ONE-SHOT TEXIFY OCR HELPER (qp_texify_ocr.exe) ====================

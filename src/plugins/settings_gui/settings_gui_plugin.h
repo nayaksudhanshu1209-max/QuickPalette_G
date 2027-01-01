@@ -148,6 +148,8 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_OPACITY,
         IDC_SLD_RADIUS,
         IDC_VAL_RADIUS,
+        IDC_SLD_XPOS,
+        IDC_VAL_XPOS,
         IDC_SLD_YPOS,
         IDC_VAL_YPOS,
         IDC_SLD_FONTSIZE,
@@ -194,7 +196,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_VAL_AI_IMG_TO,
         IDC_AI_FALLBACK_BANG,
         IDC_AI_MAX_FAILOVER,
-        IDC_AI_TEXIFY_OCR,
+        IDC_AI_OCR_MODE,
         IDC_AI_TEXIFY_BTN,
         IDC_TEXIFY_STATUS,
         IDC_MGR_SUBTITLE,
@@ -230,6 +232,7 @@ class SettingsGuiPlugin : public IPlugin {
         IDC_ADD_FOLDER,
         IDC_BANGS,
         IDC_CMDS,
+        IDC_SLASH_PRESETS,
 
         // Footer
         IDC_SAVE = 720,
@@ -734,6 +737,7 @@ private:
         }
         syncThinkingComboForModel(h, draft_.providerModel(p));
         SetWindowTextW(GetDlgItem(h, IDC_MODEL_STATUS), hasSaved ? L"Key saved" : L"");
+        if (HWND hOcr = GetDlgItem(h, IDC_AI_OCR_MODE)) SendMessageW(hOcr, CB_SETCURSEL, (WPARAM)std::clamp(draft_.ai_ocr_mode, 0, 2), 0);
         if (HWND hSh = GetDlgItem(h, IDC_AI_SAVE_HISTORY)) SendMessageW(hSh, BM_SETCHECK, draft_.ai_save_history ? BST_CHECKED : BST_UNCHECKED, 0);
         if (HWND hMh = GetDlgItem(h, IDC_AI_MAX_HISTORY)) EnableWindow(hMh, draft_.ai_save_history ? TRUE : FALSE);
         populateFallbackBangCombo(h);
@@ -945,6 +949,7 @@ private:
         draft_.win_width        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_WIDTH), TBM_GETPOS, 0, 0), 450, 1000);
         draft_.opacity          = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_OPACITY), TBM_GETPOS, 0, 0), 140, 255);
         draft_.corner_radius    = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_RADIUS), TBM_GETPOS, 0, 0), 0, 24);
+        draft_.x_offset_percent = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_XPOS), TBM_GETPOS, 0, 0), 0, 100);
         draft_.y_offset_percent = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_YPOS), TBM_GETPOS, 0, 0), 0, 45);
         draft_.font_size        = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_FONTSIZE), TBM_GETPOS, 0, 0), 12, 22);
         draft_.row_height       = std::clamp((int)SendMessageW(GetDlgItem(h, IDC_SLD_ROW_H), TBM_GETPOS, 0, 0), 34, 64);
@@ -991,6 +996,8 @@ private:
         draft_.chat_line_spacing   = std::clamp(getComboIdx(h, IDC_CHAT_SPACING, draft_.chat_line_spacing), 0, 2);
         draft_.chat_scrollbar_style = std::clamp(getComboIdx(h, IDC_CHAT_SCROLLBAR, draft_.chat_scrollbar_style), 0, 2);
         draft_.ai_max_failover_models = std::clamp(getComboIdx(h, IDC_AI_MAX_FAILOVER, draft_.ai_max_failover_models - 2) + 2, 2, 6);
+        draft_.ai_ocr_mode = std::clamp(getComboIdx(h, IDC_AI_OCR_MODE, draft_.ai_ocr_mode), 0, 2);
+        draft_.ai_use_texify_ocr = (draft_.ai_ocr_mode == AI_OCR_TEXIFY_MATH);
         int fbIdx = getComboIdx(h, IDC_AI_FALLBACK_BANG, -1);
         if (fbIdx >= 0 && fbIdx < (int)fallback_bang_triggers_.size()) {
             draft_.ai_fallback_bang = fallback_bang_triggers_[fbIdx];
@@ -1008,6 +1015,7 @@ private:
         setVal(IDC_VAL_WIDTH,     std::to_wstring(draft_.win_width) + L"px");
         setVal(IDC_VAL_OPACITY,   std::to_wstring(draft_.opacity));
         setVal(IDC_VAL_RADIUS,    std::to_wstring(draft_.corner_radius) + L"px");
+        setVal(IDC_VAL_XPOS,      std::to_wstring(draft_.x_offset_percent) + L"%");
         setVal(IDC_VAL_YPOS,      std::to_wstring(draft_.y_offset_percent) + L"%");
         setVal(IDC_VAL_FONTSIZE,  std::to_wstring(draft_.font_size) + L"px");
         setVal(IDC_VAL_ROW_H,     std::to_wstring(draft_.row_height) + L"px");
@@ -1032,7 +1040,8 @@ private:
 
         int sx = GetSystemMetrics(SM_CXSCREEN);
         int sy = GetSystemMetrics(SM_CYSCREEN);
-        int x = (sx - w) / 2;
+        int freeW = std::max(0, sx - w - 16);
+        int x = 8 + (freeW * std::clamp(draft_.x_offset_percent, 0, 100)) / 100;
         int offsetPx = (sy * std::clamp(draft_.y_offset_percent, 0, 45)) / 100;
         int y = (draft_.search_box_pos == 1)
             ? std::clamp(sy - offsetPx - totalH, 0, std::max(0, sy - totalH))
@@ -1348,30 +1357,33 @@ private:
         for (int i = 0; i < (int)themes.size() && i < 8; ++i) {
             int col = i % 4, row = i / 4;
             addCtrl(1, L"BUTTON", themes[i].name, BS_OWNERDRAW,
-                ix + col * (tW + 8), 80 + row * 36, tW, 30, IDC_THEME_BASE + i,
+                ix + col * (tW + 8), 76 + row * 34, tW, 28, IDC_THEME_BASE + i,
                 L"Click to preview this theme preset.");
         }
 
-        addCtrl(1, L"STATIC", L"Bg:", 0, ix, 160, 26, 18, 0);
-        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.bg_color).c_str(), WS_BORDER, ix + 28, 156, 78, 24, IDC_BGCOLOR, L"Background hex color.", true);
-        addCtrl(1, L"STATIC", L"Accent:", 0, ix + 122, 160, 48, 18, 0);
-        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.accent_color).c_str(), WS_BORDER, ix + 174, 156, 78, 24, IDC_ACCENT, L"Accent hex color.", true);
-        setChk(addCtrl(1, L"BUTTON", L"Text:", BS_AUTOCHECKBOX, ix + 268, 158, 56, 20, IDC_CUSTOM_TXT_CHK, L"Override automatic text color."), draft_.custom_text_color_enabled);
-        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.text_color).c_str(), WS_BORDER, ix + 328, 156, 78, 24, IDC_TXTCOLOR, L"Custom text hex color.", true);
-        addCtrl(1, L"BUTTON", L"Live Preview", BS_OWNERDRAW, ix + iw - 126, 155, 126, 26, IDC_SHOW_PREVIEW, L"Shows a live floating preview of your appearance settings.");
+        addCtrl(1, L"STATIC", L"Bg:", 0, ix, 152, 26, 18, 0);
+        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.bg_color).c_str(), WS_BORDER, ix + 28, 148, 78, 24, IDC_BGCOLOR, L"Background hex color.", true);
+        addCtrl(1, L"STATIC", L"Accent:", 0, ix + 122, 152, 48, 18, 0);
+        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.accent_color).c_str(), WS_BORDER, ix + 174, 148, 78, 24, IDC_ACCENT, L"Accent hex color.", true);
+        setChk(addCtrl(1, L"BUTTON", L"Text:", BS_AUTOCHECKBOX, ix + 268, 150, 56, 20, IDC_CUSTOM_TXT_CHK, L"Override automatic text color."), draft_.custom_text_color_enabled);
+        addCtrl(1, L"EDIT", AppConfig::colorToHex(draft_.text_color).c_str(), WS_BORDER, ix + 328, 148, 78, 24, IDC_TXTCOLOR, L"Custom text hex color.", true);
+        addCtrl(1, L"BUTTON", L"Live Preview", BS_OWNERDRAW, ix + iw - 126, 147, 126, 26, IDC_SHOW_PREVIEW, L"Shows a live floating preview of your appearance settings.");
 
         int col2 = ix + 324;
-        addCompactSlider(1, ix,   232, L"Width:",      450, 1000, draft_.win_width,        IDC_SLD_WIDTH,    IDC_VAL_WIDTH,    L"Palette window width.");
-        addCompactSlider(1, col2, 232, L"Opacity:",    140,  255, draft_.opacity,          IDC_SLD_OPACITY,  IDC_VAL_OPACITY,  L"Window opacity.");
-        addCompactSlider(1, ix,   260, L"Corner Rad:",   0,   24, draft_.corner_radius,    IDC_SLD_RADIUS,   IDC_VAL_RADIUS,   L"Outer corner radius.");
-        addCompactSlider(1, col2, 260, L"Edge Offset:",  0,   45, draft_.y_offset_percent, IDC_SLD_YPOS,     IDC_VAL_YPOS,     L"Distance from top or bottom screen edge.");
-        addCompactSlider(1, ix,   288, L"Font Size:",   12,   22, draft_.font_size,        IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE, L"Base font size.");
-        addCompactSlider(1, col2, 288, L"Row Height:",  34,   64, draft_.row_height,       IDC_SLD_ROW_H,    IDC_VAL_ROW_H,    L"Result row height.");
+        addCompactSlider(1, ix,   220, L"Width:",      450, 1000, draft_.win_width,        IDC_SLD_WIDTH,    IDC_VAL_WIDTH,    L"Palette window width.");
+        addCompactSlider(1, col2, 220, L"Opacity:",    140,  255, draft_.opacity,          IDC_SLD_OPACITY,  IDC_VAL_OPACITY,  L"Window opacity.");
+        addCompactSlider(1, ix,   246, L"Corner Rad:",   0,   24, draft_.corner_radius,    IDC_SLD_RADIUS,   IDC_VAL_RADIUS,   L"Outer corner radius.");
+        addCompactSlider(1, col2, 246, L"Font Size:",   12,   22, draft_.font_size,        IDC_SLD_FONTSIZE, IDC_VAL_FONTSIZE, L"Base font size.");
+        addCompactSlider(1, ix,   272, L"Horiz Pos:",    0,  100, draft_.x_offset_percent, IDC_SLD_XPOS,     IDC_VAL_XPOS,     L"Default horizontal screen position (0%=Left, 50%=Center, 100%=Right).");
+        addCompactSlider(1, col2, 272, L"Vert Pos:",     0,   45, draft_.y_offset_percent, IDC_SLD_YPOS,     IDC_VAL_YPOS,     L"Default vertical distance from top or bottom screen edge.");
+        addCompactSlider(1, ix,   298, L"Row Height:",  34,   64, draft_.row_height,       IDC_SLD_ROW_H,    IDC_VAL_ROW_H,    L"Result row height.");
+        addCtrl(1, L"STATIC", L"Search Bar:", 0, col2, 301, 84, 18, 0);
+        addDrop(1, col2 + 88, 297, std::max(120, iw - (col2 - ix) - 88), { L"Top", L"Bottom" }, draft_.search_box_pos, IDC_SEARCH_POS, L"Search bar position.");
 
         int dGap = 14;
         int dW = (iw - dGap * 2) / 3;
-        addCtrl(1, L"STATIC", L"Font:", 0, ix, 326, 40, 18, 0);
-        HWND ffCombo = addCtrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 44, 322, dW - 44, 150, IDC_FONT_FAMILY, L"UI Font family.");
+        addCtrl(1, L"STATIC", L"Font:", 0, ix, 334, 40, 18, 0);
+        HWND ffCombo = addCtrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, ix + 44, 330, dW - 44, 150, IDC_FONT_FAMILY, L"UI Font family.");
         const wchar_t* fonts[4] = { L"Segoe UI", L"Segoe UI Variable", L"Consolas", L"Cascadia Mono" };
         int ffSel = 0;
         for (int i = 0; i < 4; ++i) {
@@ -1380,39 +1392,36 @@ private:
         }
         SendMessageW(ffCombo, CB_SETCURSEL, (WPARAM)ffSel, 0);
 
-        addCtrl(1, L"STATIC", L"Search Bar:", 0, ix + dW + dGap, 326, 72, 18, 0);
-        addDrop(1, ix + dW + dGap + 74, 322, dW - 74, { L"Top", L"Bottom" }, draft_.search_box_pos, IDC_SEARCH_POS, L"Search bar position.");
+        addCtrl(1, L"STATIC", L"Selection:", 0, ix + dW + dGap, 334, 62, 18, 0);
+        addDrop(1, ix + dW + dGap + 64, 330, dW - 64, { L"Pill", L"Tint", L"Outline", L"Stripe", L"Glow" }, draft_.selection_style, IDC_SEL_STYLE, L"Active row highlight style.");
 
-        addCtrl(1, L"STATIC", L"Selection:", 0, ix + (dW + dGap) * 2, 326, 62, 18, 0);
-        addDrop(1, ix + (dW + dGap) * 2 + 64, 322, dW - 64, { L"Pill", L"Tint", L"Outline", L"Stripe", L"Glow" }, draft_.selection_style, IDC_SEL_STYLE, L"Active row highlight style.");
+        addCtrl(1, L"STATIC", L"Caret:", 0, ix + (dW + dGap) * 2, 334, 44, 18, 0);
+        addDrop(1, ix + (dW + dGap) * 2 + 46, 330, dW - 46, { L"Thin", L"Medium", L"Underline", L"Block", L"Focus Char" }, draft_.caret_style, IDC_CARET_STYLE, L"Text cursor style.");
 
-        addCtrl(1, L"STATIC", L"Caret:", 0, ix, 358, 40, 18, 0);
-        addDrop(1, ix + 44, 354, dW - 44, { L"Thin", L"Medium", L"Underline", L"Block", L"Focus Char" }, draft_.caret_style, IDC_CARET_STYLE, L"Text cursor style.");
+        addCtrl(1, L"STATIC", L"Border:", 0, ix, 366, 48, 18, 0);
+        addDrop(1, ix + 50, 362, dW - 50, { L"Off", L"Subtle", L"Accent" }, draft_.border_style, IDC_BORDER_STYLE, L"Outer window border style.");
 
-        addCtrl(1, L"STATIC", L"Border:", 0, ix + dW + dGap, 358, 72, 18, 0);
-        addDrop(1, ix + dW + dGap + 74, 354, dW - 74, { L"Off", L"Subtle", L"Accent" }, draft_.border_style, IDC_BORDER_STYLE, L"Outer window border style.");
+        addCtrl(1, L"STATIC", L"Density:", 0, ix + dW + dGap, 366, 56, 18, 0);
+        addDrop(1, ix + dW + dGap + 58, 362, dW - 58, { L"Compact", L"Balanced", L"Spacious" }, draft_.padding_mode, IDC_PAD_MODE, L"Inner window margin density.");
 
-        addCtrl(1, L"STATIC", L"Density:", 0, ix + (dW + dGap) * 2, 358, 62, 18, 0);
-        addDrop(1, ix + (dW + dGap) * 2 + 64, 354, dW - 64, { L"Compact", L"Balanced", L"Spacious" }, draft_.padding_mode, IDC_PAD_MODE, L"Inner window margin density.");
+        setChk(addCtrl(1, L"BUTTON", L"Glass Blur",   BS_AUTOCHECKBOX, ix,       398, 92,  22, IDC_BLUR,            L"Translucent layered appearance."), draft_.glass_blur);
+        setChk(addCtrl(1, L"BUTTON", L"Grouped",      BS_AUTOCHECKBOX, ix + 98,  398, 82,  22, IDC_CAT_GROUP,       L"Group results by category."), draft_.categorize_results);
+        setChk(addCtrl(1, L"BUTTON", L"Subtitles",    BS_AUTOCHECKBOX, ix + 188, 398, 86,  22, IDC_SHOW_SUBTITLES,  L"Show secondary file paths / info."), draft_.show_subtitles);
+        setChk(addCtrl(1, L"BUTTON", L"Type Labels",  BS_AUTOCHECKBOX, ix + 282, 398, 98,  22, IDC_SHOW_TYPELABELS, L"Show right-aligned App / File labels."), draft_.show_type_labels);
+        setChk(addCtrl(1, L"BUTTON", L"Alt+1..9",     BS_AUTOCHECKBOX, ix + 390, 398, 84,  22, IDC_SHOW_QUICKNUMS,  L"Show quick-launch numbers."), draft_.show_quick_numbers);
+        setChk(addCtrl(1, L"BUTTON", L"Settings Gear",BS_AUTOCHECKBOX, ix + 484, 398, 118, 22, IDC_SHOW_GEAR,       L"Show gear icon in search bar."), draft_.show_settings_icon);
 
-        setChk(addCtrl(1, L"BUTTON", L"Glass Blur",   BS_AUTOCHECKBOX, ix,       392, 92,  22, IDC_BLUR,            L"Translucent layered appearance."), draft_.glass_blur);
-        setChk(addCtrl(1, L"BUTTON", L"Grouped",      BS_AUTOCHECKBOX, ix + 98,  392, 82,  22, IDC_CAT_GROUP,       L"Group results by category."), draft_.categorize_results);
-        setChk(addCtrl(1, L"BUTTON", L"Subtitles",    BS_AUTOCHECKBOX, ix + 188, 392, 86,  22, IDC_SHOW_SUBTITLES,  L"Show secondary file paths / info."), draft_.show_subtitles);
-        setChk(addCtrl(1, L"BUTTON", L"Type Labels",  BS_AUTOCHECKBOX, ix + 282, 392, 98,  22, IDC_SHOW_TYPELABELS, L"Show right-aligned App / File labels."), draft_.show_type_labels);
-        setChk(addCtrl(1, L"BUTTON", L"Alt+1..9",     BS_AUTOCHECKBOX, ix + 390, 392, 84,  22, IDC_SHOW_QUICKNUMS,  L"Show quick-launch numbers."), draft_.show_quick_numbers);
-        setChk(addCtrl(1, L"BUTTON", L"Settings Gear",BS_AUTOCHECKBOX, ix + 484, 392, 118, 22, IDC_SHOW_GEAR,       L"Show gear icon in search bar."), draft_.show_settings_icon);
+        addCtrl(1, L"STATIC", L"Icon Style:", 0, ix, 478, 72, 18, 0);
+        addCtrl(1, L"BUTTON", L"Original", BS_OWNERDRAW, ix + 78,  474, 116, 26, IDC_ICON_ORIGINAL, L"Displays real full-color Windows app & file icons.");
+        addCtrl(1, L"BUTTON", L"Brand",    BS_OWNERDRAW, ix + 202, 474, 116, 26, IDC_ICON_BRAND,    L"Crisp vector brand icons + auto line-art outlines.");
+        addCtrl(1, L"BUTTON", L"Generic",  BS_OWNERDRAW, ix + 326, 474, 116, 26, IDC_ICON_GENERIC,  L"Uniform minimal vector category icons.");
+        addCtrl(1, L"BUTTON", L"Hidden",   BS_OWNERDRAW, ix + 450, 474, 116, 26, IDC_ICON_HIDDEN,   L"Hides all icons for a pure text list.");
 
-        addCtrl(1, L"STATIC", L"Icon Style:", 0, ix, 468, 72, 18, 0);
-        addCtrl(1, L"BUTTON", L"Original", BS_OWNERDRAW, ix + 78,  464, 116, 26, IDC_ICON_ORIGINAL, L"Displays real full-color Windows app & file icons.");
-        addCtrl(1, L"BUTTON", L"Brand",    BS_OWNERDRAW, ix + 202, 464, 116, 26, IDC_ICON_BRAND,    L"Crisp vector brand icons + auto line-art outlines.");
-        addCtrl(1, L"BUTTON", L"Generic",  BS_OWNERDRAW, ix + 326, 464, 116, 26, IDC_ICON_GENERIC,  L"Uniform minimal vector category icons.");
-        addCtrl(1, L"BUTTON", L"Hidden",   BS_OWNERDRAW, ix + 450, 464, 116, 26, IDC_ICON_HIDDEN,   L"Hides all icons for a pure text list.");
-
-        setChk(addCtrl(1, L"BUTTON", L"Follow Theme Color (Brand / Generic)", BS_AUTOCHECKBOX, ix, 502, 248, 22, IDC_ICON_FOLLOW_THEME,
+        setChk(addCtrl(1, L"BUTTON", L"Follow Theme Color (Brand / Generic)", BS_AUTOCHECKBOX, ix, 510, 248, 22, IDC_ICON_FOLLOW_THEME,
             L"Tints Brand and Generic icons with your active theme accent color instead of monochrome."), draft_.icon_tint == 1);
-        addCompactSlider(1, ix + 258, 502, L"Size:", 12, 22, draft_.icon_size, IDC_SLD_ICONSZ, IDC_VAL_ICONSZ, L"Icon size in pixels.");
-        addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 500, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
-        addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 534, iw, 16, 0);
+        addCompactSlider(1, ix + 258, 510, L"Size:", 12, 22, draft_.icon_size, IDC_SLD_ICONSZ, IDC_VAL_ICONSZ, L"Icon size in pixels.");
+        addCtrl(1, L"BUTTON", L"Clear Cache", BS_OWNERDRAW, ix + iw - 96, 508, 96, 26, IDC_ICON_CLEAR_BTN, L"Clears cached app icons so they regenerate fresh.");
+        addCtrl(1, L"STATIC", L"Original shows native Windows icons; Brand & Generic can adapt to your theme accent color.", 0, ix, 542, iw, 16, 0);
 
         // ==================== TAB 2: NVIDIA AI ====================
         // Card 1 (y=52, h=280): NVIDIA NIM API Key, Model, Reasoning, Failover & Texify OCR
@@ -1459,11 +1468,14 @@ private:
             std::clamp(draft_.ai_max_failover_models - 2, 0, 4), IDC_AI_MAX_FAILOVER,
             L"Cap how many models Auto Failover tries before switching to your Fallback Bang.");
 
-        setChk(addCtrl(2, L"BUTTON", L"OCR Images (Texify)", BS_AUTOCHECKBOX, ix, 294, 152, 22, IDC_AI_TEXIFY_OCR,
-            L"When ON, extracts text/LaTeX from attached images via one-shot qp_texify_ocr.exe (0 MB idle). Turn OFF to send raw images to Vision models."), draft_.ai_use_texify_ocr);
-        addCtrl(2, L"BUTTON", L"Download Texify", BS_OWNERDRAW, ix + 158, 292, 134, 26, IDC_AI_TEXIFY_BTN,
-            L"Downloads quantized Xenova/texify ONNX weights (~316 MB) into DataDir\\models\\texify.");
-        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 300, 297, iw - 300, 18, IDC_TEXIFY_STATUS);
+        addCtrl(2, L"STATIC", L"Image OCR:", 0, ix, 296, 68, 18, 0);
+        addDrop(2, ix + 70, 293, 168,
+            { L"Cloud Vision (Direct)", L"Instant Text (Win OCR)", L"Math LaTeX (Texify)" },
+            std::clamp(draft_.ai_ocr_mode, 0, 2), IDC_AI_OCR_MODE,
+            L"Cloud Vision sends image directly to Nemotron; Instant Text uses <0.5s Windows OCR; Math LaTeX uses HDD-Safe local Texify. Cycle anytime via Ctrl+Shift+O.");
+        addCtrl(2, L"BUTTON", L"Download Texify", BS_OWNERDRAW, ix + 246, 292, 126, 26, IDC_AI_TEXIFY_BTN,
+            L"Downloads quantized Xenova/texify ONNX weights into DataDir\\models\\texify.");
+        addCtrl(2, L"STATIC", L"", SS_RIGHT, ix + 378, 297, iw - 378, 18, IDC_TEXIFY_STATUS);
 
         // Manage Models sub-view (covers Tab 2 cleanly when open)
         addCtrl(2, L"BUTTON", L"Disable All", BS_OWNERDRAW, ix + iw - 296, 80, 94, 28, IDC_MGR_ENABLE_ALL,
@@ -1508,7 +1520,7 @@ private:
         addCtrl(2, L"BUTTON", L"Open History", BS_OWNERDRAW, ix + iw - 230, 455, 114, 28, IDC_OPEN_HISTORY,  L"Opens ai_history.txt in Notepad.");
         addCtrl(2, L"BUTTON", L"Clear Chats",  BS_OWNERDRAW, ix + iw - 108, 455, 108, 28, IDC_CLEAR_HISTORY, L"Deletes saved chats & AI images.");
 
-        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C Open  \u00B7  Ctrl+N New  \u00B7  Up History  \u00B7  Ctrl+M Models  \u00B7  Ctrl+T Think  \u00B7  Ctrl+R Retry", 0, ix, 498, iw, 18, 0);
+        addCtrl(2, L"STATIC", L"Shortcuts:  Win+C AI  \u00B7  Win+Shift+C Snip  \u00B7  / Presets  \u00B7  Ctrl+Shift+O OCR  \u00B7  Ctrl+N New  \u00B7  Ctrl+R Retry", 0, ix, 498, iw, 18, 0);
         addCtrl(2, L"STATIC", L"Paste screenshots (Ctrl+V) in Win+C or web bangs (ai / g) to auto-extract LaTeX & text with Texify.", 0, ix, 526, iw, 18, 0);
 
         // ==================== TAB 3: QUICK-DOCK ====================
@@ -1533,21 +1545,26 @@ private:
             L"Supports apps, folders, URLs, and internal:ask / internal:files / internal:settings / internal:lock / internal:sleep / internal:hibernate.", true);
 
         // ==================== TAB 4: SEARCH & RULES ====================
-        addCtrl(4, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 60, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
+        addCtrl(4, L"BUTTON", L"+ Browse Folder", BS_OWNERDRAW, ix + iw - 132, 58, 132, 24, IDC_ADD_FOLDER, L"Add a folder to fast file search.");
         std::wstring foldersTxt;
         for (const auto& f : draft_.search_folders) foldersTxt += f + L"\r\n";
-        addCtrl(4, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 90, iw, 98, IDC_FOLDERS,
+        addCtrl(4, L"EDIT", foldersTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 86, iw, 74, IDC_FOLDERS,
             L"One folder path per line.", true);
 
         std::wstring bangsTxt;
         for (const auto& b : draft_.bangs) bangsTxt += b.trigger + L"=" + b.label + L"|" + b.url_template + L"\r\n";
-        addCtrl(4, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 240, iw, 122, IDC_BANGS,
+        addCtrl(4, L"EDIT", bangsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 202, iw, 88, IDC_BANGS,
             L"Format: trigger=Chip Label|https://site.com/search?q={q}", true);
 
         std::wstring cmdsTxt;
         for (const auto& c : draft_.custom_commands) cmdsTxt += c.name + L"=" + c.command + L"\r\n";
-        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 414, iw, 134, IDC_CMDS,
+        addCtrl(4, L"EDIT", cmdsTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 332, iw, 82, IDC_CMDS,
             L"Format: Command Name=executable or shell command", true);
+
+        std::wstring slashTxt;
+        for (const auto& sp : draft_.slash_presets) slashTxt += sp.trigger + L"=" + sp.label + L"|" + sp.instruction + L"\r\n";
+        addCtrl(4, L"EDIT", slashTxt.c_str(), WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, ix, 456, iw, 106, IDC_SLASH_PRESETS,
+            L"Format: trigger=Display Label|Instruction sent to AI when you type /trigger in Win+C.", true);
 
         // ==================== PERSISTENT FOOTER ====================
         int fy = cliH - FOOTER_H + 11;
@@ -1666,7 +1683,8 @@ private:
 
         draft_.ai_auto_failover = (SendMessageW(GetDlgItem(h, IDC_AI_FAILOVER), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_show_thinking = (SendMessageW(GetDlgItem(h, IDC_SHOW_THINK), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        draft_.ai_use_texify_ocr = (SendMessageW(GetDlgItem(h, IDC_AI_TEXIFY_OCR), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        draft_.ai_ocr_mode = std::clamp(getComboIdx(h, IDC_AI_OCR_MODE, draft_.ai_ocr_mode), 0, 2);
+        draft_.ai_use_texify_ocr = (draft_.ai_ocr_mode == AI_OCR_TEXIFY_MATH);
         draft_.chat_show_model = (SendMessageW(GetDlgItem(h, IDC_CHAT_SHOW_MODEL), BM_GETCHECK, 0, 0) == BST_CHECKED);
         draft_.ai_save_history = (SendMessageW(GetDlgItem(h, IDC_AI_SAVE_HISTORY), BM_GETCHECK, 0, 0) == BST_CHECKED);
         int parsedHist = _wtoi(getEditText(GetDlgItem(h, IDC_AI_MAX_HISTORY)).c_str());
@@ -1726,6 +1744,24 @@ private:
                     AppConfig::trim(line.substr(0, eq)),
                     AppConfig::trim(line.substr(eq + 1))
                 });
+            }
+        }
+
+        draft_.slash_presets.clear();
+        std::wstringstream ss(getEditText(GetDlgItem(h, IDC_SLASH_PRESETS)));
+        while (std::getline(ss, line)) {
+            line = AppConfig::trim(line);
+            size_t eq = line.find(L'=');
+            if (eq != std::wstring::npos) {
+                std::wstring trig = AppConfig::trim(line.substr(0, eq));
+                if (!trig.empty() && trig.front() == L'/') trig.erase(0, 1);
+                std::wstring rhs = AppConfig::trim(line.substr(eq + 1));
+                size_t pipe = rhs.find(L'|');
+                std::wstring lbl = (pipe != std::wstring::npos) ? AppConfig::trim(rhs.substr(0, pipe)) : trig;
+                std::wstring instr = (pipe != std::wstring::npos) ? AppConfig::trim(rhs.substr(pipe + 1)) : rhs;
+                if (!trig.empty() && !instr.empty()) {
+                    draft_.slash_presets.push_back({ trig, lbl.empty() ? trig : lbl, instr });
+                }
             }
         }
 
@@ -1848,9 +1884,9 @@ private:
                 drawCard(220, 144, L"MOTION & ANIMATIONS");
                 drawCard(376, 104, L"STORAGE MODE");
             } else if (active_tab_ == 1) {
-                drawCard(52, 142, L"THEMES & COLORS");
-                drawCard(204, 222, L"WINDOW & LAYOUT");
-                drawCard(436, 124, L"ICONS");
+                drawCard(52, 134, L"THEMES & COLORS");
+                drawCard(194, 246, L"WINDOW & LAYOUT");
+                drawCard(448, 120, L"ICONS");
 
                 int ix = cx + 14;
                 COLORREF cBg = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_BGCOLOR)), bg);
@@ -1858,7 +1894,7 @@ private:
                 COLORREF cTx = AppConfig::parseHexColor(getEditText(GetDlgItem(h, IDC_TXTCOLOR)), fg);
                 auto drawSw = [&](int sx, COLORREF c) {
                     Gdiplus::SolidBrush sb(Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
-                    g.FillRectangle(&sb, sx, 182, 78, 4);
+                    g.FillRectangle(&sb, sx, 174, 78, 4);
                 };
                 drawSw(ix + 28, cBg);
                 drawSw(ix + 174, cAc);
@@ -1873,9 +1909,10 @@ private:
             } else if (active_tab_ == 3) {
                 drawCard(52, 504, L"QUICK-DOCK BAR");
             } else if (active_tab_ == 4) {
-                drawCard(52, 148, L"INDEXED FOLDERS");
-                drawCard(210, 164, L"WEB BANGS (trigger=Label|https://...{q})");
-                drawCard(384, 176, L"CUSTOM COMMANDS (Name=executable or command)");
+                drawCard(52, 116, L"INDEXED FOLDERS");
+                drawCard(176, 122, L"WEB BANGS (trigger=Label|https://...{q})");
+                drawCard(306, 116, L"CUSTOM COMMANDS (Name=executable or command)");
+                drawCard(430, 140, L"AI /SLASH PRESETS (trigger=Label|Instruction)");
             }
 
             if (!status_msg_.empty()) {

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <filesystem>
 #include <thread>
+#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -1037,4 +1038,282 @@ namespace ShellUtils {
         }
         return out;
     }
+
+    // Deletes orphaned paste_*.png and snip_*.png temp files older than maxAgeHours on startup
+    inline void cleanupStaleTempImages(int maxAgeHours = 24) {
+        std::error_code ec;
+        std::filesystem::path dir = std::filesystem::path(AppConfig::getDataDir()) / L"ai_images";
+        if (!std::filesystem::exists(dir, ec)) return;
+        const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(std::max(1, maxAgeHours));
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring fn = AppConfig::lowerCopyW(entry.path().filename().wstring());
+            if (fn.rfind(L"paste_", 0) == 0 || fn.rfind(L"snip_", 0) == 0) {
+                auto wt = entry.last_write_time(ec);
+                if (!ec && wt < cutoff) {
+                    std::filesystem::remove(entry.path(), ec);
+                }
+            }
+        }
+    }
+
+    namespace Detail {
+        struct SnipOverlayState {
+            int vx = 0, vy = 0, vw = 0, vh = 0;
+            COLORREF accent = RGB(99, 179, 237);
+            HDC shotDc = nullptr;
+            HBITMAP shotBmp = nullptr;
+            HBITMAP shotOld = nullptr;
+            HDC dimDc = nullptr;
+            HBITMAP dimBmp = nullptr;
+            HBITMAP dimOld = nullptr;
+            HDC bufDc = nullptr;
+            HBITMAP bufBmp = nullptr;
+            HBITMAP bufOld = nullptr;
+            bool dragging = false;
+            POINT p0{}, p1{};
+            bool completed = false;
+            bool cancelled = false;
+            RECT selRect{};
+            HWND hwnd = nullptr;
+
+            RECT normalizedSel() const {
+                RECT r{};
+                r.left   = (std::min)(p0.x, p1.x);
+                r.top    = (std::min)(p0.y, p1.y);
+                r.right  = (std::max)(p0.x, p1.x);
+                r.bottom = (std::max)(p0.y, p1.y);
+                return r;
+            }
+        };
+
+        inline LRESULT CALLBACK snipOverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+            SnipOverlayState* st = reinterpret_cast<SnipOverlayState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+            if (msg == WM_NCCREATE) {
+                st = reinterpret_cast<SnipOverlayState*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+                SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                return TRUE;
+            }
+            if (!st) return DefWindowProcW(h, msg, wp, lp);
+
+            switch (msg) {
+            case WM_SETCURSOR:
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                return TRUE;
+
+            case WM_KEYDOWN:
+                if (wp == VK_ESCAPE) {
+                    st->cancelled = true;
+                    DestroyWindow(h);
+                }
+                return 0;
+
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+                st->cancelled = true;
+                DestroyWindow(h);
+                return 0;
+
+            case WM_LBUTTONDOWN:
+                st->dragging = true;
+                st->p0 = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                st->p1 = st->p0;
+                SetCapture(h);
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+
+            case WM_MOUSEMOVE:
+                if (st->dragging) {
+                    st->p1 = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+
+            case WM_LBUTTONUP:
+                if (st->dragging) {
+                    st->dragging = false;
+                    ReleaseCapture();
+                    st->p1 = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                    RECT r = st->normalizedSel();
+                    if ((r.right - r.left) >= 6 && (r.bottom - r.top) >= 6) {
+                        st->selRect = r;
+                        st->completed = true;
+                    } else {
+                        st->cancelled = true;
+                    }
+                    DestroyWindow(h);
+                }
+                return 0;
+
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(h, &ps);
+                HDC dst = st->bufDc ? st->bufDc : hdc;
+                BitBlt(dst, 0, 0, st->vw, st->vh, st->dimDc, 0, 0, SRCCOPY);
+
+                if (st->dragging) {
+                    RECT r = st->normalizedSel();
+                    int rw = r.right - r.left;
+                    int rh = r.bottom - r.top;
+                    if (rw > 0 && rh > 0) {
+                        BitBlt(dst, r.left, r.top, rw, rh, st->shotDc, r.left, r.top, SRCCOPY);
+                        Gdiplus::Graphics g(dst);
+                        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(st->accent), GetGValue(st->accent), GetBValue(st->accent)), 2.0f);
+                        g.DrawRectangle(&pen, static_cast<float>(r.left), static_cast<float>(r.top),
+                                        static_cast<float>(rw), static_cast<float>(rh));
+
+                        // Crisp live dimension badge above/inside selection
+                        wchar_t dimBuf[48]{};
+                        swprintf_s(dimBuf, L"%d x %d", rw, rh);
+                        Gdiplus::FontFamily fam(L"Segoe UI");
+                        Gdiplus::Font f(&fam, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                        float bx = static_cast<float>(r.left);
+                        float by = (r.top >= 28) ? static_cast<float>(r.top - 24) : static_cast<float>(r.top + 6);
+                        Gdiplus::SolidBrush bg(Gdiplus::Color(215, 18, 20, 26));
+                        Gdiplus::SolidBrush fg(Gdiplus::Color(255, 245, 247, 252));
+                        g.FillRectangle(&bg, bx, by, 76.0f, 20.0f);
+                        Gdiplus::StringFormat sf;
+                        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        g.DrawString(dimBuf, -1, &f, Gdiplus::RectF(bx, by, 76.0f, 20.0f), &sf, &fg);
+                    }
+                } else {
+                    // Subtle top-center instruction pill
+                    Gdiplus::Graphics g(dst);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    float pw = 250.0f, ph = 30.0f;
+                    float px = static_cast<float>((GetSystemMetrics(SM_CXSCREEN) - static_cast<int>(pw)) / 2 - st->vx);
+                    float py = 20.0f - static_cast<float>(st->vy);
+                    Gdiplus::SolidBrush pillBg(Gdiplus::Color(225, 20, 22, 28));
+                    Gdiplus::Pen pillPen(Gdiplus::Color(180, GetRValue(st->accent), GetGValue(st->accent), GetBValue(st->accent)), 1.2f);
+                    g.FillRectangle(&pillBg, px, py, pw, ph);
+                    g.DrawRectangle(&pillPen, px, py, pw, ph);
+                    Gdiplus::FontFamily fam(L"Segoe UI");
+                    Gdiplus::Font f(&fam, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 242, 244, 250));
+                    Gdiplus::StringFormat sf;
+                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(L"Drag to capture  \u00B7  Esc to cancel", -1, &f, Gdiplus::RectF(px, py, pw, ph), &sf, &fg);
+                }
+
+                if (st->bufDc) BitBlt(hdc, 0, 0, st->vw, st->vh, st->bufDc, 0, 0, SRCCOPY);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            }
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+    } // namespace Detail
+
+    // Built-in lightweight Win32 full-virtual-screen region snip overlay.
+    // Captures dragged screen region directly to lossless PNG at outPngPath (returns false if cancelled).
+    inline bool captureScreenRegionToPng(const std::wstring& outPngPath, COLORREF accentColor = RGB(99, 179, 237)) {
+        static std::atomic<bool> s_snipActive{ false };
+        bool expected = false;
+        if (!s_snipActive.compare_exchange_strong(expected, true)) return false;
+        struct ActiveReset { ~ActiveReset() { s_snipActive.store(false, std::memory_order_release); } } resetGuard;
+
+        Detail::SnipOverlayState st;
+        st.vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        st.vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        st.vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        st.vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        st.accent = accentColor;
+        if (st.vw <= 0 || st.vh <= 0) return false;
+
+        HDC screenDc = GetDC(nullptr);
+        if (!screenDc) return false;
+
+        st.shotDc = CreateCompatibleDC(screenDc);
+        st.shotBmp = CreateCompatibleBitmap(screenDc, st.vw, st.vh);
+        st.shotOld = (HBITMAP)SelectObject(st.shotDc, st.shotBmp);
+        BitBlt(st.shotDc, 0, 0, st.vw, st.vh, screenDc, st.vx, st.vy, SRCCOPY | CAPTUREBLT);
+
+        // Pre-render dimmed copy once so mouse-move repaints are instant 0-alloc BitBlts
+        st.dimDc = CreateCompatibleDC(screenDc);
+        st.dimBmp = CreateCompatibleBitmap(screenDc, st.vw, st.vh);
+        st.dimOld = (HBITMAP)SelectObject(st.dimDc, st.dimBmp);
+        BitBlt(st.dimDc, 0, 0, st.vw, st.vh, st.shotDc, 0, 0, SRCCOPY);
+        {
+            Gdiplus::Graphics dg(st.dimDc);
+            Gdiplus::SolidBrush dimBr(Gdiplus::Color(110, 0, 0, 0));
+            dg.FillRectangle(&dimBr, 0, 0, st.vw, st.vh);
+        }
+
+        st.bufDc = CreateCompatibleDC(screenDc);
+        st.bufBmp = CreateCompatibleBitmap(screenDc, st.vw, st.vh);
+        st.bufOld = (HBITMAP)SelectObject(st.bufDc, st.bufBmp);
+        ReleaseDC(nullptr, screenDc);
+
+        static const wchar_t* kCls = L"QuickPaletteSnipOverlayClass";
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = Detail::snipOverlayWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);
+
+        st.hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            kCls, L"QuickPalette Snip",
+            WS_POPUP,
+            st.vx, st.vy, st.vw, st.vh,
+            nullptr, nullptr, wc.hInstance, &st
+        );
+
+        bool saved = false;
+        if (st.hwnd) {
+            ShowWindow(st.hwnd, SW_SHOW);
+            SetForegroundWindow(st.hwnd);
+            SetFocus(st.hwnd);
+
+            MSG msg{};
+            while (IsWindow(st.hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_QUIT) {
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if (st.completed) {
+                int rw = st.selRect.right - st.selRect.left;
+                int rh = st.selRect.bottom - st.selRect.top;
+                if (rw >= 6 && rh >= 6) {
+                    HDC cropDc = CreateCompatibleDC(st.shotDc);
+                    HBITMAP cropBmp = CreateCompatibleBitmap(st.shotDc, rw, rh);
+                    HBITMAP cropOld = (HBITMAP)SelectObject(cropDc, cropBmp);
+                    BitBlt(cropDc, 0, 0, rw, rh, st.shotDc, st.selRect.left, st.selRect.top, SRCCOPY);
+                    SelectObject(cropDc, cropOld);
+
+                    std::error_code ec;
+                    std::filesystem::path dstP(outPngPath);
+                    if (dstP.has_parent_path()) std::filesystem::create_directories(dstP.parent_path(), ec);
+
+                    CLSID pngClsid{};
+                    if (getImageEncoderClsid(L"image/png", pngClsid)) {
+                        std::unique_ptr<Gdiplus::Bitmap> gBmp(Gdiplus::Bitmap::FromHBITMAP(cropBmp, nullptr));
+                        if (gBmp && gBmp->GetLastStatus() == Gdiplus::Ok) {
+                            saved = (gBmp->Save(outPngPath.c_str(), &pngClsid, nullptr) == Gdiplus::Ok);
+                        }
+                    }
+                    DeleteObject(cropBmp);
+                    DeleteDC(cropDc);
+                }
+            }
+        }
+
+        if (st.bufDc)  { SelectObject(st.bufDc, st.bufOld);   DeleteObject(st.bufBmp);  DeleteDC(st.bufDc); }
+        if (st.dimDc)  { SelectObject(st.dimDc, st.dimOld);   DeleteObject(st.dimBmp);  DeleteDC(st.dimDc); }
+        if (st.shotDc) { SelectObject(st.shotDc, st.shotOld); DeleteObject(st.shotBmp); DeleteDC(st.shotDc); }
+        return saved;
+    }
+
 }

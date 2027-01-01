@@ -25,6 +25,7 @@
 #include "line_icons.h"
 #include "markdown_renderer.h"
 #include "texify_ocr.h"
+#include "win_ocr.h"
 
 class PaletteWindow {
 public:
@@ -51,6 +52,7 @@ public:
     static constexpr int ATTACH_BAR_H = 54;
     static constexpr int PREVIEW_HDR_H = 30;
     static constexpr int VARIANT_BAR_H = 30;
+    static constexpr wchar_t kRestorePromptMark = 0x18;
     static constexpr wchar_t kVarSep = 0x19;
     static constexpr wchar_t kSkipOcrMark = 0x1A;
     static constexpr wchar_t kVarBarMark = 0x1B;
@@ -65,6 +67,8 @@ public:
     static constexpr int TIMER_ANIM = 1;
     static constexpr int TIMER_CARET = 2;
     static constexpr int TIMER_QUERY = 3;
+    static constexpr int TIMER_IDLE_MEM = 4;
+    static constexpr int TIMER_DEBOUNCE_SAVE = 5;
     static constexpr UINT WM_REBIND_HOTKEY      = WM_APP + 2;
     static constexpr UINT WM_SYNC_HOOKS         = WM_APP + 6;
     static constexpr UINT WM_ANSWER_READY       = WM_APP + 10;
@@ -80,6 +84,7 @@ public:
     std::function<void()> on_open_settings;
     std::function<void()> on_reload_all;
     std::function<void()> on_refresh_all;
+    std::function<void()> on_snip_to_ai;
     AppConfig* config = nullptr;
     std::vector<std::unique_ptr<IPlugin>>* plugins = nullptr;
     AppContext ctx;
@@ -156,6 +161,7 @@ public:
         std::wstring image_path;       // Cleared once replaced by extracted text
         bool is_temp_file = false;     // True for clipboard paste_*.png
         std::wstring extracted_text;   // Full Markdown + LaTeX from Texify
+        int ocr_mode_used = AI_OCR_WIN_TEXT;
         std::wstring error_msg;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
     };
@@ -178,6 +184,15 @@ public:
     RECT attach_add_rc_{};
     float ocr_spinner_angle_ = 0.0f;
     bool pending_send_after_ocr_ = false;
+    std::wstring pending_restore_prompt_;
+    bool config_dirty_ = false;
+
+    // Interactive /slash preset autocomplete popup above '/'
+    bool slash_popup_open_ = false;
+    bool slash_dismissed_ = false;
+    int slash_idx_ = 0;
+    std::vector<SlashPresetDef> slash_matches_;
+    RECT slash_popup_rc_{};
 
     // Full Markdown + LaTeX preview overlay (clicking an extracted-text chip OR Ctrl+P / eye icon for live Query Preview)
     bool ocr_preview_open_ = false;
@@ -203,6 +218,8 @@ public:
     int active_response_tab_idx_ = -1;
     RECT ai_back_btn_rc_{};
     RECT attach_btn_rc_{};
+    RECT snip_btn_rc_{};
+    RECT ocr_mode_btn_rc_{};
     RECT retry_btn_rc_{};
     RECT action_btn_rc_{};
     RECT model_pill_rc_{};
@@ -492,9 +509,18 @@ public:
     }
 
     void receiveAnswerCard(const std::wstring& title, const std::wstring& body) {
+        std::wstring rawBody = body;
+        std::wstring restorePrompt;
+        if (rawBody.size() >= 2 && rawBody[0] == kRestorePromptMark) {
+            size_t endR = rawBody.find(kRestorePromptMark, 1);
+            if (endR != std::wstring::npos) {
+                restorePrompt = rawBody.substr(1, endR - 1);
+                rawBody = rawBody.substr(endR + 1);
+            }
+        }
         std::vector<ResponseTab> parsedTabs;
         int parsedActiveIdx = -1;
-        std::wstring cleanBody = stripAndParseVariantBar(body, parsedTabs, parsedActiveIdx);
+        std::wstring cleanBody = stripAndParseVariantBar(rawBody, parsedTabs, parsedActiveIdx);
         {
             std::lock_guard<std::mutex> lock(answer_mtx);
             bool wasOpen = answer_open;
@@ -515,6 +541,7 @@ public:
 
             answer_title = title;
             answer_body = cleanBody;
+            if (!restorePrompt.empty()) pending_restore_prompt_ = std::move(restorePrompt);
             response_tabs_ = std::move(parsedTabs);
             active_response_tab_idx_ = parsedActiveIdx;
             answer_open = true;
@@ -649,6 +676,7 @@ public:
     }
 
     void showDirectChip(const std::wstring& trig) {
+        if (hwnd) KillTimer(hwnd, TIMER_IDLE_MEM);
         std::optional<ChipInfo> foundChip;
         if (plugins) {
             for (auto& p : *plugins) {
@@ -775,7 +803,21 @@ public:
         else show();
     }
 
+    void scheduleDebouncedConfigSave() {
+        config_dirty_ = true;
+        if (hwnd) SetTimer(hwnd, TIMER_DEBOUNCE_SAVE, 30000, nullptr);
+    }
+
+    void flushDebouncedConfigSave() {
+        if (hwnd) KillTimer(hwnd, TIMER_DEBOUNCE_SAVE);
+        if (config_dirty_ && config) {
+            config_dirty_ = false;
+            config->save();
+        }
+    }
+
     void show() {
+        if (hwnd) KillTimer(hwnd, TIMER_IDLE_MEM);
         cancelPendingQuery();
         menu_open = false;
         ai_picker_menu_ = false;
@@ -977,7 +1019,11 @@ public:
                 for (auto& p : *plugins) p->onPaletteHide();
             }
         }
+        slash_popup_open_ = false;
+        slash_matches_.clear();
         ShowWindow(hwnd, SW_HIDE);
+        // Release heavy layered backbuffer & trim working set after 25s hidden (saves RAM on 4 GB PCs)
+        if (hwnd) SetTimer(hwnd, TIMER_IDLE_MEM, 25000, nullptr);
         notifyHostSyncHooks();
     }
 
@@ -1406,7 +1452,33 @@ public:
         return false;
     }
 
-    void startOcrWorkerForAttachment(uint64_t itemId, const std::wstring& path,
+    int activeOcrMode() const {
+        if (!config) return AI_OCR_VISION;
+        return std::clamp(config->ai_ocr_mode, 0, 2);
+    }
+
+    const wchar_t* ocrModeShortTag() const {
+        int m = activeOcrMode();
+        if (m == AI_OCR_WIN_TEXT) return L"TXT";
+        if (m == AI_OCR_TEXIFY_MATH) return L"TEX";
+        return L"VIS";
+    }
+
+    void cycleOcrMode() {
+        if (!config) return;
+        int cur = activeOcrMode();
+        int next = (cur + 1) % 3;
+        if (next == AI_OCR_TEXIFY_MATH && !TexifyOcr::isReady()) next = AI_OCR_VISION;
+        if (next == AI_OCR_WIN_TEXT && !WinOcr::isAvailable()) {
+            next = TexifyOcr::isReady() ? AI_OCR_TEXIFY_MATH : AI_OCR_VISION;
+        }
+        config->ai_ocr_mode = next;
+        config->ai_use_texify_ocr = (next == AI_OCR_TEXIFY_MATH);
+        scheduleDebouncedConfigSave();
+        presentLayered();
+    }
+
+    void startOcrWorkerForAttachment(uint64_t itemId, const std::wstring& path, int ocrMode,
                                      const std::shared_ptr<std::atomic<bool>>& cancel) {
         auto alive = win_alive_;
         HWND targetHwnd = hwnd;
@@ -1414,7 +1486,7 @@ public:
             std::lock_guard<std::mutex> wlk(bg_worker_mtx_);
             ++active_bg_workers_;
         }
-        std::thread([this, itemId, path, cancel, alive, targetHwnd]() {
+        std::thread([this, itemId, path, ocrMode, cancel, alive, targetHwnd]() {
             struct BgDone {
                 PaletteWindow* w;
                 ~BgDone() {
@@ -1424,7 +1496,12 @@ public:
                 }
             } doneGuard{ this };
             std::wstring ocrText, ocrErr;
-            bool ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
+            bool ok = false;
+            if (ocrMode == AI_OCR_WIN_TEXT) {
+                ok = WinOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
+            } else {
+                ok = TexifyOcr::runOcrSync(path, ocrText, ocrErr, cancel.get());
+            }
             if (cancel && cancel->load(std::memory_order_relaxed)) return;
             if (!alive || !alive->load(std::memory_order_relaxed)) return;
             {
@@ -1437,45 +1514,106 @@ public:
         }).detach();
     }
 
-    void retryAttachmentOcr(size_t idx) {
+    void reprocessAttachmentWithMode(size_t idx, int targetMode) {
         if (idx >= attachments_.size()) return;
         auto& it = attachments_[idx];
-        if (it.state != AttachedItem::State::Failed || it.image_path.empty()) return;
-        if (!config || !config->ai_use_texify_ocr || !TexifyOcr::isReady()) return;
+        if (it.image_path.empty() || !ShellUtils::isRealFilePath(it.image_path)) return;
+        if (it.cancel_flag) it.cancel_flag->store(true, std::memory_order_relaxed);
+        it.cancel_flag.reset();
+
+        if (targetMode == AI_OCR_VISION) {
+            it.state = AttachedItem::State::RawImage;
+            it.ocr_mode_used = AI_OCR_VISION;
+            it.extracted_text.clear();
+            it.error_msg.clear();
+            if (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == it.id) closeOcrPreview();
+            recalcTargetHeight();
+            updateQuery();
+            return;
+        }
+        if (targetMode == AI_OCR_TEXIFY_MATH && !TexifyOcr::isReady()) return;
+        if (targetMode == AI_OCR_WIN_TEXT && !WinOcr::isAvailable()) return;
+
         it.state = AttachedItem::State::Processing;
+        it.ocr_mode_used = targetMode;
+        it.extracted_text.clear();
         it.error_msg.clear();
         it.cancel_flag = std::make_shared<std::atomic<bool>>(false);
         uint64_t itemId = it.id;
         std::wstring path = it.image_path;
         auto cancel = it.cancel_flag;
+        if (ocr_preview_open_ && !query_preview_mode_ && ocr_preview_item_id_ == it.id) closeOcrPreview();
         ensureAnimTimer();
         recalcTargetHeight();
         updateQuery();
-        startOcrWorkerForAttachment(itemId, path, cancel);
+        startOcrWorkerForAttachment(itemId, path, targetMode, cancel);
+    }
+
+    void retryAttachmentOcr(size_t idx) {
+        if (idx >= attachments_.size()) return;
+        int mode = attachments_[idx].ocr_mode_used;
+        if (mode == AI_OCR_VISION) mode = activeOcrMode();
+        if (mode == AI_OCR_VISION) mode = WinOcr::isAvailable() ? AI_OCR_WIN_TEXT : AI_OCR_TEXIFY_MATH;
+        reprocessAttachmentWithMode(idx, mode);
+    }
+
+    void openAttachmentContextMenu(size_t idx) {
+        if (idx >= attachments_.size()) return;
+        ai_picker_menu_ = true;
+        menu_items.clear();
+        menu_idx = 0;
+        menu_scroll_top_ = 0;
+        const auto& it = attachments_[idx];
+        bool hasImg = (!it.image_path.empty() && ShellUtils::isRealFilePath(it.image_path));
+        if (hasImg && WinOcr::isAvailable()) {
+            menu_items.push_back({ L"Read as Instant Text (Win OCR)", [this, idx]() { reprocessAttachmentWithMode(idx, AI_OCR_WIN_TEXT); },
+                                   it.state == AttachedItem::State::ExtractedText && it.ocr_mode_used == AI_OCR_WIN_TEXT });
+        }
+        if (hasImg && TexifyOcr::isReady()) {
+            menu_items.push_back({ L"Read as Math LaTeX (Texify)", [this, idx]() { reprocessAttachmentWithMode(idx, AI_OCR_TEXIFY_MATH); },
+                                   it.state == AttachedItem::State::ExtractedText && it.ocr_mode_used == AI_OCR_TEXIFY_MATH });
+        }
+        if (hasImg) {
+            menu_items.push_back({ L"Send Raw Image (Cloud Vision)", [this, idx]() { reprocessAttachmentWithMode(idx, AI_OCR_VISION); },
+                                   it.state == AttachedItem::State::RawImage });
+        }
+        menu_items.push_back({ L"Remove Attachment", [this, idx]() {
+            removeAttachmentAt(idx);
+            recalcTargetHeight();
+            updateQuery();
+        } });
+        menu_open = !menu_items.empty();
+        ensureMenuSelectionVisible();
+        recalcTargetHeight();
+        presentLayered();
     }
 
     void enqueueImageAttachment(const std::wstring& path, bool isTempFile) {
         if (path.empty() || !ShellUtils::isRealFilePath(path)) return;
         if ((int)attachments_.size() >= MAX_AI_IMAGES) return;
 
-        bool shouldOcr = (config && config->ai_use_texify_ocr && TexifyOcr::isReady());
+        int mode = activeOcrMode();
+        bool runWinOcr = (mode == AI_OCR_WIN_TEXT && WinOcr::isAvailable());
+        bool runTexify = (mode == AI_OCR_TEXIFY_MATH && TexifyOcr::isReady());
+
         AttachedItem item;
         item.id = ++attach_seq_;
         item.image_path = path;
         item.is_temp_file = isTempFile;
+        item.ocr_mode_used = runWinOcr ? AI_OCR_WIN_TEXT : (runTexify ? AI_OCR_TEXIFY_MATH : AI_OCR_VISION);
 
-        if (shouldOcr) {
+        if (runWinOcr || runTexify) {
             item.state = AttachedItem::State::Processing;
             item.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             uint64_t itemId = item.id;
+            int chosenMode = item.ocr_mode_used;
             auto cancel = item.cancel_flag;
             attachments_.push_back(std::move(item));
             ensureAnimTimer();
             recalcTargetHeight();
             updateQuery();
 
-            // Start Texify OCR immediately on upload -> one-shot helper exits right after -> 0 MB idle RAM!
-            startOcrWorkerForAttachment(itemId, path, cancel);
+            startOcrWorkerForAttachment(itemId, path, chosenMode, cancel);
         } else {
             item.state = AttachedItem::State::RawImage;
             attachments_.push_back(std::move(item));
@@ -1499,9 +1637,7 @@ public:
                 if (ev.ok && !ev.text.empty()) {
                     it.state = AttachedItem::State::ExtractedText;
                     it.extracted_text = std::move(ev.text);
-                    deleteTempIfNeeded(it);
-                    it.image_path.clear(); // Replace image completely with extracted text!
-                    it.is_temp_file = false;
+                    // Keep image_path until sent/removed so right-click can re-extract with Texify or Cloud Vision!
                     it.error_msg.clear();
                 } else {
                     it.state = AttachedItem::State::Failed;
@@ -1528,6 +1664,184 @@ public:
         }
     }
 
+public:
+    // Built-in 1-hotkey Region Snip directly into QuickPalette AI (called by Win+Shift+C or toolbar snip button)
+    void captureSnipToAi() {
+        if (!config) return;
+        bool wasVisible = is_visible;
+        if (wasVisible) {
+            ShowWindow(hwnd, SW_HIDE);
+            Sleep(35);
+        }
+        auto dir = std::filesystem::path(AppConfig::getDataDir()) / L"ai_images";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::wstring snipPng = (dir / (L"snip_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(attach_seq_ + 1) + L".png")).wstring();
+
+        bool captured = ShellUtils::captureScreenRegionToPng(snipPng, config->accent_color);
+
+        if (captured) {
+            if (!wasVisible) {
+                show();
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+                is_visible = true;
+            }
+            if (!isChatMode()) {
+                active_chip = activeAiChip();
+            }
+            enqueueImageAttachment(snipPng, true);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            ensureTopmost();
+        } else if (wasVisible) {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            ensureTopmost();
+        }
+    }
+
+private:
+    // ==================== INTERACTIVE /SLASH PRESET AUTOCOMPLETE ====================
+    void updateSlashMatches() {
+        slash_matches_.clear();
+        slash_popup_open_ = false;
+        if (!isChatMode() || !config || config->slash_presets.empty() || slash_dismissed_) return;
+        if (input_text.empty() || input_text[0] != L'/') return;
+        size_t firstWs = input_text.find_first_of(L" \t\r\n");
+        if (firstWs != std::wstring::npos && caret_pos > firstWs) return;
+
+        std::wstring typed = (firstWs == std::wstring::npos) ? input_text.substr(1) : input_text.substr(1, firstWs - 1);
+        std::wstring qLow = toLower(typed);
+
+        std::vector<SlashPresetDef> prefixHits, subHits;
+        for (const auto& sp : config->slash_presets) {
+            std::wstring trLow = toLower(sp.trigger);
+            std::wstring lbLow = toLower(sp.label);
+            if (qLow.empty() || trLow.rfind(qLow, 0) == 0) {
+                prefixHits.push_back(sp);
+            } else if (trLow.find(qLow) != std::wstring::npos || lbLow.find(qLow) != std::wstring::npos) {
+                subHits.push_back(sp);
+            }
+        }
+        slash_matches_.reserve(prefixHits.size() + subHits.size());
+        for (auto& s : prefixHits) slash_matches_.push_back(std::move(s));
+        for (auto& s : subHits) slash_matches_.push_back(std::move(s));
+        if (slash_matches_.size() > 7) slash_matches_.resize(7);
+
+        if (!slash_matches_.empty()) {
+            slash_popup_open_ = true;
+            slash_idx_ = std::clamp(slash_idx_, 0, static_cast<int>(slash_matches_.size()) - 1);
+        }
+    }
+
+    bool acceptSelectedSlashPreset() {
+        if (!slash_popup_open_ || slash_idx_ < 0 || slash_idx_ >= (int)slash_matches_.size()) return false;
+        const std::wstring trig = slash_matches_[slash_idx_].trigger;
+        size_t firstWs = input_text.find_first_of(L" \t\r\n");
+        std::wstring tail = (firstWs == std::wstring::npos) ? L"" : input_text.substr(firstWs);
+        if (tail.empty()) {
+            input_text = L"/" + trig + L" ";
+            caret_pos = sel_anchor = input_text.size();
+        } else {
+            input_text = L"/" + trig + tail;
+            caret_pos = sel_anchor = trig.size() + 2;
+        }
+        slash_popup_open_ = false;
+        slash_matches_.clear();
+        slash_dismissed_ = false;
+        recalcTargetHeight();
+        onInputEdited();
+        return true;
+    }
+
+    int hitTestSlashPopup(POINT pt) const {
+        if (!slash_popup_open_ || slash_matches_.empty() || !PtInRect(&slash_popup_rc_, pt)) return -1;
+        int rel = (pt.y - (slash_popup_rc_.top + 5)) / AI_MENU_ITEM_H;
+        if (rel >= 0 && rel < (int)slash_matches_.size()) return rel;
+        return -1;
+    }
+
+    void renderSlashPopupOverlay(int w, int h, float rad, bool isLight, COLORREF fgCol, COLORREF mutCol, BYTE acR, BYTE acG, BYTE acB) {
+        if (!slash_popup_open_ || slash_matches_.empty()) return;
+        int n = static_cast<int>(slash_matches_.size());
+        int itemH = AI_MENU_ITEM_H;
+        int pW = std::min(w - padOuter() * 2, 340);
+        int pH = n * itemH + 10;
+        int hdrTopY = 0; float dY = 0.0f; std::vector<float> rYs; std::vector<CatHeader> chs;
+        computeLayoutMetrics(h, hdrTopY, dY, rYs, chs);
+
+        int pX = std::clamp(padOuter() + 6, 4, std::max(4, w - pW - 4));
+        int pY = isInputAtBottom()
+            ? std::max(topBarH() + 4, hdrTopY - attachBarHeight() - quoteBarHeight() - pH - 4)
+            : std::min(std::max(topBarH() + 4, h - pH - 6), topBarH() + effectiveHeaderH() + attachBarHeight() + quoteBarHeight() + 4);
+        slash_popup_rc_ = { pX, pY, pX + pW, pY + pH };
+
+        {
+            Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
+            Gdiplus::Graphics g(&canvas);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+            Gdiplus::GraphicsPath bgPath;
+            addRoundedRect(bgPath, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f, rad);
+            g.SetClip(&bgPath);
+
+            float mRad = 9.0f;
+            Gdiplus::GraphicsPath shPath;
+            addRoundedRect(shPath, (float)pX - 1.0f, (float)pY + 2.0f, (float)pW + 2.0f, (float)pH + 2.0f, mRad + 1.0f);
+            Gdiplus::SolidBrush shBr(Gdiplus::Color(115, 0, 0, 0));
+            g.FillPath(&shBr, &shPath);
+
+            Gdiplus::GraphicsPath mPath;
+            addRoundedRect(mPath, (float)pX, (float)pY, (float)pW, (float)pH, mRad);
+            COLORREF mCol = isLight ? QpMarkdown::blendColor(config->bg_color, RGB(0, 0, 0), 12)
+                                    : QpMarkdown::blendColor(config->bg_color, RGB(255, 255, 255), 18);
+            Gdiplus::SolidBrush mBg(QpMarkdown::toGdipColor(mCol, 255));
+            g.FillPath(&mBg, &mPath);
+
+            if (slash_idx_ >= 0 && slash_idx_ < n) {
+                float iy = (float)(pY + 5 + slash_idx_ * itemH);
+                Gdiplus::GraphicsPath hPath;
+                addRoundedRect(hPath, (float)(pX + 5), iy, (float)pW - 10.0f, (float)(itemH - 2), 6.0f);
+                COLORREF hiCol = QpMarkdown::blendColor(mCol, config->accent_color, isLight ? 45 : 72);
+                Gdiplus::SolidBrush hBg(QpMarkdown::toGdipColor(hiCol, 255));
+                g.FillPath(&hBg, &hPath);
+            }
+
+            Gdiplus::Pen mBorder(Gdiplus::Color(155, acR, acG, acB), 1.0f);
+            g.DrawPath(&mBorder, &mPath);
+        }
+
+        GdiFlush();
+        {
+            int savedDC = SaveDC(win_buf_dc);
+            SetBkMode(win_buf_dc, TRANSPARENT);
+            for (int i = 0; i < n; ++i) {
+                float iy = (float)(pY + 5 + i * itemH);
+                std::wstring cmdLbl = L"/" + slash_matches_[i].trigger;
+                float cmdW = std::min(96.0f, measureGdiTextW(win_buf_dc, gdi_fonts_.pill, cmdLbl) + 8.0f);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.pill, config->accent_color, cmdLbl,
+                    (float)(pX + 11), iy, cmdW, (float)(itemH - 2), 0, true, true);
+                drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, (i == slash_idx_) ? fgCol : mutCol, slash_matches_[i].label,
+                    (float)(pX + 15) + cmdW, iy, std::max(40.0f, (float)pW - cmdW - 24.0f), (float)(itemH - 2), 0, true, true);
+            }
+            RestoreDC(win_buf_dc, savedDC);
+        }
+
+        GdiFlush();
+        uint32_t* px = static_cast<uint32_t*>(win_buf_bits);
+        int x0 = std::clamp(pX + 2, 0, w - 1);
+        int x1 = std::clamp(pX + pW - 2, 0, w);
+        int y0 = std::clamp(pY + 2, 0, h - 1);
+        int y1 = std::clamp(pY + pH - 2, 0, h);
+        for (int row = y0; row < y1; ++row) {
+            for (int col = x0; col < x1; ++col) {
+                px[row * w + col] |= 0xFF000000u;
+            }
+        }
+    }
+
     bool isWebBangChip() const {
         return active_chip.has_value() && config && config->findBangByTrigger(active_chip->trigger) != nullptr;
     }
@@ -1536,7 +1850,7 @@ public:
         if (!config) return false;
         if (isWebBangChip()) return true;
         if (isChatMode()) {
-            return (config->ai_use_texify_ocr && TexifyOcr::isReady()) || activeModelSupportsVision();
+            return WinOcr::isAvailable() || TexifyOcr::isReady() || activeModelSupportsVision();
         }
         return false;
     }
@@ -1652,6 +1966,10 @@ private:
 
     void onInputEdited() {
         if (!current_ghost.empty()) current_ghost.clear();
+        if (input_text.empty() || input_text[0] != L'/') slash_dismissed_ = false;
+        bool wasSlash = slash_popup_open_;
+        updateSlashMatches();
+        if (slash_popup_open_ || wasSlash) recalcTargetHeight();
         if (ai_history_open_ && !input_text.empty()) {
             ai_history_open_ = false;
             recalcTargetHeight();
@@ -1913,7 +2231,8 @@ private:
         int sw = wa.right - wa.left;
         int sh = wa.bottom - wa.top;
         int ww = activeWinW();
-        outX = wa.left + std::max(0, (sw - ww) / 2);
+        int freeW = std::max(0, sw - ww - 16);
+        outX = wa.left + 8 + (freeW * std::clamp(config->x_offset_percent, 0, 100)) / 100;
         int pct = std::clamp(config->y_offset_percent, 0, 45);
         int offsetPx = (sh * pct) / 100;
         if (isInputAtBottom()) {
@@ -2984,6 +3303,10 @@ private:
                 int menuH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * curMenuItemH() + 10;
                 desiredH = std::max(desiredH, tBarH + hdrH + menuH + 14);
             }
+            if (slash_popup_open_ && !slash_matches_.empty()) {
+                int spH = static_cast<int>(slash_matches_.size()) * AI_MENU_ITEM_H + 10;
+                desiredH = std::max(desiredH, tBarH + hdrH + auxH + spH + 14);
+            }
             if (!useCustomAiH) desiredH = std::min(desiredH, anchorCapH);
             desiredH = std::min(desiredH, std::max(280, workH - 16));
             target_height = (float)desiredH;
@@ -3020,6 +3343,11 @@ private:
         if (menu_open && !menu_items.empty()) {
             int menuH = std::min<int>((int)menu_items.size(), MENU_MAX_VISIBLE) * curMenuItemH() + 10;
             int minH = tBarH + hdrH + menuH + 14;
+            if (h < minH) h = minH;
+        }
+        if (slash_popup_open_ && !slash_matches_.empty()) {
+            int spH = static_cast<int>(slash_matches_.size()) * AI_MENU_ITEM_H + 10;
+            int minH = tBarH + hdrH + auxH + spH + 14;
             if (h < minH) h = minH;
         }
 
@@ -3241,7 +3569,7 @@ private:
             bool keepOpen = results[selected_idx].keep_open;
             if (!active_chip.has_value() && !results[selected_idx].id.empty()) {
                 config->recordUsage(input_text, results[selected_idx].id);
-                config->save();
+                scheduleDebouncedConfigSave();
             }
             if (!keepOpen) hide(false);
             if (fn) fn();
@@ -3554,6 +3882,8 @@ private:
         gear_rect = { 0, 0, 0, 0 };
         ai_back_btn_rc_ = { 0, 0, 0, 0 };
         attach_btn_rc_ = { 0, 0, 0, 0 };
+        snip_btn_rc_ = { 0, 0, 0, 0 };
+        ocr_mode_btn_rc_ = { 0, 0, 0, 0 };
         retry_btn_rc_ = { 0, 0, 0, 0 };
         action_btn_rc_ = { 0, 0, 0, 0 };
         model_pill_rc_ = { 0, 0, 0, 0 };
@@ -3612,6 +3942,14 @@ private:
                 attach_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
                                    (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
                 rightAnchor = (float)attach_btn_rc_.left - 4.0f;
+
+                snip_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
+                                 (int)rightAnchor, (int)(toolbarCenterY + 13.0f) };
+                rightAnchor = (float)snip_btn_rc_.left - 4.0f;
+
+                ocr_mode_btn_rc_ = { (int)(rightAnchor - 34.0f), (int)(toolbarCenterY - 11.0f),
+                                     (int)rightAnchor, (int)(toolbarCenterY + 11.0f) };
+                rightAnchor = (float)ocr_mode_btn_rc_.left - 5.0f;
             }
             if (hasPreviewableQuery()) {
                 query_preview_btn_rc_ = { (int)(rightAnchor - 26.0f), (int)(toolbarCenterY - 13.0f),
@@ -3913,6 +4251,35 @@ private:
                         float ix = (float)attach_btn_rc_.left + ((float)(attach_btn_rc_.right - attach_btn_rc_.left) - 15.0f) * 0.5f;
                         LineIcons::draw(g, LineIcons::IconKind::Image,
                             ix, toolbarCenterY - 7.5f, 15.0f, icCol, 1.45f);
+                    }
+                    if (snip_btn_rc_.right > snip_btn_rc_.left) {
+                        float sx = (float)snip_btn_rc_.left + (float)(snip_btn_rc_.right - snip_btn_rc_.left) * 0.5f;
+                        float sy = toolbarCenterY;
+                        Gdiplus::Pen sPen(QpMarkdown::toGdipColor(mutCol, 215), 1.45f);
+                        sPen.SetStartCap(Gdiplus::LineCapRound);
+                        sPen.SetEndCap(Gdiplus::LineCapRound);
+                        float r = 6.0f, l = 3.2f;
+                        g.DrawLine(&sPen, sx - r, sy - r + l, sx - r, sy - r); g.DrawLine(&sPen, sx - r, sy - r, sx - r + l, sy - r);
+                        g.DrawLine(&sPen, sx + r - l, sy - r, sx + r, sy - r); g.DrawLine(&sPen, sx + r, sy - r, sx + r, sy - r + l);
+                        g.DrawLine(&sPen, sx - r, sy + r - l, sx - r, sy + r); g.DrawLine(&sPen, sx - r, sy + r, sx - r + l, sy + r);
+                        g.DrawLine(&sPen, sx + r - l, sy + r, sx + r, sy + r); g.DrawLine(&sPen, sx + r, sy + r, sx + r, sy + r - l);
+                        g.DrawLine(&sPen, sx - 2.2f, sy, sx + 2.2f, sy);
+                        g.DrawLine(&sPen, sx, sy - 2.2f, sx, sy + 2.2f);
+                    }
+                    if (ocr_mode_btn_rc_.right > ocr_mode_btn_rc_.left) {
+                        bool localOcrOn = (activeOcrMode() != AI_OCR_VISION);
+                        Gdiplus::GraphicsPath op;
+                        addRoundedRect(op, (float)ocr_mode_btn_rc_.left, (float)ocr_mode_btn_rc_.top,
+                                       (float)(ocr_mode_btn_rc_.right - ocr_mode_btn_rc_.left),
+                                       (float)(ocr_mode_btn_rc_.bottom - ocr_mode_btn_rc_.top), 5.5f);
+                        Gdiplus::SolidBrush oBg(localOcrOn
+                            ? Gdiplus::Color(36, acR, acG, acB)
+                            : Gdiplus::Color(18, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255));
+                        Gdiplus::Pen oPen(localOcrOn
+                            ? Gdiplus::Color(105, acR, acG, acB)
+                            : Gdiplus::Color(35, isLight ? 0 : 255, isLight ? 0 : 255, isLight ? 0 : 255), 1.0f);
+                        g.FillPath(&oBg, &op);
+                        g.DrawPath(&oPen, &op);
                     }
 
                     if (query_preview_btn_rc_.right > query_preview_btn_rc_.left) {
@@ -4490,6 +4857,13 @@ private:
                     drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, softMutCol, pillText,
                         tagX + 7.0f, tagY, std::max(24.0f, tagW - 7.0f - rightChv), tagH, 0, true, true);
                 }
+                if (chatComposer && ocr_mode_btn_rc_.right > ocr_mode_btn_rc_.left) {
+                    COLORREF oTxt = (activeOcrMode() != AI_OCR_VISION) ? config->accent_color : softMutCol;
+                    drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, oTxt, ocrModeShortTag(),
+                        (float)ocr_mode_btn_rc_.left, (float)ocr_mode_btn_rc_.top,
+                        (float)(ocr_mode_btn_rc_.right - ocr_mode_btn_rc_.left),
+                        (float)(ocr_mode_btn_rc_.bottom - ocr_mode_btn_rc_.top), 1, true, false);
+                }
 
                 if (hasChip) {
                     COLORREF chipTxt = (config->chip_style == 0) ? whiteCol : active_chip->color;
@@ -4621,7 +4995,7 @@ private:
                         drawGdiTextBox(win_buf_dc, gdi_fonts_.meta, fgCol,
                             pending_send_after_ocr_ ? L"Sending after OCR..." : L"Extracting...",
                             tx, (float)rc.top + 5.0f, tw, 17.0f, 0, false, true);
-                        drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, mutCol, L"TEXIFY OCR",
+                        drawGdiTextBox(win_buf_dc, gdi_fonts_.cat, mutCol, (it.ocr_mode_used == AI_OCR_WIN_TEXT) ? L"WIN OCR" : L"TEXIFY OCR",
                             tx, (float)rc.top + 23.0f, tw, 14.0f, 0, false, true);
                     } else if (it.state == AttachedItem::State::Failed) {
                         rawCnt++;
@@ -4721,6 +5095,8 @@ private:
             float_bar_visible_ = false;
             if (menu_open && !menu_items.empty()) {
                 renderMenuOverlay(w, h, rad, mX, mY, mW, mH, mItemH, isLight, fgCol, acR, acG, acB);
+            } else if (slash_popup_open_ && !slash_matches_.empty()) {
+                renderSlashPopupOverlay(w, h, rad, isLight, fgCol, mutCol, acR, acG, acB);
             }
 
             Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(win_buf_bits));
@@ -4823,6 +5199,8 @@ private:
 
         if (menu_open && !menu_items.empty()) {
             renderMenuOverlay(w, h, rad, mX, mY, mW, mH, mItemH, isLight, fgCol, acR, acG, acB);
+        } else if (slash_popup_open_ && !slash_matches_.empty()) {
+            renderSlashPopupOverlay(w, h, rad, isLight, fgCol, mutCol, acR, acG, acB);
         }
 
         {
@@ -5035,6 +5413,20 @@ private:
 
         case WM_ANSWER_READY:
             self->answer_paint_queued_.store(false, std::memory_order_release);
+            {
+                std::wstring restoreQ;
+                {
+                    std::lock_guard<std::mutex> lock(self->answer_mtx);
+                    if (!self->pending_restore_prompt_.empty()) {
+                        restoreQ = std::move(self->pending_restore_prompt_);
+                        self->pending_restore_prompt_.clear();
+                    }
+                }
+                if (!restoreQ.empty() && self->input_text.empty()) {
+                    self->input_text = std::move(restoreQ);
+                    self->caret_pos = self->sel_anchor = self->input_text.size();
+                }
+            }
             if (self->is_visible) {
                 self->ai_history_open_ = false;
                 if (!self->ocr_preview_open_) {
@@ -5132,6 +5524,8 @@ private:
                 });
             }
             self->stopAnimTimer();
+            self->flushDebouncedConfigSave();
+            KillTimer(h, TIMER_IDLE_MEM);
             self->cancelPendingQuery();
             KillTimer(h, TIMER_CARET);
             self->gdi_fonts_.destroy();
@@ -5140,6 +5534,22 @@ private:
         case WM_TIMER:
             if (wp == TIMER_QUERY) {
                 self->updateQuery();
+                return 0;
+            }
+            if (wp == TIMER_IDLE_MEM) {
+                KillTimer(h, TIMER_IDLE_MEM);
+                if (!self->is_visible) {
+                    self->destroyBackbuffer();
+                    self->alpha_mask_.clear();
+                    self->alpha_mask_.shrink_to_fit();
+                    self->chat_cache.destroy();
+                    self->destroyCharMeasure();
+                    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+                }
+                return 0;
+            }
+            if (wp == TIMER_DEBOUNCE_SAVE) {
+                self->flushDebouncedConfigSave();
                 return 0;
             }
             if (wp == TIMER_ANIM) {
@@ -5282,9 +5692,42 @@ private:
                 return 0;
             }
 
-            if (ctrl && wp == 'O' && self->canAttachImages()) {
+            if (ctrl && shift && wp == 'O' && self->isChatMode()) {
+                self->cycleOcrMode();
+                return 0;
+            }
+            if (ctrl && shift && wp == 'S' && self->isChatMode()) {
+                if (self->on_snip_to_ai) self->on_snip_to_ai();
+                else self->captureSnipToAi();
+                return 0;
+            }
+            if (ctrl && !shift && wp == 'O' && self->canAttachImages()) {
                 self->pickImagesForAi();
                 return 0;
+            }
+            if (self->slash_popup_open_ && !self->slash_matches_.empty()) {
+                if (wp == VK_DOWN) {
+                    self->slash_idx_ = (self->slash_idx_ + 1) % (int)self->slash_matches_.size();
+                    self->presentLayered();
+                    return 0;
+                }
+                if (wp == VK_UP) {
+                    self->slash_idx_ = (self->slash_idx_ - 1 + (int)self->slash_matches_.size()) % (int)self->slash_matches_.size();
+                    self->presentLayered();
+                    return 0;
+                }
+                if (wp == VK_TAB || (wp == VK_RETURN && !shift)) {
+                    self->acceptSelectedSlashPreset();
+                    return 0;
+                }
+                if (wp == VK_ESCAPE) {
+                    self->slash_popup_open_ = false;
+                    self->slash_dismissed_ = true;
+                    self->slash_matches_.clear();
+                    self->recalcTargetHeight();
+                    self->presentLayered();
+                    return 0;
+                }
             }
             if (ctrl && wp == 'P' && (self->isChatMode() || self->isWebBangChip())) {
                 self->toggleQueryPreview();
@@ -5727,6 +6170,19 @@ private:
                 self->presentLayered();
                 return 0;
             }
+            if (self->slash_popup_open_) {
+                int sIdx = self->hitTestSlashPopup(pt);
+                if (sIdx >= 0) {
+                    self->slash_idx_ = sIdx;
+                    self->acceptSelectedSlashPreset();
+                    return 0;
+                }
+                self->slash_popup_open_ = false;
+                self->slash_dismissed_ = true;
+                self->slash_matches_.clear();
+                self->recalcTargetHeight();
+                self->presentLayered();
+            }
             if (self->menu_open) {
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0) {
@@ -5850,6 +6306,17 @@ private:
             if (self->isChatMode() && !self->isHeaderHidden() && self->attach_btn_rc_.right > self->attach_btn_rc_.left &&
                 PtInRect(&self->attach_btn_rc_, pt)) {
                 self->pickImagesForAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && self->snip_btn_rc_.right > self->snip_btn_rc_.left &&
+                PtInRect(&self->snip_btn_rc_, pt)) {
+                if (self->on_snip_to_ai) self->on_snip_to_ai();
+                else self->captureSnipToAi();
+                return 0;
+            }
+            if (self->isChatMode() && !self->isHeaderHidden() && self->ocr_mode_btn_rc_.right > self->ocr_mode_btn_rc_.left &&
+                PtInRect(&self->ocr_mode_btn_rc_, pt)) {
+                self->cycleOcrMode();
                 return 0;
             }
             if (self->isChatMode() && !self->isHeaderHidden() && self->retry_btn_rc_.right > self->retry_btn_rc_.left &&
@@ -6056,6 +6523,14 @@ private:
                 }
                 return 0;
             }
+            if (self->slash_popup_open_) {
+                int sIdx = self->hitTestSlashPopup(pt);
+                if (sIdx >= 0 && sIdx != self->slash_idx_) {
+                    self->slash_idx_ = sIdx;
+                    self->presentLayered();
+                }
+                return 0;
+            }
             if (self->menu_open) {
                 int mIdx = self->hitTestMenu(pt);
                 if (mIdx >= 0 && mIdx != self->menu_idx) {
@@ -6136,6 +6611,12 @@ private:
 
         case WM_RBUTTONUP: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            for (size_t i = 0; i < self->attach_item_rcs_.size() && i < self->attachments_.size(); ++i) {
+                if (PtInRect(&self->attach_item_rcs_[i], pt)) {
+                    self->openAttachmentContextMenu(i);
+                    return 0;
+                }
+            }
             int idx = self->hitTestRow(pt);
             if (idx >= 0 && idx < (int)self->results.size()) {
                 self->openThemedContextMenu(idx);
